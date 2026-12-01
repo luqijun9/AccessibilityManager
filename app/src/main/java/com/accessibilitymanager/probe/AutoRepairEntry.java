@@ -73,6 +73,8 @@ public class AutoRepairEntry extends XposedModule {
     static final String MANAGER_MAIN_ACTIVITY = "com.accessibilitymanager.MainActivity";
     /** 管理器可用性缓存的刷新间隔：拦截热路径只读内存，避免在 ATMS Binder 线程同步查询包状态。 */
     private static final long MANAGER_CHECK_TTL_MS = 60_000L;
+    /** ActivityStarter.execute() 的 START_SUCCESS 返回值（ActivityManager.START_SUCCESS 未暴露在公开 SDK）。 */
+    private static final int ACTIVITY_START_SUCCESS = 0;
 
     // 热重载跨代状态键（仅使用 JDK/Android 标准类型，跨 ClassLoader 安全传递）
     static final String STATE_CONTEXT = "context";
@@ -554,12 +556,13 @@ public class AutoRepairEntry extends XposedModule {
      *
      * <p>真实场景：第三方应用引导用户开启无障碍服务、系统设置首页的“无障碍”入口、
      * 快捷设置磁贴等都会以 {@link Settings#ACTION_ACCESSIBILITY_SETTINGS} 启动 Activity。
-     * 在 system_server 的 ActivityStarter.execute（所有启动请求真正的执行入口）
-     * 改写目标 Intent，使用户直接进入管理器的服务管理界面，而不是系统设置页。
+     * 在 system_server 的 ActivityStarter.execute（所有启动请求真正的执行入口）命中后，
+     * 吞掉原始跳转并由 system_server（UID 1000）启动管理器，使用户直接进入服务管理界面，
+     * 同时避开 ColorOS 对“第三方应用 → 第三方应用”的启动确认弹窗。
      *
      * <p>边界与兜底：
      * <ul>
-     *   <li>ActivityStarter.execute 不可用时，退回 ActivityStartController.obtainStarter；</li>
+     *   <li>ActivityStarter.execute 不可用时，退回 ActivityStartController.obtainStarter 原地改写 Intent；</li>
      *   <li>再不可用（OEM 魔改），退回挂载 ATMS.startActivityAsUser 的 Intent 重载；</li>
      *   <li>全部找不到时只记录失败日志，不抛异常、不影响既有保活 Hook；</li>
      *   <li>钩子内部任何异常都按原 Intent 放行，绝不因为一次界面跳转导致 system_server 异常。</li>
@@ -568,45 +571,49 @@ public class AutoRepairEntry extends XposedModule {
     private void installAccessibilitySettingsRedirect(ClassLoader classLoader) {
         try {
             int mounted = 0;
+            boolean executeMounted = false;
             // 主挂载点：ActivityStarter.execute()，真机验证在 ColorOS 15 上稳定触发
             try {
                 Class<?> starter = classLoader.loadClass(ACTIVITY_STARTER_CLASS);
                 Method execute = AmsInspector.findMethod(starter, "execute");
                 if (execute != null) {
-                    installActivityStarterExecuteHook(execute);
-                    mounted++;
+                    executeMounted = installActivityStarterExecuteHook(execute);
+                    if (executeMounted) {
+                        mounted++;
+                    }
                 }
             } catch (Throwable t) {
                 EventLogBuffer.log("load ActivityStarter failed: " + t);
             }
 
-            // 辅助挂载点：不同 Android 版本可能存在多个 obtainStarter 重载，全部挂载以覆盖所有启动路径
-            List<Method> obtainStarters = new ArrayList<>();
-            try {
-                Class<?> controller = classLoader.loadClass(ACTIVITY_START_CONTROLLER_CLASS);
-                obtainStarters.addAll(findMethodsWithIntentArg(controller, "obtainStarter"));
-            } catch (Throwable t) {
-                EventLogBuffer.log("load ActivityStartController failed: " + t);
-            }
-            for (int i = 0; i < obtainStarters.size(); i++) {
-                installIntentRedirectHook(obtainStarters.get(i),
-                        HOOK_ID_REDIRECT_SETTINGS + "_obtain_" + i);
-                mounted++;
-            }
-
-            // 兜底：极端 OEM 改写上述两类时，退回 ATMS.startActivityAsUser 的 Intent 重载
-            if (mounted == 0) {
-                List<Method> atmsMethods = new ArrayList<>();
+            // 兜底路径：execute 不可用时才挂载改写 Intent 的旧方案（可能仍触发 OEM 启动确认）
+            if (!executeMounted) {
+                List<Method> obtainStarters = new ArrayList<>();
                 try {
-                    Class<?> atms = classLoader.loadClass(ACTIVITY_TASK_MANAGER_CLASS);
-                    atmsMethods.addAll(findMethodsWithIntentArg(atms, "startActivityAsUser"));
+                    Class<?> controller = classLoader.loadClass(ACTIVITY_START_CONTROLLER_CLASS);
+                    obtainStarters.addAll(findMethodsWithIntentArg(controller, "obtainStarter"));
                 } catch (Throwable t) {
-                    EventLogBuffer.log("load ActivityTaskManagerService failed: " + t);
+                    EventLogBuffer.log("load ActivityStartController failed: " + t);
                 }
-                for (Method method : atmsMethods) {
-                    installIntentRedirectHook(method, HOOK_ID_REDIRECT_SETTINGS
-                            + "_atms_" + mounted);
+                for (int i = 0; i < obtainStarters.size(); i++) {
+                    installIntentRedirectHook(obtainStarters.get(i),
+                            HOOK_ID_REDIRECT_SETTINGS + "_obtain_" + i);
                     mounted++;
+                }
+
+                if (mounted == 0) {
+                    List<Method> atmsMethods = new ArrayList<>();
+                    try {
+                        Class<?> atms = classLoader.loadClass(ACTIVITY_TASK_MANAGER_CLASS);
+                        atmsMethods.addAll(findMethodsWithIntentArg(atms, "startActivityAsUser"));
+                    } catch (Throwable t) {
+                        EventLogBuffer.log("load ActivityTaskManagerService failed: " + t);
+                    }
+                    for (Method method : atmsMethods) {
+                        installIntentRedirectHook(method, HOOK_ID_REDIRECT_SETTINGS
+                                + "_atms_" + mounted);
+                        mounted++;
+                    }
                 }
             }
 
@@ -622,12 +629,15 @@ public class AutoRepairEntry extends XposedModule {
     }
 
     /**
-     * 挂载 ActivityStarter.execute()：从 mRequest.intent 读取本次启动的 Intent 并原地改写。
+     * 挂载 ActivityStarter.execute()：从 mRequest.intent 读取本次启动的 Intent。
      *
-     * <p>为什么读反射字段而不是改方法参数：execute() 没有 Intent 参数，
-     * 本方法在 execute 真正解析组件之前运行，原地修改 mRequest.intent 能决定最终跳转目标。
+     * <p>命中系统无障碍设置入口时，不调用 chain.proceed()，而是返回 START_SUCCESS 吞掉原始跳转，
+     * 再由 system_server（UID 1000）直接启动管理器。这样调用方与目标不再构成“第三方应用 →
+     * 第三方应用”的跨应用启动，ColorOS 的 AppStartConfirmDialogActivity 不会介入。
+     *
+     * @return true 表示 Hook 挂载成功
      */
-    private void installActivityStarterExecuteHook(Method executeMethod) {
+    private boolean installActivityStarterExecuteHook(Method executeMethod) {
         try {
             hook(executeMethod)
                     .setId(HOOK_ID_REDIRECT_SETTINGS + "_execute")
@@ -637,16 +647,21 @@ public class AutoRepairEntry extends XposedModule {
                             Object request = AmsInspector.getFieldValue(
                                     chain.getThisObject(), "mRequest");
                             Object intentObj = AmsInspector.getFieldValue(request, "intent");
-                            if (intentObj instanceof Intent) {
-                                buildAccessibilitySettingsRedirect((Intent) intentObj);
+                            if (intentObj instanceof Intent
+                                    && interceptAccessibilitySettingsFromSystem(
+                                            (Intent) intentObj, request)) {
+                                // 吞掉原始跳转：返回成功码，由 system_server 异步启动管理器
+                                return ACTIVITY_START_SUCCESS;
                             }
                         } catch (Throwable ignored) {
                             // 读取失败时保持原始跳转，绝不影响正常 Activity 启动
                         }
                         return chain.proceed();
                     });
+            return true;
         } catch (Throwable t) {
             EventLogBuffer.log("hook ActivityStarter.execute failed: " + t);
+            return false;
         }
     }
 
@@ -674,7 +689,7 @@ public class AutoRepairEntry extends XposedModule {
                         }
                         try {
                             Intent source = (Intent) args.get(intentIndex);
-                            if (!buildAccessibilitySettingsRedirect(source)) {
+                            if (!mutateIntentToManager(source)) {
                                 return chain.proceed();
                             }
                         } catch (Throwable t) {
@@ -712,13 +727,12 @@ public class AutoRepairEntry extends XposedModule {
     }
 
     /**
-     * 判断并原地把 Intent 改写为管理器入口；返回 true 表示已改写，false 表示本次不拦截。
+     * 判断一次 Activity 启动是否属于“系统无障碍设置入口”，并且当前允许重定向。
      *
-     * <p>原地改写而不是构造新 Intent 替换参数，是因为部分 Xposed 实现
-     * （如 LSPatch 的 Chain 实现）对 proceed(Object[]) 参数替换支持不完整；
-     * system_server 收到的跨进程 Intent 本身是 Binder 反序列化副本，原地修改不会影响调用方。
+     * <p>仅在 ATMS Binder 线程读取内存缓存（action 字符串、管理器可用性），
+     * 不做 Settings IPC；管理器可用性过期时异步刷新，本次仍按上一次结果决策。
      */
-    private static boolean buildAccessibilitySettingsRedirect(Intent source) {
+    private static boolean isAccessibilitySettingsEntry(Intent source) {
         if (source == null) {
             return false;
         }
@@ -733,8 +747,19 @@ public class AutoRepairEntry extends XposedModule {
             EventLogBuffer.log("[拦截] 命中无障碍设置入口: target=" + targetPackage
                     + " managerLaunchable=" + sManagerLaunchable);
         }
-        if (!shouldRedirectAccessibilitySettings(action, targetPackage,
-                MANAGER_PACKAGE, sManagerLaunchable)) {
+        return shouldRedirectAccessibilitySettings(action, targetPackage,
+                MANAGER_PACKAGE, sManagerLaunchable);
+    }
+
+    /**
+     * 兜底路径：原地把 Intent 改写为管理器入口（仅当 ActivityStarter.execute 挂载失败时使用）。
+     *
+     * <p>原地改写而不是构造新 Intent 替换参数，是因为部分 Xposed 实现
+     * （如 LSPatch 的 Chain 实现）对 proceed(Object[]) 参数替换支持不完整；
+     * system_server 收到的跨进程 Intent 本身是 Binder 反序列化副本，原地修改不会影响调用方。
+     */
+    private static boolean mutateIntentToManager(Intent source) {
+        if (!isAccessibilitySettingsEntry(source)) {
             return false;
         }
         try {
@@ -747,6 +772,72 @@ public class AutoRepairEntry extends XposedModule {
             return true;
         } catch (Throwable t) {
             return false;
+        }
+    }
+
+    /**
+     * 主路径：命中系统无障碍设置入口时，由 system_server（UID 1000）直接启动管理器。
+     *
+     * <p>解决的真实场景：ColorOS 的
+     * {@code com.oplus.securitypermission.AppStartConfirmDialogActivity} 会对
+     * “第三方应用 → 第三方应用”的 Activity 启动弹出「始终允许打开/取消/打开」确认框。
+     * 原目标系统设置是受信任系统应用，重定向到管理器后立刻变成跨应用启动而被拦截。
+     * 改由 system_server 发起启动，调用方变为系统身份，从而跳过该确认。
+     *
+     * @param request ActivityStarter.Request，用于读取 userId；非主用户时放行原始跳转
+     * @return true 表示已接管本次启动，调用方应直接返回 START_SUCCESS 并跳过原方法
+     */
+    private static boolean interceptAccessibilitySettingsFromSystem(Intent source, Object request) {
+        if (!isAccessibilitySettingsEntry(source)) {
+            return false;
+        }
+        int userId = readRequestUserId(request);
+        if (userId != 0) {
+            // system Context 固定属于主用户；多用户场景下强行改写会把管理器启动到错误用户，
+            // 这里保持原始系统设置跳转（该场景极少，且 ColorOS 启动确认问题主要出现在主用户）。
+            EventLogBuffer.log("[拦截] 非主用户无障碍设置跳转放行: userId=" + userId);
+            return false;
+        }
+        postSystemManagerLaunch();
+        postRedirectLog();
+        return true;
+    }
+
+    private static int readRequestUserId(Object request) {
+        Object value = AmsInspector.getFieldValue(request, "userId");
+        return value instanceof Integer ? (Integer) value : 0;
+    }
+
+    private static void postSystemManagerLaunch() {
+        Handler handler = sHandler;
+        Runnable task = AutoRepairEntry::startManagerAsSystem;
+        if (handler != null) {
+            handler.post(task);
+        } else {
+            task.run();
+        }
+    }
+
+    /**
+     * 使用 system_server 的 system Context 启动管理器。
+     *
+     * <p>兜底：Context 未就绪时只记录日志，不会回退去启动系统设置页，
+     * 避免出现“管理器打不开又跳到系统设置”的双重跳转。
+     */
+    private static void startManagerAsSystem() {
+        Context context = ModuleConfigStore.getContextOrSystem();
+        if (context == null) {
+            EventLogBuffer.event("失败", "system_server 启动管理器失败: 系统 Context 未就绪");
+            return;
+        }
+        try {
+            Intent redirect = new Intent();
+            redirect.setComponent(new ComponentName(MANAGER_PACKAGE, MANAGER_MAIN_ACTIVITY));
+            redirect.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            context.startActivity(redirect);
+            EventLogBuffer.log("[拦截] system_server 已启动管理器");
+        } catch (Throwable t) {
+            EventLogBuffer.event("失败", "system_server 启动管理器失败: " + t);
         }
     }
 
