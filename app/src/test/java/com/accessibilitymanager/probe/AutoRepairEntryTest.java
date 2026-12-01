@@ -1022,4 +1022,34 @@ public class AutoRepairEntryTest {
         assertEquals(0, scheduled.size());
         assertEquals(2, flushCount[0]);
     }
+
+    @Test
+    public void shouldRedirectAccessibilitySettings_onlyForManagerEntry() {
+        String action = "android.settings.ACCESSIBILITY_SETTINGS";
+        String manager = "com.accessibilitymanager.pro";
+
+        // 标准系统无障碍设置入口（未指定组件 / 由系统设置承接）都需要重定向到管理器
+        assertTrue(AutoRepairEntry.shouldRedirectAccessibilitySettings(
+                action, null, manager, true));
+        assertTrue(AutoRepairEntry.shouldRedirectAccessibilitySettings(
+                action, "com.android.settings", manager, true));
+
+        // 非标准 action、空 action 不拦截，避免误伤其它设置页
+        assertFalse(AutoRepairEntry.shouldRedirectAccessibilitySettings(
+                "android.settings.SETTINGS", null, manager, true));
+        assertFalse(AutoRepairEntry.shouldRedirectAccessibilitySettings(
+                null, null, manager, true));
+
+        // 管理器被卸载/冻结时放行原始跳转，避免把用户导向不存在的界面
+        assertFalse(AutoRepairEntry.shouldRedirectAccessibilitySettings(
+                action, null, manager, false));
+
+        // 目标已经是管理器自身时放行，防止重定向形成循环
+        assertFalse(AutoRepairEntry.shouldRedirectAccessibilitySettings(
+                action, manager, manager, true));
+
+        // 管理器包名为空时无法构造目标组件，保持原样放行
+        assertFalse(AutoRepairEntry.shouldRedirectAccessibilitySettings(
+                action, null, "", true));
+    }
 }

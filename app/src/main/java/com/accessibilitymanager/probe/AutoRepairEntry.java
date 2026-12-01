@@ -18,6 +18,8 @@ import android.os.SystemClock;
 import android.provider.Settings;
 import android.util.Log;
 
+import com.accessibilitymanager.BuildConfig;
+
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -50,6 +52,27 @@ public class AutoRepairEntry extends XposedModule {
     static final String HOOK_ID_INIT_SERVICE = "a11y_repair_init_service";
     static final String HOOK_ID_BIND_LOCKED = "a11y_repair_bind_locked";
     static final String HOOK_ID_UNBIND_LOCKED = "a11y_repair_unbind_locked";
+    static final String HOOK_ID_REDIRECT_SETTINGS = "a11y_repair_settings_redirect";
+
+    // ── 系统无障碍设置跳转拦截 ────────────────────────────────────────
+    /**
+     * 主挂载点：ActivityStarter.execute() 是所有启动请求真正的执行入口。
+     *
+     * <p>为什么不用 ActivityStartController.obtainStarter(Intent, reason)：
+     * 该方法体极小（仅 new ActivityStarter + setIntent），在 system_server 的 AOT 编译中
+     * 极易被内联进调用方；真机验证（ColorOS 15 / Android 15）里 obtainStarter 钩子
+     * 挂载成功但从不触发。execute() 方法体大且历史上被其它 Xposed 模块稳定 Hook，更可靠。
+     */
+    private static final String ACTIVITY_STARTER_CLASS = "com.android.server.wm.ActivityStarter";
+    private static final String ACTIVITY_START_CONTROLLER_CLASS =
+            "com.android.server.wm.ActivityStartController";
+    /** 兜底挂载点：部分 OEM 改写 ActivityStartController 时，退回 ATMS 的 startActivityAsUser 重载。 */
+    private static final String ACTIVITY_TASK_MANAGER_CLASS =
+            "com.android.server.wm.ActivityTaskManagerService";
+    static final String MANAGER_PACKAGE = BuildConfig.APPLICATION_ID;
+    static final String MANAGER_MAIN_ACTIVITY = "com.accessibilitymanager.MainActivity";
+    /** 管理器可用性缓存的刷新间隔：拦截热路径只读内存，避免在 ATMS Binder 线程同步查询包状态。 */
+    private static final long MANAGER_CHECK_TTL_MS = 60_000L;
 
     // 热重载跨代状态键（仅使用 JDK/Android 标准类型，跨 ClassLoader 安全传递）
     static final String STATE_CONTEXT = "context";
@@ -134,6 +157,16 @@ public class AutoRepairEntry extends XposedModule {
     private static int sContextRetryCount;
     private static final HeartbeatTracker sHeartbeatTracker =
             new HeartbeatTracker(MAX_HEARTBEAT_ATTEMPTS);
+
+    /**
+     * 管理器是否可启动（未被卸载/冻结）的最近一次检查结果。
+     *
+     * <p>默认乐观：模块能在 system_server 内运行，说明管理器 APK 至少安装过；
+     * 只有异步检查明确返回“未安装/已冻结”后才放行原始系统页面，
+     * 避免把用户导向不存在的界面。
+     */
+    private static volatile boolean sManagerLaunchable = true;
+    private static volatile long sManagerCheckedAt;
 
     // 仅在 sHandler 线程读写的轻量事件去重与调试强杀状态
     private static final AtomicLong sConnEventSeq = new AtomicLong();
@@ -501,6 +534,9 @@ public class AutoRepairEntry extends XposedModule {
                         });
             }
 
+            // 系统无障碍设置跳转拦截：独立安装，挂载失败不影响服务保活主链路
+            installAccessibilitySettingsRedirect(classLoader);
+
             if (!isHotReload) {
                 EventLogBuffer.event("配置", "Modern API 102 模块已加载");
             }
@@ -511,6 +547,256 @@ public class AutoRepairEntry extends XposedModule {
                 EventLogBuffer.log("hook re-bind skipped or failed during hot reload: " + t);
             }
         }
+    }
+
+    /**
+     * 安装“系统无障碍设置跳转”重定向钩子。
+     *
+     * <p>真实场景：第三方应用引导用户开启无障碍服务、系统设置首页的“无障碍”入口、
+     * 快捷设置磁贴等都会以 {@link Settings#ACTION_ACCESSIBILITY_SETTINGS} 启动 Activity。
+     * 在 system_server 的 ActivityStarter.execute（所有启动请求真正的执行入口）
+     * 改写目标 Intent，使用户直接进入管理器的服务管理界面，而不是系统设置页。
+     *
+     * <p>边界与兜底：
+     * <ul>
+     *   <li>ActivityStarter.execute 不可用时，退回 ActivityStartController.obtainStarter；</li>
+     *   <li>再不可用（OEM 魔改），退回挂载 ATMS.startActivityAsUser 的 Intent 重载；</li>
+     *   <li>全部找不到时只记录失败日志，不抛异常、不影响既有保活 Hook；</li>
+     *   <li>钩子内部任何异常都按原 Intent 放行，绝不因为一次界面跳转导致 system_server 异常。</li>
+     * </ul>
+     */
+    private void installAccessibilitySettingsRedirect(ClassLoader classLoader) {
+        try {
+            int mounted = 0;
+            // 主挂载点：ActivityStarter.execute()，真机验证在 ColorOS 15 上稳定触发
+            try {
+                Class<?> starter = classLoader.loadClass(ACTIVITY_STARTER_CLASS);
+                Method execute = AmsInspector.findMethod(starter, "execute");
+                if (execute != null) {
+                    installActivityStarterExecuteHook(execute);
+                    mounted++;
+                }
+            } catch (Throwable t) {
+                EventLogBuffer.log("load ActivityStarter failed: " + t);
+            }
+
+            // 辅助挂载点：不同 Android 版本可能存在多个 obtainStarter 重载，全部挂载以覆盖所有启动路径
+            List<Method> obtainStarters = new ArrayList<>();
+            try {
+                Class<?> controller = classLoader.loadClass(ACTIVITY_START_CONTROLLER_CLASS);
+                obtainStarters.addAll(findMethodsWithIntentArg(controller, "obtainStarter"));
+            } catch (Throwable t) {
+                EventLogBuffer.log("load ActivityStartController failed: " + t);
+            }
+            for (int i = 0; i < obtainStarters.size(); i++) {
+                installIntentRedirectHook(obtainStarters.get(i),
+                        HOOK_ID_REDIRECT_SETTINGS + "_obtain_" + i);
+                mounted++;
+            }
+
+            // 兜底：极端 OEM 改写上述两类时，退回 ATMS.startActivityAsUser 的 Intent 重载
+            if (mounted == 0) {
+                List<Method> atmsMethods = new ArrayList<>();
+                try {
+                    Class<?> atms = classLoader.loadClass(ACTIVITY_TASK_MANAGER_CLASS);
+                    atmsMethods.addAll(findMethodsWithIntentArg(atms, "startActivityAsUser"));
+                } catch (Throwable t) {
+                    EventLogBuffer.log("load ActivityTaskManagerService failed: " + t);
+                }
+                for (Method method : atmsMethods) {
+                    installIntentRedirectHook(method, HOOK_ID_REDIRECT_SETTINGS
+                            + "_atms_" + mounted);
+                    mounted++;
+                }
+            }
+
+            if (mounted == 0) {
+                EventLogBuffer.event("失败", "未找到系统无障碍设置跳转的拦截挂载点");
+                return;
+            }
+            EventLogBuffer.log("[配置] 系统无障碍设置跳转拦截已挂载 (" + mounted + " 处)");
+            refreshManagerLaunchableAsync();
+        } catch (Throwable t) {
+            EventLogBuffer.log("install accessibility settings redirect failed: " + t);
+        }
+    }
+
+    /**
+     * 挂载 ActivityStarter.execute()：从 mRequest.intent 读取本次启动的 Intent 并原地改写。
+     *
+     * <p>为什么读反射字段而不是改方法参数：execute() 没有 Intent 参数，
+     * 本方法在 execute 真正解析组件之前运行，原地修改 mRequest.intent 能决定最终跳转目标。
+     */
+    private void installActivityStarterExecuteHook(Method executeMethod) {
+        try {
+            hook(executeMethod)
+                    .setId(HOOK_ID_REDIRECT_SETTINGS + "_execute")
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        try {
+                            Object request = AmsInspector.getFieldValue(
+                                    chain.getThisObject(), "mRequest");
+                            Object intentObj = AmsInspector.getFieldValue(request, "intent");
+                            if (intentObj instanceof Intent) {
+                                buildAccessibilitySettingsRedirect((Intent) intentObj);
+                            }
+                        } catch (Throwable ignored) {
+                            // 读取失败时保持原始跳转，绝不影响正常 Activity 启动
+                        }
+                        return chain.proceed();
+                    });
+        } catch (Throwable t) {
+            EventLogBuffer.log("hook ActivityStarter.execute failed: " + t);
+        }
+    }
+
+    private void installIntentRedirectHook(Method method, String hookId) {
+        try {
+            hook(method)
+                    .setId(hookId)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        int intentIndex = -1;
+                        List<Object> args;
+                        try {
+                            args = chain.getArgs();
+                            for (int i = 0; i < args.size(); i++) {
+                                if (args.get(i) instanceof Intent) {
+                                    intentIndex = i;
+                                    break;
+                                }
+                            }
+                        } catch (Throwable t) {
+                            return chain.proceed();
+                        }
+                        if (intentIndex < 0) {
+                            return chain.proceed();
+                        }
+                        try {
+                            Intent source = (Intent) args.get(intentIndex);
+                            if (!buildAccessibilitySettingsRedirect(source)) {
+                                return chain.proceed();
+                            }
+                        } catch (Throwable t) {
+                            // 参数改写失败必须放行原始跳转，避免无障碍设置入口被彻底堵死
+                            return chain.proceed();
+                        }
+                        // 直接原地改写 Intent 再 proceed()：
+                        // LSPatch 等实现可能不支持 proceed(Object[]) 参数替换，原地改写兼容性最好。
+                        return chain.proceed();
+                    });
+        } catch (Throwable t) {
+            EventLogBuffer.log("hook intent redirect failed: " + method + " " + t);
+        }
+    }
+
+    /**
+     * 判断一次 Activity 启动是否属于“系统无障碍设置入口”，需要重定向到管理器。
+     *
+     * <p>纯字符串逻辑，便于单元测试；边界：
+     * <ul>
+     *   <li>只匹配标准 action，避免误伤应用自身组件或其它设置页；</li>
+     *   <li>管理器被卸载/冻结时保持原始跳转，绝不把用户导向不存在的界面；</li>
+     *   <li>目标已经是管理器自身时直接放行，防止重定向形成循环。</li>
+     * </ul>
+     */
+    static boolean shouldRedirectAccessibilitySettings(String action, String targetPackage,
+            String managerPackage, boolean managerLaunchable) {
+        if (action == null || !Settings.ACTION_ACCESSIBILITY_SETTINGS.equals(action)) {
+            return false;
+        }
+        if (managerPackage == null || managerPackage.isEmpty() || !managerLaunchable) {
+            return false;
+        }
+        return !managerPackage.equals(targetPackage);
+    }
+
+    /**
+     * 判断并原地把 Intent 改写为管理器入口；返回 true 表示已改写，false 表示本次不拦截。
+     *
+     * <p>原地改写而不是构造新 Intent 替换参数，是因为部分 Xposed 实现
+     * （如 LSPatch 的 Chain 实现）对 proceed(Object[]) 参数替换支持不完整；
+     * system_server 收到的跨进程 Intent 本身是 Binder 反序列化副本，原地修改不会影响调用方。
+     */
+    private static boolean buildAccessibilitySettingsRedirect(Intent source) {
+        if (source == null) {
+            return false;
+        }
+        ComponentName component = source.getComponent();
+        String targetPackage = component != null
+                ? component.getPackageName() : source.getPackage();
+        if (SystemClock.elapsedRealtime() - sManagerCheckedAt > MANAGER_CHECK_TTL_MS) {
+            refreshManagerLaunchableAsync();
+        }
+        String action = source.getAction();
+        if (Settings.ACTION_ACCESSIBILITY_SETTINGS.equals(action)) {
+            EventLogBuffer.log("[拦截] 命中无障碍设置入口: target=" + targetPackage
+                    + " managerLaunchable=" + sManagerLaunchable);
+        }
+        if (!shouldRedirectAccessibilitySettings(action, targetPackage,
+                MANAGER_PACKAGE, sManagerLaunchable)) {
+            return false;
+        }
+        try {
+            source.setAction(null);
+            source.setData(null);
+            source.setComponent(new ComponentName(MANAGER_PACKAGE, MANAGER_MAIN_ACTIVITY));
+            source.setPackage(null);
+            source.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            postRedirectLog();
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /**
+     * 管理器可用性检查：只在模块 Handler 线程查询包状态，
+     * 避免在 ATMS Binder 线程同步触发 PackageManager IPC 或与系统锁相互等待。
+     */
+    private static void refreshManagerLaunchableAsync() {
+        Handler handler = sHandler;
+        if (handler == null) {
+            return;
+        }
+        handler.post(() -> {
+            try {
+                sManagerLaunchable = ModuleConfigStore.getPackageState(MANAGER_PACKAGE)
+                        == RepairPolicy.PKG_STATE_ENABLED;
+            } catch (Throwable ignored) {
+                // 查询异常时保留上一次结果，避免误判为不可用而永久放行系统设置页
+            }
+            sManagerCheckedAt = SystemClock.elapsedRealtime();
+        });
+    }
+
+    private static void postRedirectLog() {
+        Handler handler = sHandler;
+        if (handler == null) {
+            EventLogBuffer.log("[拦截] 系统无障碍设置入口已重定向到管理器");
+            return;
+        }
+        handler.post(() -> EventLogBuffer.eventSkip(
+                "a11y_settings_redirect", "拦截", "系统无障碍设置入口已重定向到管理器"));
+    }
+
+    private static List<Method> findMethodsWithIntentArg(Class<?> clazz, String name) {
+        List<Method> result = new ArrayList<>();
+        try {
+            for (Method method : clazz.getDeclaredMethods()) {
+                if (!name.equals(method.getName())) {
+                    continue;
+                }
+                for (Class<?> paramType : method.getParameterTypes()) {
+                    if (paramType == Intent.class) {
+                        result.add(method);
+                        break;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return result;
     }
 
     private static void postEvent(boolean died, Object connection) {
@@ -1471,6 +1757,8 @@ public class AutoRepairEntry extends XposedModule {
         sIsSystemServer = false;
         sHotReloadCount = 0;
         sLastHotReloadAt = 0L;
+        sManagerLaunchable = true;
+        sManagerCheckedAt = 0L;
     }
 
     static void setEventSessionForTesting(String session) {
