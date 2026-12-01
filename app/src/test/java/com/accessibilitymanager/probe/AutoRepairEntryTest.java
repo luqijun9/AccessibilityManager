@@ -1052,4 +1052,66 @@ public class AutoRepairEntryTest {
         assertFalse(AutoRepairEntry.shouldRedirectAccessibilitySettings(
                 action, null, "", true));
     }
+
+    @Test
+    public void unhookStaleHandles_unhooksRetiredAndNullIdHandlesSafely() {
+        List<String> unhookedOrder = new ArrayList<>();
+        XposedInterface.HookHandle activeExecute = new FakeHookHandle(
+                AutoRepairEntry.HOOK_ID_REDIRECT_SETTINGS + "_execute", false, unhookedOrder);
+        XposedInterface.HookHandle staleObtain = new FakeHookHandle(
+                AutoRepairEntry.HOOK_ID_REDIRECT_SETTINGS + "_obtain_0", false, unhookedOrder);
+        XposedInterface.HookHandle throwingHandle = new FakeHookHandle(
+                AutoRepairEntry.HOOK_ID_REDIRECT_SETTINGS + "_obtain_1", true, unhookedOrder);
+        XposedInterface.HookHandle nullIdHandle = new FakeHookHandle(
+                null, false, unhookedOrder);
+
+        Set<String> activeIds = new HashSet<>(Collections.singletonList(
+                AutoRepairEntry.HOOK_ID_REDIRECT_SETTINGS + "_execute"));
+
+        List<String> result = AutoRepairEntry.unhookStaleHandles(
+                Arrays.asList(activeExecute, staleObtain, throwingHandle, nullIdHandle),
+                activeIds);
+
+        assertEquals(Arrays.asList(
+                AutoRepairEntry.HOOK_ID_REDIRECT_SETTINGS + "_obtain_0",
+                "null"), result);
+        assertEquals(Arrays.asList(
+                AutoRepairEntry.HOOK_ID_REDIRECT_SETTINGS + "_obtain_0",
+                "null"), unhookedOrder);
+    }
+
+    private static final class FakeHookHandle implements XposedInterface.HookHandle {
+        private final String id;
+        private final boolean throwOnUnhook;
+        private final List<String> unhookedSink;
+
+        FakeHookHandle(String id, boolean throwOnUnhook, List<String> unhookedSink) {
+            this.id = id;
+            this.throwOnUnhook = throwOnUnhook;
+            this.unhookedSink = unhookedSink;
+        }
+
+        @Override
+        public java.lang.reflect.Executable getExecutable() {
+            return null;
+        }
+
+        @Override
+        public void unhook() {
+            if (throwOnUnhook) {
+                throw new IllegalStateException("mock unhook error");
+            }
+            unhookedSink.add(String.valueOf(id));
+        }
+
+        @Override
+        public String getId() {
+            return id;
+        }
+
+        @Override
+        public XposedInterface.HookHandle replaceHook(XposedInterface.Hooker hooker) {
+            return this;
+        }
+    }
 }

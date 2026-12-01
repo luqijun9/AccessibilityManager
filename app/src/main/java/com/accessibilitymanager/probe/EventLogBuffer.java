@@ -527,6 +527,10 @@ final class EventLogBuffer {
             if (schema != null && !schema.isEmpty()) {
                 sb.append("连接类关键成员: ").append(schema).append('\n');
             }
+            String redirectHooks = AutoRepairEntry.getMountedRedirectHooks();
+            sb.append("跳转拦截挂载点: ")
+                    .append(redirectHooks == null || redirectHooks.isEmpty() ? "未挂载" : redirectHooks)
+                    .append('\n');
             sb.append("模块启用: ").append(ModuleConfigStore.isModuleEnabled())
                     .append("  演练模式: ").append(ModuleConfigStore.isDryRun())
                     .append("  强杀模式: ").append("1".equals(

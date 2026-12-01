@@ -20,6 +20,7 @@ import android.util.Log;
 
 import com.accessibilitymanager.BuildConfig;
 
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -169,6 +170,11 @@ public class AutoRepairEntry extends XposedModule {
      */
     private static volatile boolean sManagerLaunchable = true;
     private static volatile long sManagerCheckedAt;
+    private static final Set<String> sMountedHookIds = new LinkedHashSet<>();
+    private static volatile String sMountedRedirectHooks = "";
+    private static volatile Field sStarterRequestField;
+    private static volatile Field sRequestIntentField;
+    private static volatile Field sRequestUserIdField;
 
     // 仅在 sHandler 线程读写的轻量事件去重与调试强杀状态
     private static final AtomicLong sConnEventSeq = new AtomicLong();
@@ -204,6 +210,10 @@ public class AutoRepairEntry extends XposedModule {
 
     static long getLastHotReloadAt() {
         return sLastHotReloadAt;
+    }
+
+    static String getMountedRedirectHooks() {
+        return sMountedRedirectHooks;
     }
 
     @Override
@@ -300,12 +310,81 @@ public class AutoRepairEntry extends XposedModule {
         sInstalled = false;
         initAndInstall(targetLoader, true);
 
+        List<String> unhooked = unhookStaleHandles(
+                param != null ? param.getOldHookHandles() : null, sMountedHookIds);
+        String unhookedSummary = joinStrings(unhooked);
+        if (!unhooked.isEmpty()) {
+            EventLogBuffer.log("hot reload unhooked stale handles: " + unhookedSummary);
+        }
+
         EventLogBuffer.event("配置",
                 "模块已热重载生效 (第" + sHotReloadCount + "次, 继承连接="
-                        + AmsInspector.connectionCount() + ", 原子替换Hook=" + oldHookCount + ")",
+                        + AmsInspector.connectionCount() + ", 原子替换Hook=" + oldHookCount
+                        + (unhooked.isEmpty() ? "" : ", 卸载残留Hook=" + unhooked.size()) + ")",
                 "action=hot_reloaded count=" + sHotReloadCount
                         + " inheritedConns=" + AmsInspector.connectionCount()
-                        + " oldHooks=" + oldHookCount);
+                        + " oldHooks=" + oldHookCount
+                        + " unhooked=" + unhooked.size()
+                        + (unhookedSummary.isEmpty() ? "" : " unhookedIds=" + unhookedSummary));
+    }
+
+    /**
+     * 清理热重载后新代不再挂载的旧代 Hook 句柄，防止残留僵尸钩子继续拦截。
+     *
+     * <p>1. 解决的真实场景与 OEM 行为：当版本演进下线了旧 Hook（例如把
+     *    {@code ActivityStartController.obtainStarter} 改为仅兜底挂载而只保留
+     *    {@code ActivityStarter.execute}）时，LSPosed 热重载仅会按 ID 原子替换新代也注册的 Hook；
+     *    未在新代重注册的旧代句柄若不显式 {@code unhook()}，会带着已被置空的 {@code sHandler == null}
+     *    继续在系统线程同步执行，甚至抢先篡改 Intent 导致新代主钩子失效。
+     * <p>2. 前置假设与判断边界：仅当 {@code oldHandles} 非空时比对 {@code handle.getId()}
+     *    与新代 {@code activeHookIds}；命中活跃 ID 的旧句柄由框架原子替换保留，未命中的一律卸载。
+     * <p>3. 兜底补偿策略：单个句柄 {@code unhook()} 异常只记录日志并继续处理其余句柄，绝不阻塞热重载完成。
+     */
+    static List<String> unhookStaleHandles(
+            List<XposedInterface.HookHandle> oldHandles, Set<String> activeHookIds) {
+        List<String> unhooked = new ArrayList<>();
+        if (oldHandles == null || oldHandles.isEmpty()) {
+            return unhooked;
+        }
+        for (XposedInterface.HookHandle handle : oldHandles) {
+            if (handle == null) {
+                continue;
+            }
+            String id = null;
+            try {
+                id = handle.getId();
+            } catch (Throwable ignored) {
+            }
+            if (id != null && activeHookIds != null && activeHookIds.contains(id)) {
+                continue;
+            }
+            String label = id != null && !id.isEmpty() ? id : String.valueOf(handle.getExecutable());
+            try {
+                handle.unhook();
+                unhooked.add(label);
+            } catch (Throwable t) {
+                EventLogBuffer.log("unhook stale handle failed (" + label + "): " + t);
+            }
+        }
+        return unhooked;
+    }
+
+    private static String joinStrings(List<String> items) {
+        if (items == null || items.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < items.size(); i++) {
+            String item = items.get(i);
+            if (item == null || item.isEmpty()) {
+                continue;
+            }
+            if (sb.length() > 0) {
+                sb.append(',');
+            }
+            sb.append(item);
+        }
+        return sb.toString();
     }
 
     private static void stopActiveResourcesForHotReload() {
@@ -364,6 +443,11 @@ public class AutoRepairEntry extends XposedModule {
         sHeartbeatRetryPending = false;
         sLastDebugKillPkg = null;
         sLastDebugKillAt = 0L;
+        sMountedHookIds.clear();
+        sMountedRedirectHooks = "";
+        sStarterRequestField = null;
+        sRequestIntentField = null;
+        sRequestUserIdField = null;
         sLastDied.clear();
         sLastInit.clear();
         AmsInspector.clearForHotReload();
@@ -464,6 +548,9 @@ public class AutoRepairEntry extends XposedModule {
             return;
         }
 
+        sMountedHookIds.clear();
+        sMountedRedirectHooks = "";
+
         try {
             Class<?> connClass = classLoader.loadClass(CONNECTION_CLASS);
 
@@ -477,6 +564,7 @@ public class AutoRepairEntry extends XposedModule {
                             postEvent(true, chain.getThisObject());
                             return result;
                         });
+                sMountedHookIds.add(HOOK_ID_BINDER_DIED);
             } else {
                 EventLogBuffer.event("失败", "未找到 binderDied 方法");
             }
@@ -491,6 +579,7 @@ public class AutoRepairEntry extends XposedModule {
                             postEvent(false, chain.getThisObject());
                             return result;
                         });
+                sMountedHookIds.add(HOOK_ID_INIT_SERVICE);
             } else {
                 EventLogBuffer.event("失败", "未找到 initializeService 方法");
             }
@@ -514,6 +603,7 @@ public class AutoRepairEntry extends XposedModule {
                             }
                             return chain.proceed();
                         });
+                sMountedHookIds.add(HOOK_ID_BIND_LOCKED);
             }
 
             Method unbindLockedMethod = AmsInspector.findMethod(connClass, "unbindLocked");
@@ -534,6 +624,7 @@ public class AutoRepairEntry extends XposedModule {
                             }
                             return chain.proceed();
                         });
+                sMountedHookIds.add(HOOK_ID_UNBIND_LOCKED);
             }
 
             // 系统无障碍设置跳转拦截：独立安装，挂载失败不影响服务保活主链路
@@ -571,6 +662,7 @@ public class AutoRepairEntry extends XposedModule {
     private void installAccessibilitySettingsRedirect(ClassLoader classLoader) {
         try {
             int mounted = 0;
+            List<String> mountedNames = new ArrayList<>();
             boolean executeMounted = false;
             // 主挂载点：ActivityStarter.execute()，真机验证在 ColorOS 15 上稳定触发
             try {
@@ -579,6 +671,8 @@ public class AutoRepairEntry extends XposedModule {
                 if (execute != null) {
                     executeMounted = installActivityStarterExecuteHook(execute);
                     if (executeMounted) {
+                        sMountedHookIds.add(HOOK_ID_REDIRECT_SETTINGS + "_execute");
+                        mountedNames.add("execute");
                         mounted++;
                     }
                 }
@@ -596,9 +690,13 @@ public class AutoRepairEntry extends XposedModule {
                     EventLogBuffer.log("load ActivityStartController failed: " + t);
                 }
                 for (int i = 0; i < obtainStarters.size(); i++) {
-                    installIntentRedirectHook(obtainStarters.get(i),
-                            HOOK_ID_REDIRECT_SETTINGS + "_obtain_" + i);
-                    mounted++;
+                    String hookId = HOOK_ID_REDIRECT_SETTINGS + "_obtain_" + i;
+                    String hookSource = "obtain_" + i;
+                    if (installIntentRedirectHook(obtainStarters.get(i), hookId, hookSource)) {
+                        sMountedHookIds.add(hookId);
+                        mountedNames.add(hookSource);
+                        mounted++;
+                    }
                 }
 
                 if (mounted == 0) {
@@ -610,18 +708,24 @@ public class AutoRepairEntry extends XposedModule {
                         EventLogBuffer.log("load ActivityTaskManagerService failed: " + t);
                     }
                     for (Method method : atmsMethods) {
-                        installIntentRedirectHook(method, HOOK_ID_REDIRECT_SETTINGS
-                                + "_atms_" + mounted);
-                        mounted++;
+                        String hookSource = "atms_" + mounted;
+                        String hookId = HOOK_ID_REDIRECT_SETTINGS + "_" + hookSource;
+                        if (installIntentRedirectHook(method, hookId, hookSource)) {
+                            sMountedHookIds.add(hookId);
+                            mountedNames.add(hookSource);
+                            mounted++;
+                        }
                     }
                 }
             }
 
+            sMountedRedirectHooks = joinStrings(mountedNames);
             if (mounted == 0) {
                 EventLogBuffer.event("失败", "未找到系统无障碍设置跳转的拦截挂载点");
                 return;
             }
-            EventLogBuffer.log("[配置] 系统无障碍设置跳转拦截已挂载 (" + mounted + " 处)");
+            EventLogBuffer.log("[配置] 系统无障碍设置跳转拦截已挂载 (" + mounted + " 处): "
+                    + sMountedRedirectHooks);
             refreshManagerLaunchableAsync();
         } catch (Throwable t) {
             EventLogBuffer.log("install accessibility settings redirect failed: " + t);
@@ -644,12 +748,12 @@ public class AutoRepairEntry extends XposedModule {
                     .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                     .intercept(chain -> {
                         try {
-                            Object request = AmsInspector.getFieldValue(
-                                    chain.getThisObject(), "mRequest");
-                            Object intentObj = AmsInspector.getFieldValue(request, "intent");
+                            Object starterObj = chain.getThisObject();
+                            Object request = readStarterRequest(starterObj);
+                            Object intentObj = readRequestIntent(request);
                             if (intentObj instanceof Intent
                                     && interceptAccessibilitySettingsFromSystem(
-                                            (Intent) intentObj, request)) {
+                                            (Intent) intentObj, request, "execute")) {
                                 // 吞掉原始跳转：返回成功码，由 system_server 异步启动管理器
                                 return ACTIVITY_START_SUCCESS;
                             }
@@ -665,7 +769,47 @@ public class AutoRepairEntry extends XposedModule {
         }
     }
 
-    private void installIntentRedirectHook(Method method, String hookId) {
+    /**
+     * 读取 ActivityStarter.mRequest（使用静态 Field 缓存）。
+     *
+     * <p>1. 解决场景：ActivityStarter.execute() 在全系统每次启动任意 Activity 时都会触发；
+     *    使用静态 Field 缓存替代 AmsInspector.getFieldValue()，消除热路径上的类名拼接与 Map 查找。
+     * <p>2. 兜底策略：反射异常或字段不存在时返回 null，外层放行原始 Activity 启动。
+     */
+    private static Object readStarterRequest(Object starterObj) {
+        if (starterObj == null) {
+            return null;
+        }
+        try {
+            Field field = sStarterRequestField;
+            if (field == null) {
+                field = AmsInspector.findField(starterObj.getClass(), "mRequest");
+                sStarterRequestField = field;
+            }
+            return field != null ? field.get(starterObj) : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /** 读取 ActivityStarter.Request.intent（使用静态 Field 缓存，消除热路径哈希查表）。 */
+    private static Object readRequestIntent(Object request) {
+        if (request == null) {
+            return null;
+        }
+        try {
+            Field field = sRequestIntentField;
+            if (field == null) {
+                field = AmsInspector.findField(request.getClass(), "intent");
+                sRequestIntentField = field;
+            }
+            return field != null ? field.get(request) : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private boolean installIntentRedirectHook(Method method, String hookId, String hookSource) {
         try {
             hook(method)
                     .setId(hookId)
@@ -689,7 +833,7 @@ public class AutoRepairEntry extends XposedModule {
                         }
                         try {
                             Intent source = (Intent) args.get(intentIndex);
-                            if (!mutateIntentToManager(source)) {
+                            if (!mutateIntentToManager(source, hookSource)) {
                                 return chain.proceed();
                             }
                         } catch (Throwable t) {
@@ -700,8 +844,10 @@ public class AutoRepairEntry extends XposedModule {
                         // LSPatch 等实现可能不支持 proceed(Object[]) 参数替换，原地改写兼容性最好。
                         return chain.proceed();
                     });
+            return true;
         } catch (Throwable t) {
             EventLogBuffer.log("hook intent redirect failed: " + method + " " + t);
+            return false;
         }
     }
 
@@ -729,11 +875,18 @@ public class AutoRepairEntry extends XposedModule {
     /**
      * 判断一次 Activity 启动是否属于“系统无障碍设置入口”，并且当前允许重定向。
      *
-     * <p>仅在 ATMS Binder 线程读取内存缓存（action 字符串、管理器可用性），
-     * 不做 Settings IPC；管理器可用性过期时异步刷新，本次仍按上一次结果决策。
+     * <p>1. 热路径短路优化：先直接比对 {@code action}，99.99% 的普通 Activity 启动在此处
+     *    一次字符串判等即返回 false，避免先调用 {@code getComponent()} / {@code getPackage()}
+     *    或每 60 秒触发一次无关的 {@code PackageManager} 异步包状态查询。
+     * <p>2. 线程边界：仅在 ATMS Binder 线程读取内存缓存；管理器可用性过期时异步刷新，
+     *    本次仍按上一次结果决策，不做同步 IPC。
      */
-    private static boolean isAccessibilitySettingsEntry(Intent source) {
+    private static boolean isAccessibilitySettingsEntry(Intent source, String hookSource) {
         if (source == null) {
+            return false;
+        }
+        String action = source.getAction();
+        if (!Settings.ACTION_ACCESSIBILITY_SETTINGS.equals(action)) {
             return false;
         }
         ComponentName component = source.getComponent();
@@ -742,11 +895,9 @@ public class AutoRepairEntry extends XposedModule {
         if (SystemClock.elapsedRealtime() - sManagerCheckedAt > MANAGER_CHECK_TTL_MS) {
             refreshManagerLaunchableAsync();
         }
-        String action = source.getAction();
-        if (Settings.ACTION_ACCESSIBILITY_SETTINGS.equals(action)) {
-            EventLogBuffer.log("[拦截] 命中无障碍设置入口: target=" + targetPackage
-                    + " managerLaunchable=" + sManagerLaunchable);
-        }
+        EventLogBuffer.log("[拦截] 命中无障碍设置入口: hook=" + hookSource
+                + " target=" + targetPackage
+                + " managerLaunchable=" + sManagerLaunchable);
         return shouldRedirectAccessibilitySettings(action, targetPackage,
                 MANAGER_PACKAGE, sManagerLaunchable);
     }
@@ -758,8 +909,8 @@ public class AutoRepairEntry extends XposedModule {
      * （如 LSPatch 的 Chain 实现）对 proceed(Object[]) 参数替换支持不完整；
      * system_server 收到的跨进程 Intent 本身是 Binder 反序列化副本，原地修改不会影响调用方。
      */
-    private static boolean mutateIntentToManager(Intent source) {
-        if (!isAccessibilitySettingsEntry(source)) {
+    private static boolean mutateIntentToManager(Intent source, String hookSource) {
+        if (!isAccessibilitySettingsEntry(source, hookSource)) {
             return false;
         }
         try {
@@ -768,7 +919,7 @@ public class AutoRepairEntry extends XposedModule {
             source.setComponent(new ComponentName(MANAGER_PACKAGE, MANAGER_MAIN_ACTIVITY));
             source.setPackage(null);
             source.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            postRedirectLog();
+            postRedirectLog(hookSource);
             return true;
         } catch (Throwable t) {
             return false;
@@ -787,8 +938,9 @@ public class AutoRepairEntry extends XposedModule {
      * @param request ActivityStarter.Request，用于读取 userId；非主用户时放行原始跳转
      * @return true 表示已接管本次启动，调用方应直接返回 START_SUCCESS 并跳过原方法
      */
-    private static boolean interceptAccessibilitySettingsFromSystem(Intent source, Object request) {
-        if (!isAccessibilitySettingsEntry(source)) {
+    private static boolean interceptAccessibilitySettingsFromSystem(
+            Intent source, Object request, String hookSource) {
+        if (!isAccessibilitySettingsEntry(source, hookSource)) {
             return false;
         }
         int userId = readRequestUserId(request);
@@ -799,13 +951,25 @@ public class AutoRepairEntry extends XposedModule {
             return false;
         }
         postSystemManagerLaunch();
-        postRedirectLog();
+        postRedirectLog(hookSource);
         return true;
     }
 
     private static int readRequestUserId(Object request) {
-        Object value = AmsInspector.getFieldValue(request, "userId");
-        return value instanceof Integer ? (Integer) value : 0;
+        if (request == null) {
+            return 0;
+        }
+        try {
+            Field field = sRequestUserIdField;
+            if (field == null) {
+                field = AmsInspector.findField(request.getClass(), "userId");
+                sRequestUserIdField = field;
+            }
+            Object value = field != null ? field.get(request) : null;
+            return value instanceof Integer ? (Integer) value : 0;
+        } catch (Throwable ignored) {
+            return 0;
+        }
     }
 
     private static void postSystemManagerLaunch() {
@@ -861,14 +1025,14 @@ public class AutoRepairEntry extends XposedModule {
         });
     }
 
-    private static void postRedirectLog() {
+    private static void postRedirectLog(String hookSource) {
         Handler handler = sHandler;
+        String msg = "系统无障碍设置入口已重定向到管理器 (hook=" + hookSource + ")";
         if (handler == null) {
-            EventLogBuffer.log("[拦截] 系统无障碍设置入口已重定向到管理器");
+            EventLogBuffer.log("[拦截] " + msg);
             return;
         }
-        handler.post(() -> EventLogBuffer.eventSkip(
-                "a11y_settings_redirect", "拦截", "系统无障碍设置入口已重定向到管理器"));
+        handler.post(() -> EventLogBuffer.eventSkip("a11y_settings_redirect", "拦截", msg));
     }
 
     private static List<Method> findMethodsWithIntentArg(Class<?> clazz, String name) {
