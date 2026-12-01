@@ -87,6 +87,8 @@ final class ServiceRepairStateMachine {
         CLEAR_CRASHED_MARKER,
         /** 服务从故障状态恢复；执行层据此记录日志/决定是否 Toast */
         NOTIFY_RECOVERED,
+        /** 连续快速失败达到长退避阈值；执行层记录警告日志并在满足亮屏与冷却条件时弹单次 Toast */
+        NOTIFY_FAST_FAIL,
         /** 用户关闭/移出锁定列表时，通知包级协调器把该成员从当前批次移除 */
         REMOVE_FROM_BATCH
     }
@@ -133,6 +135,11 @@ final class ServiceRepairStateMachine {
 
         static Effect notifyRecovered() {
             return new Effect(ActionType.NOTIFY_RECOVERED, null, 0L, 0L, false, null);
+        }
+
+        static Effect notifyFastFail(long backoffMs, String reason) {
+            return new Effect(ActionType.NOTIFY_FAST_FAIL, null, Math.max(0L, backoffMs),
+                    0L, false, reason);
         }
 
         static Effect removeFromBatch() {
@@ -364,6 +371,7 @@ final class ServiceRepairStateMachine {
     private long generation;
     private long boundAt;
     private int fastFailCount;
+    private boolean fastFailAlerted;
     private int bindRetryAttempts;
     private int bindingGraceAttempts;
     private long lastDeathAt;
@@ -382,6 +390,10 @@ final class ServiceRepairStateMachine {
 
     int getFastFailCount() {
         return fastFailCount;
+    }
+
+    boolean isFastFailAlerted() {
+        return fastFailAlerted;
     }
 
     long getLastDeathAt() {
@@ -556,6 +568,9 @@ final class ServiceRepairStateMachine {
                 lifetime = from == State.VERIFYING ? 0L : -1L;
             }
             fastFailCount = RepairPolicy.nextFastFailCount(fastFailCount, lifetime);
+            if (fastFailCount == 0) {
+                fastFailAlerted = false;
+            }
             boundAt = 0L;
         }
         lastDeathAt = snapshot.now;
@@ -608,6 +623,9 @@ final class ServiceRepairStateMachine {
                 lifetime = from == State.VERIFYING ? 0L : -1L;
             }
             fastFailCount = RepairPolicy.nextFastFailCount(fastFailCount, lifetime);
+            if (fastFailCount == 0) {
+                fastFailAlerted = false;
+            }
         }
         boundAt = 0L;
         if (snapshot.bootGraceActive) {
@@ -701,6 +719,12 @@ final class ServiceRepairStateMachine {
             return noop(from);
         }
         long delay = RepairPolicy.repairBackoffMs(fastFailCount);
+        if (RepairPolicy.shouldAlertFastFail(fastFailCount, fastFailAlerted)) {
+            fastFailAlerted = true;
+            return change(from, State.BACKOFF, "package_repair_failed",
+                    Effect.timer(TimerType.BACKOFF, delay, "package_failed"),
+                    Effect.notifyFastFail(delay, "fast_fail_" + fastFailCount));
+        }
         return change(from, State.BACKOFF, "package_repair_failed",
                 Effect.timer(TimerType.BACKOFF, delay, "package_failed"));
     }
@@ -715,6 +739,7 @@ final class ServiceRepairStateMachine {
                         ? Math.max(0L, snapshot.now - boundAt) : -1L;
                 if (RepairPolicy.shouldResetFastFail(lifetime)) {
                     fastFailCount = 0;
+                    fastFailAlerted = false;
                 } else if (fastFailCount > 0 && boundAt > 0L) {
                     // 1. 解决场景：STABILITY(5s) 到点时连接尚未满 30s 健康门槛，若不续排一次
                     //    HEALTHY_RESET 定时器，fastFailCount 将永远不会在稳定运行后自动清零。
@@ -740,6 +765,7 @@ final class ServiceRepairStateMachine {
                         ? Math.max(0L, snapshot.now - boundAt) : -1L;
                 if (RepairPolicy.shouldResetFastFail(lifetime)) {
                     fastFailCount = 0;
+                    fastFailAlerted = false;
                 }
                 if (from == State.BOUND) {
                     return stay(from, Effect.clearCrashedMarker());
@@ -818,6 +844,12 @@ final class ServiceRepairStateMachine {
         long backoff = RepairPolicy.repairBackoffMs(fastFailCount);
         // BACKOFF 定时器到点时即使还有退避值也要前进，否则会永远停在退避
         if (backoff > 0L && from != State.BACKOFF) {
+            if (RepairPolicy.shouldAlertFastFail(fastFailCount, fastFailAlerted)) {
+                fastFailAlerted = true;
+                return change(from, State.BACKOFF, reason + "_backoff",
+                        Effect.timer(TimerType.BACKOFF, backoff, reason),
+                        Effect.notifyFastFail(backoff, "fast_fail_" + fastFailCount));
+            }
             return change(from, State.BACKOFF, reason + "_backoff",
                     Effect.timer(TimerType.BACKOFF, backoff, reason));
         }
@@ -873,6 +905,7 @@ final class ServiceRepairStateMachine {
             return noop(from);
         }
         bindingGraceAttempts = 0;
+        fastFailAlerted = false;
         List<Effect> effects = new ArrayList<>();
         if (from == State.NEEDS_REPAIR || from == State.REPAIRING) {
             effects.add(Effect.removeFromBatch());
@@ -885,6 +918,7 @@ final class ServiceRepairStateMachine {
             return noop(from);
         }
         bindingGraceAttempts = 0;
+        fastFailAlerted = false;
         List<Effect> effects = new ArrayList<>();
         if (from == State.NEEDS_REPAIR || from == State.REPAIRING) {
             effects.add(Effect.removeFromBatch());

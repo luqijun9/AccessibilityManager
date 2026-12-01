@@ -527,11 +527,41 @@ public class AutoRepairEntryTest {
         assertEquals(8_000L, RepairPolicy.repairBackoffMs(3));
         assertEquals(15_000L, RepairPolicy.repairBackoffMs(4));
         assertEquals(30_000L, RepairPolicy.repairBackoffMs(5));
-        assertEquals(30_000L, RepairPolicy.repairBackoffMs(99));
+        assertEquals(60_000L, RepairPolicy.repairBackoffMs(6));
+        assertEquals(180_000L, RepairPolicy.repairBackoffMs(7));
+        assertEquals(300_000L, RepairPolicy.repairBackoffMs(8));
+        assertEquals(300_000L, RepairPolicy.repairBackoffMs(99));
         assertEquals(0L, RepairPolicy.repairBackoffMs(-1));
 
         assertTrue(RepairPolicy.shouldResetFastFail(RepairPolicy.HEALTHY_CONNECTION_MS));
         assertFalse(RepairPolicy.shouldResetFastFail(1_000L));
+    }
+
+    @Test
+    public void fastFailAlertPolicy_respectsThresholdInteractiveAndCooldown() {
+        // 未达到告警阈值（5 次）不触发
+        assertFalse(RepairPolicy.shouldAlertFastFail(4, false));
+        // 首次达到阈值且未告警过 -> 触发；已告警过 -> 抑制
+        assertTrue(RepairPolicy.shouldAlertFastFail(5, false));
+        assertFalse(RepairPolicy.shouldAlertFastFail(5, true));
+        assertFalse(RepairPolicy.shouldAlertFastFail(8, true));
+
+        long cooldown = RepairPolicy.FAST_FAIL_TOAST_COOLDOWN_MS;
+        long t0 = 1_000_000L;
+        // 息屏状态绝不弹 Toast
+        assertFalse(RepairPolicy.shouldShowFastFailToast(false, null, t0, cooldown));
+        // 亮屏首次允许
+        assertTrue(RepairPolicy.shouldShowFastFailToast(true, null, t0, cooldown));
+        // 冷却期内抑制，满冷却后恢复允许，时钟回拨按过期放行
+        assertFalse(RepairPolicy.shouldShowFastFailToast(true, t0, t0 + cooldown - 1L, cooldown));
+        assertTrue(RepairPolicy.shouldShowFastFailToast(true, t0, t0 + cooldown, cooldown));
+        assertTrue(RepairPolicy.shouldShowFastFailToast(true, t0, t0 - 10L, cooldown));
+
+        // 死亡路径全系统进程枚举节流：仅在 <2 次或调试模式下全量枚举
+        assertTrue(RepairPolicy.shouldCollectProcessSummaryOnDeath(0, false));
+        assertTrue(RepairPolicy.shouldCollectProcessSummaryOnDeath(1, false));
+        assertFalse(RepairPolicy.shouldCollectProcessSummaryOnDeath(2, false));
+        assertTrue(RepairPolicy.shouldCollectProcessSummaryOnDeath(5, true));
     }
 
     @Test

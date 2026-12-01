@@ -27,6 +27,7 @@ final class PackageRepairCoordinator {
     static final String STATE_MODULE_START_AT = "module_start_at";
     static final String STATE_FIRST_CONNECT_AT = "first_connect_at";
     static final String STATE_LAST_PKG_KILL_AT = "last_pkg_kill_at";
+    static final String STATE_LAST_FAST_FAIL_TOAST_AT = "last_fast_fail_toast_at";
     static final String STATE_USER_DISABLED_KEYS = "user_disabled_keys";
 
     /**
@@ -134,6 +135,7 @@ final class PackageRepairCoordinator {
     private static final List<String> sPackageRepairQueue = new ArrayList<>();
     private static final List<String> sActiveRepairBatch = new ArrayList<>();
     private static final Map<String, Long> sLastPackageKillAt = new HashMap<>();
+    private static final Map<String, Long> sLastFastFailToastAt = new HashMap<>();
 
     // 单轨批量补回队列（由 FSM RESTORING/REQUEST_RESTORE 唯一驱动）
     private static final Set<ComponentKey> sPendingRestoreKeys = new LinkedHashSet<>();
@@ -544,6 +546,9 @@ final class PackageRepairCoordinator {
                 case NOTIFY_RECOVERED:
                     notifyMachineRecovered(component, transition.getFrom());
                     break;
+                case NOTIFY_FAST_FAIL:
+                    notifyFastFailAlert(component, effect.getDelayMs(), effect.getReason());
+                    break;
                 case REMOVE_FROM_BATCH:
                     removeFromPackageRepair(component);
                     break;
@@ -608,6 +613,48 @@ final class PackageRepairCoordinator {
             EventLogBuffer.event("保活", "服务已恢复就绪（无需额外重启）: " + key,
                     "action=fsm_recovered from=" + from);
         }
+    }
+
+    /**
+     * 连续快速失败达到长退避阈值时记录警告并按护栏弹单次 Toast。
+     *
+     * <p>1. 解决的真实场景：当无障碍服务因应用自身崩溃或 OEM 后台强杀策略持续拉不起来时，
+     *    模块已自动禁止强杀并进入 30s~300s 退避，此时需及时提示用户前往检查，避免误以为仍在正常保活。
+     * <p>2. 前置假设与判断边界：状态机保证单轮故障（计数清零前）只下发 1 次；
+     *    执行层额外校验非演练模式、亮屏可交互、以及同服务 30 分钟冷却窗口，防止息屏唤醒与打扰。
+     * <p>3. 兜底补偿策略：即便 Toast 因息屏/冷却/开关关闭被抑制，持久 {@code 警告} 事件依然写入日志。
+     */
+    private static void notifyFastFailAlert(ComponentName component, long backoffMs,
+            String reason) {
+        if (component == null) {
+            return;
+        }
+        String key = component.flattenToString();
+        ServiceRepairStateMachine machine = sMachines.get(key);
+        int fastFailCount = machine == null ? 0 : machine.getFastFailCount();
+        long backoffSec = Math.max(0L, backoffMs) / 1000L;
+        EventLogBuffer.event("警告",
+                "连续恢复失败，已降低重试频率: " + key + " (下次退避=" + backoffSec + "s)",
+                "action=fsm_fast_fail_alert fastFail=" + fastFailCount
+                        + " backoffMs=" + backoffMs
+                        + " reason=" + (reason == null ? "" : reason)
+                        + " " + ModuleConfigStore.getPowerStateSummary());
+        if (ModuleConfigStore.isDryRun()) {
+            EventLogBuffer.log("fast-fail toast suppressed (dryRun): " + key);
+            return;
+        }
+        long now = SystemClock.elapsedRealtime();
+        boolean interactive = ModuleConfigStore.isInteractive();
+        Long lastToastAt = sLastFastFailToastAt.get(key);
+        if (!RepairPolicy.shouldShowFastFailToast(
+                interactive, lastToastAt, now, RepairPolicy.FAST_FAIL_TOAST_COOLDOWN_MS)) {
+            EventLogBuffer.log("fast-fail toast suppressed (interactive=" + interactive
+                    + ", cooldown): " + key);
+            return;
+        }
+        sLastFastFailToastAt.put(key, now);
+        ModuleConfigStore.showModuleToast(
+                ModuleConfigStore.getAppLabel(component) + " 无障碍连续恢复失败，已降低重试频率");
     }
 
     /**
@@ -1229,6 +1276,7 @@ final class PackageRepairCoordinator {
         state.put(STATE_MODULE_START_AT, sModuleStartAt);
         state.put(STATE_FIRST_CONNECT_AT, sFirstServiceConnectAt);
         state.put(STATE_LAST_PKG_KILL_AT, new HashMap<>(sLastPackageKillAt));
+        state.put(STATE_LAST_FAST_FAIL_TOAST_AT, new HashMap<>(sLastFastFailToastAt));
         state.put(STATE_USER_DISABLED_KEYS, new ArrayList<>(sUserDisabledKeys));
     }
 
@@ -1249,6 +1297,15 @@ final class PackageRepairCoordinator {
             for (Map.Entry<?, ?> entry : ((Map<?, ?>) lastPkgKill).entrySet()) {
                 if (entry.getKey() instanceof String && entry.getValue() instanceof Long) {
                     sLastPackageKillAt.put((String) entry.getKey(), (Long) entry.getValue());
+                }
+            }
+        }
+        Object lastFastFailToast = state.get(STATE_LAST_FAST_FAIL_TOAST_AT);
+        if (lastFastFailToast instanceof Map) {
+            sLastFastFailToastAt.clear();
+            for (Map.Entry<?, ?> entry : ((Map<?, ?>) lastFastFailToast).entrySet()) {
+                if (entry.getKey() instanceof String && entry.getValue() instanceof Long) {
+                    sLastFastFailToastAt.put((String) entry.getKey(), (Long) entry.getValue());
                 }
             }
         }
@@ -1283,6 +1340,7 @@ final class PackageRepairCoordinator {
         }
         sPostBootCheckRunnable = null;
         sLastPackageKillAt.clear();
+        sLastFastFailToastAt.clear();
         sMachines.clear();
         sMachineTimers.clear();
         sPendingMachineSync.clear();

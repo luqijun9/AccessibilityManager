@@ -657,6 +657,26 @@ final class ModuleConfigStore {
         return sb.length() == 0 ? "powerSave=unknown" : sb.toString();
     }
 
+    /** 判断屏幕当前是否处于亮屏可交互状态，用于抑制息屏期间的异常 Toast 提示。 */
+    static boolean isInteractive() {
+        Context ctx = sContext;
+        if (ctx == null) {
+            return false;
+        }
+        try {
+            PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+            if (pm == null) {
+                return true;
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT_WATCH) {
+                return pm.isInteractive();
+            }
+            return true;
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
     static String getPackageProcessSummary(String pkg) {
         Context ctx = sContext;
         if (ctx == null || pkg == null || pkg.isEmpty()) {

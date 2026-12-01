@@ -77,16 +77,27 @@ public final class RepairPolicy {
     static final long HEALTHY_CONNECTION_MS = 30_000L;
     /** 连接存活不足 5 秒视为快速失败：累计计数并逐步拉长下一次修复间隔 */
     static final long SHORT_LIVED_CONNECTION_MS = 5_000L;
-    static final int MAX_FAST_FAIL_COUNT = 6;
+    static final int MAX_FAST_FAIL_COUNT = 8;
     /** 快速失败达到 2 次后，后续修复只做关开、不再强杀，避免 OEM 杀循环被强杀放大 */
     static final int FAST_FAIL_KILL_DISABLE_THRESHOLD = 2;
     /**
+     * 连续快速失败告警阈值：达到第 5 次（进入 >=30s 长退避区间）时判定为异常循环，
+     * 触发单轮一次的用户可见提醒（避开 1~2 次偶发 OEM 瞬态查杀的误报）。
+     */
+    static final int FAST_FAIL_ALERT_THRESHOLD = 5;
+    /** 单服务异常 Toast 最小间隔（30 分钟），防止极端场景下重复打扰用户。 */
+    static final long FAST_FAIL_TOAST_COOLDOWN_MS = 30 * 60 * 1000L;
+    /**
      * 快速失败退避表（下标为计数）：
-     * 0/1 次不额外等待；2 次 3s；3 次 8s；4 次 15s；5 次及以上 30s 封顶。
-     * 这里不是硬性重试上限，仍然无限重试，只是把修复节奏拉开。
+     *
+     * <p>1. 解决的真实场景与 OEM 行为：目标应用自身启动即崩溃或被 OEM 省电策略持续秒杀时，
+     *    若永远停在 30s 封顶无限重试，亮屏/浅睡期间会持续唤醒 SettingsProvider 并反复冷启动进程造成显著耗电。
+     * <p>2. 前置假设与判断边界：0/1 次 0s（快速响应偶发崩溃）；2 次 3s；3 次 8s；4 次 15s；
+     *    5 次 30s；6 次 60s；7 次 180s；8 次及以上 300s（5 分钟）封顶。
+     * <p>3. 兜底补偿策略：不设硬性放弃上限，仍以 5 分钟低频尝试自愈；一旦服务稳定存活满 30s，计数即刻清零。
      */
     private static final long[] REPAIR_BACKOFF_MS = {
-            0L, 0L, 3_000L, 8_000L, 15_000L, 30_000L, 30_000L
+            0L, 0L, 3_000L, 8_000L, 15_000L, 30_000L, 60_000L, 180_000L, 300_000L
     };
 
     private RepairPolicy() {
@@ -374,6 +385,53 @@ public final class RepairPolicy {
     static long repairBackoffMs(int fastFailCount) {
         int index = Math.max(0, Math.min(fastFailCount, REPAIR_BACKOFF_MS.length - 1));
         return REPAIR_BACKOFF_MS[index];
+    }
+
+    /**
+     * 判断当前快速失败是否应当在本轮故障内触发一次异常告警。
+     *
+     * <p>1. 解决的真实场景：服务持续崩溃拉不起来时，需要通知用户排查应用自身或系统省电限制，
+     *    但每 30s~300s 退避重入一次都要弹提示会造成严重刷屏。
+     * <p>2. 前置假设与判断边界：仅当本轮尚未告警（{@code !alreadyAlerted}）且快速失败达到
+     *    {@link #FAST_FAIL_ALERT_THRESHOLD}（5 次）时触发；恢复稳定清零计数后可重新获准告警。
+     * <p>3. 兜底策略：已告警期间后续退避周期直接静默退避，绝不重复触发。
+     */
+    static boolean shouldAlertFastFail(int fastFailCount, boolean alreadyAlerted) {
+        return !alreadyAlerted && fastFailCount >= FAST_FAIL_ALERT_THRESHOLD;
+    }
+
+    /**
+     * 判断本次连续快速失败告警是否允许向屏幕弹出 Toast 提示。
+     *
+     * <p>1. 解决的真实场景：息屏待机期间服务崩溃弹 Toast 用户看不到且会额外唤醒主线程渲染队列；
+     *    同一服务短时间反复重启清零又崩溃时也会频繁打扰用户。
+     * <p>2. 前置假设与判断边界：必须处于亮屏交互态（{@code interactive}），且距离上次同服务 Toast
+     *    已满 {@code cooldownMs}（30 分钟）；时钟回拨（{@code now < lastToastAt}）按冷却过期放行。
+     * <p>3. 兜底策略：即使 Toast 被抑制，上层仍会记录持久 {@code 警告} 事件日志供事后排查。
+     */
+    static boolean shouldShowFastFailToast(boolean interactive, Long lastToastAt,
+            long now, long cooldownMs) {
+        if (!interactive) {
+            return false;
+        }
+        if (lastToastAt != null && cooldownMs > 0L
+                && now >= lastToastAt && now - lastToastAt < cooldownMs) {
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * 判断 {@code binderDied} 诊断日志是否需要枚举全系统进程与服务列表。
+     *
+     * <p>1. 解决的真实场景：{@code getPackageProcessSummary} 会调用 {@code getRunningAppProcesses()}
+     *    和 {@code getRunningServices(Integer.MAX_VALUE)}；服务连续快速失败循环期间每次掉线都全量枚举
+     *    会带来不必要的 Binder IPC 与 CPU 消耗。
+     * <p>2. 前置假设与判断边界：仅在初始崩溃（{@code fastFailCount < 2}）或手动开启调试开关时采集全量进程摘要。
+     * <p>3. 兜底策略：高频失败期降级输出 {@code skipped(fastFail=...)} 占位元数据，保留完整状态机流转日志。
+     */
+    static boolean shouldCollectProcessSummaryOnDeath(int fastFailCount, boolean debugEnabled) {
+        return debugEnabled || fastFailCount < FAST_FAIL_KILL_DISABLE_THRESHOLD;
     }
 
     /**

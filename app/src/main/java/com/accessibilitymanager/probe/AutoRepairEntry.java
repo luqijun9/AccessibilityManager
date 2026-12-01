@@ -1225,14 +1225,21 @@ public class AutoRepairEntry extends XposedModule {
             sLastDied.put(key, now);
         }
 
+        ServiceRepairStateMachine machine = PackageRepairCoordinator.getMachine(key);
+        int fastFail = machine == null ? 0 : machine.getFastFailCount();
+        // 高次快速失败循环期间且未开调试开关时跳过全系统进程/服务枚举，降低反复崩溃下的 Binder IPC 与耗电
+        String processSummary = RepairPolicy.shouldCollectProcessSummaryOnDeath(
+                fastFail, ModuleConfigStore.isDebugCacheEnabled())
+                ? ModuleConfigStore.getPackageProcessSummary(component.getPackageName())
+                : ("runningPids=skipped(fastFail=" + fastFail + ")");
+
         EventLogBuffer.event("检测", "崩溃/断开: " + key,
                 "hook=binderDied conn=" + AmsInspector.connId(connection)
                         + " crashed=" + crashed
                         + " iface=" + hasInterface
                         + " enabled=" + ModuleConfigStore.isModuleEnabled()
                         + " dryRun=" + ModuleConfigStore.isDryRun()
-                        + " " + ModuleConfigStore.getPackageProcessSummary(
-                                component.getPackageName())
+                        + " " + processSummary
                         + " " + ModuleConfigStore.getPowerStateSummary());
         PackageRepairCoordinator.handleServiceEvent(component,
                 ServiceRepairStateMachine.Event.binderDied(newerConnectionBound));

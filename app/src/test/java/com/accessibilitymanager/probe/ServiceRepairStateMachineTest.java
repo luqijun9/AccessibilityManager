@@ -1175,4 +1175,168 @@ public class ServiceRepairStateMachineTest {
         assertFalse(t.hasEffect(ServiceRepairStateMachine.ActionType.REQUEST_RESTORE));
         assertEquals(8_000L, t.findTimer(ServiceRepairStateMachine.TimerType.BOOT_GRACE).getDelayMs());
     }
+
+    @Test
+    public void fastFail_reachingAlertThreshold_emitsNotifyOnceExtendsBackoffAndResetsAfterHealthyRun() {
+        ServiceRepairStateMachine machine = new ServiceRepairStateMachine();
+        long t = 1_000L;
+        ServiceRepairStateMachine.Transition sync = machine.handle(
+                ServiceRepairStateMachine.Event.sync(), snapshot(t));
+        t += RepairPolicy.FSM_SETTLE_MS;
+        machine.handle(ServiceRepairStateMachine.Event.timer(
+                ServiceRepairStateMachine.TimerType.SETTLE, sync.getGeneration()), snapshot(t));
+
+        long[] expectedBackoffs = {
+                0L,       // fastFail=1 -> 直接 NEEDS_REPAIR
+                3_000L,   // fastFail=2
+                8_000L,   // fastFail=3
+                15_000L,  // fastFail=4
+                30_000L,  // fastFail=5 -> 首次触发 NOTIFY_FAST_FAIL
+                60_000L,  // fastFail=6
+                180_000L, // fastFail=7
+                300_000L  // fastFail=8 -> 5 分钟封顶
+        };
+
+        int notifyCount = 0;
+        for (int round = 1; round <= 8; round++) {
+            machine.handle(ServiceRepairStateMachine.Event.packageRepairStarted(), snapshot(t));
+            t += 500L;
+            ServiceRepairStateMachine.Transition applied = machine.handle(
+                    ServiceRepairStateMachine.Event.packageRepairApplied(), snapshot(t));
+            t += RepairPolicy.FSM_VERIFY_MS;
+            ServiceRepairStateMachine.Transition verifyFail = machine.handle(
+                    ServiceRepairStateMachine.Event.timer(
+                            ServiceRepairStateMachine.TimerType.VERIFY, applied.getGeneration()),
+                    snapshot(t));
+
+            assertEquals(round, machine.getFastFailCount());
+            long expectedBackoff = expectedBackoffs[round - 1];
+            if (expectedBackoff == 0L) {
+                assertEquals(ServiceRepairStateMachine.State.NEEDS_REPAIR, verifyFail.getTo());
+                assertFalse(verifyFail.hasEffect(ServiceRepairStateMachine.ActionType.NOTIFY_FAST_FAIL));
+            } else {
+                assertEquals(ServiceRepairStateMachine.State.BACKOFF, verifyFail.getTo());
+                assertEquals(expectedBackoff,
+                        verifyFail.findTimer(ServiceRepairStateMachine.TimerType.BACKOFF).getDelayMs());
+
+                ServiceRepairStateMachine.Effect notify = verifyFail.findEffect(
+                        ServiceRepairStateMachine.ActionType.NOTIFY_FAST_FAIL);
+                if (round == RepairPolicy.FAST_FAIL_ALERT_THRESHOLD) {
+                    assertNotNull("第 5 次快速失败必须触发单次异常提醒", notify);
+                    assertEquals(30_000L, notify.getDelayMs());
+                    assertTrue(machine.isFastFailAlerted());
+                    notifyCount++;
+                } else {
+                    assertNull("其它次数不应重复触发异常提醒: round=" + round, notify);
+                }
+
+                t += expectedBackoff;
+                ServiceRepairStateMachine.Transition retry = machine.handle(
+                        ServiceRepairStateMachine.Event.timer(
+                                ServiceRepairStateMachine.TimerType.BACKOFF,
+                                verifyFail.getGeneration()),
+                        snapshot(t));
+                assertEquals(ServiceRepairStateMachine.State.NEEDS_REPAIR, retry.getTo());
+            }
+        }
+        assertEquals(1, notifyCount);
+
+        // 恢复绑定并稳定运行满 30s 后，fastFailCount 与 fastFailAlerted 均须清零
+        ServiceRepairStateMachine.Snapshot boundSnap = snapshot(t);
+        boundSnap.bound = true;
+        ServiceRepairStateMachine.Transition recovered = machine.handle(
+                ServiceRepairStateMachine.Event.initialized(true), boundSnap);
+        assertEquals(ServiceRepairStateMachine.State.BOUND, recovered.getTo());
+        ServiceRepairStateMachine.Effect stability = recovered.findTimer(
+                ServiceRepairStateMachine.TimerType.STABILITY);
+        assertNotNull(stability);
+
+        t += RepairPolicy.FSM_STABILITY_MS;
+        boundSnap = snapshot(t);
+        boundSnap.bound = true;
+        ServiceRepairStateMachine.Transition stabilityDone = machine.handle(
+                ServiceRepairStateMachine.Event.timer(
+                        ServiceRepairStateMachine.TimerType.STABILITY, stability.getGeneration()),
+                boundSnap);
+        ServiceRepairStateMachine.Effect healthyReset = stabilityDone.findTimer(
+                ServiceRepairStateMachine.TimerType.HEALTHY_RESET);
+        assertNotNull(healthyReset);
+
+        t += healthyReset.getDelayMs();
+        boundSnap = snapshot(t);
+        boundSnap.bound = true;
+        machine.handle(ServiceRepairStateMachine.Event.timer(
+                ServiceRepairStateMachine.TimerType.HEALTHY_RESET, healthyReset.getGeneration()),
+                boundSnap);
+        assertEquals(0, machine.getFastFailCount());
+        assertFalse("稳定满 30s 清零后，下一轮故障允许再次提醒", machine.isFastFailAlerted());
+    }
+
+    @Test
+    public void fastFailAlerted_resetsOnUserDisableAndUnmanaged() {
+        ServiceRepairStateMachine m1 = new ServiceRepairStateMachine();
+        long t = 1_000L;
+        ServiceRepairStateMachine.Transition sync = m1.handle(
+                ServiceRepairStateMachine.Event.sync(), snapshot(t));
+        t += RepairPolicy.FSM_SETTLE_MS;
+        m1.handle(ServiceRepairStateMachine.Event.timer(
+                ServiceRepairStateMachine.TimerType.SETTLE, sync.getGeneration()), snapshot(t));
+
+        for (int round = 1; round <= RepairPolicy.FAST_FAIL_ALERT_THRESHOLD; round++) {
+            m1.handle(ServiceRepairStateMachine.Event.packageRepairStarted(), snapshot(t));
+            t += 500L;
+            ServiceRepairStateMachine.Transition applied = m1.handle(
+                    ServiceRepairStateMachine.Event.packageRepairApplied(), snapshot(t));
+            t += RepairPolicy.FSM_VERIFY_MS;
+            ServiceRepairStateMachine.Transition fail = m1.handle(
+                    ServiceRepairStateMachine.Event.timer(
+                            ServiceRepairStateMachine.TimerType.VERIFY, applied.getGeneration()),
+                    snapshot(t));
+            long backoff = RepairPolicy.repairBackoffMs(round);
+            if (backoff > 0L && round < RepairPolicy.FAST_FAIL_ALERT_THRESHOLD) {
+                t += backoff;
+                m1.handle(ServiceRepairStateMachine.Event.timer(
+                        ServiceRepairStateMachine.TimerType.BACKOFF, fail.getGeneration()),
+                        snapshot(t));
+            }
+        }
+        assertTrue(m1.isFastFailAlerted());
+
+        ServiceRepairStateMachine.Snapshot disabled = snapshot(t + 100L);
+        disabled.userDisabled = true;
+        m1.handle(ServiceRepairStateMachine.Event.userDisable(), disabled);
+        assertFalse(m1.isFastFailAlerted());
+
+        // 同样验证移出锁定列表也会复位告警状态
+        ServiceRepairStateMachine m2 = new ServiceRepairStateMachine();
+        t = 1_000L;
+        sync = m2.handle(ServiceRepairStateMachine.Event.sync(), snapshot(t));
+        t += RepairPolicy.FSM_SETTLE_MS;
+        m2.handle(ServiceRepairStateMachine.Event.timer(
+                ServiceRepairStateMachine.TimerType.SETTLE, sync.getGeneration()), snapshot(t));
+        for (int round = 1; round <= RepairPolicy.FAST_FAIL_ALERT_THRESHOLD; round++) {
+            m2.handle(ServiceRepairStateMachine.Event.packageRepairStarted(), snapshot(t));
+            t += 500L;
+            ServiceRepairStateMachine.Transition applied = m2.handle(
+                    ServiceRepairStateMachine.Event.packageRepairApplied(), snapshot(t));
+            t += RepairPolicy.FSM_VERIFY_MS;
+            ServiceRepairStateMachine.Transition fail = m2.handle(
+                    ServiceRepairStateMachine.Event.timer(
+                            ServiceRepairStateMachine.TimerType.VERIFY, applied.getGeneration()),
+                    snapshot(t));
+            long backoff = RepairPolicy.repairBackoffMs(round);
+            if (backoff > 0L && round < RepairPolicy.FAST_FAIL_ALERT_THRESHOLD) {
+                t += backoff;
+                m2.handle(ServiceRepairStateMachine.Event.timer(
+                        ServiceRepairStateMachine.TimerType.BACKOFF, fail.getGeneration()),
+                        snapshot(t));
+            }
+        }
+        assertTrue(m2.isFastFailAlerted());
+
+        ServiceRepairStateMachine.Snapshot unmanaged = snapshot(t + 100L);
+        unmanaged.managed = false;
+        m2.handle(ServiceRepairStateMachine.Event.managedChanged(), unmanaged);
+        assertFalse(m2.isFastFailAlerted());
+    }
 }
