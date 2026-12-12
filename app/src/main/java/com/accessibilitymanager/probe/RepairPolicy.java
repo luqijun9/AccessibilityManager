@@ -1036,5 +1036,47 @@ public final class RepairPolicy {
         }
         return sb.toString();
     }
+
+    /**
+     * 解析并白名单校验通过 ADB Settings 通道（{@code a11y_module_debug_cmd}）下发的调试命令。
+     *
+     * <p>1. 解决的真实场景：联调与排障时需要通过 {@code adb shell settings put secure} 直接触发
+     *    一键暂停/恢复、诊断快照采集（{@code dump_info}）、手动扫描或单服务启停以复现现场。
+     * <p>2. 前置假设与判断边界：
+     *    - 剥离末尾 {@code #<nonce>} 去重后缀后仅放行白名单指令（{@code one_key_pause}、
+     *      {@code one_key_resume}、{@code dump_info}、{@code scan}，以及校验过
+     *      {@link ComponentKey#parse} 的 {@code enable:} / {@code disable:}）；
+     *    - 拒绝 {@code debug_kill}、{@code enable_module} 等高危或任意配置改写命令；
+     *    - 调用方须额外校验全局调试开关已开启（{@code a11y_module_debug == 1}）。
+     * <p>3. 兜底补偿策略：任何格式错误、空白串或未命中白名单的命令一律返回 {@code null} 并忽略。
+     */
+    static String parseDebugCommand(String rawValue) {
+        if (rawValue == null) {
+            return null;
+        }
+        String trimmed = rawValue.trim();
+        if (trimmed.isEmpty()) {
+            return null;
+        }
+        int hash = trimmed.lastIndexOf('#');
+        String body = hash >= 0 ? trimmed.substring(0, hash).trim() : trimmed;
+        if (body.isEmpty()) {
+            return null;
+        }
+        if ("one_key_pause".equals(body)
+                || "one_key_resume".equals(body)
+                || "dump_info".equals(body)
+                || "scan".equals(body)) {
+            return body;
+        }
+        if (body.startsWith("enable:") || body.startsWith("disable:")) {
+            int colon = body.indexOf(':');
+            String comp = body.substring(colon + 1).trim();
+            if (ComponentKey.parse(comp) != null) {
+                return body.substring(0, colon + 1) + comp;
+            }
+        }
+        return null;
+    }
 }
 

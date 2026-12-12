@@ -801,6 +801,74 @@ final class AmsInspector {
     }
 
     /**
+     * 采集所有可见 UserState 的 {@code mBoundServices} 与 {@code mComponentNameToServiceMap} 实时明细，
+     * 供 {@code dump_info} 诊断展示每个连接的 {@code mId}、{@code reqKey} 与绑定态。
+     */
+    static String dumpBoundServicesDetail() {
+        List<UserStateEntry> entries = collectUniqueUserStateEntries();
+        if (entries.isEmpty()) {
+            return "  (无可用 UserState)\n";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int idx = 0; idx < entries.size(); idx++) {
+            UserStateEntry entry = entries.get(idx);
+            if (entry == null || entry.userState == null) {
+                continue;
+            }
+            final List<Object> boundList = new ArrayList<>();
+            final Map<Object, Object> mapSnapshot = new HashMap<>();
+            Runnable reader = () -> {
+                Object boundServices = getFieldValue(entry.userState, "mBoundServices");
+                if (boundServices instanceof Iterable) {
+                    for (Object item : (Iterable<?>) boundServices) {
+                        if (item != null) {
+                            boundList.add(item);
+                        }
+                    }
+                }
+                Object map = getFieldValue(entry.userState, "mComponentNameToServiceMap");
+                if (map instanceof Map) {
+                    for (Map.Entry<?, ?> kv : ((Map<?, ?>) map).entrySet()) {
+                        if (kv.getKey() != null && kv.getValue() != null) {
+                            mapSnapshot.put(kv.getKey(), kv.getValue());
+                        }
+                    }
+                }
+            };
+            if (entry.lock != null) {
+                synchronized (entry.lock) {
+                    reader.run();
+                }
+            } else {
+                reader.run();
+            }
+
+            Object userId = getFieldValue(entry.userState, "mUserId");
+            sb.append("  [UserState #").append(idx).append(" userId=").append(userId)
+                    .append(" boundCount=").append(boundList.size())
+                    .append(" mapCount=").append(mapSnapshot.size()).append("]\n");
+            for (Object item : boundList) {
+                ComponentName cn = getComponentName(item);
+                Object mId = getFieldValue(item, "mId");
+                Object reqKey = getFieldValue(item, "mRequestFilterKeyEvents");
+                Object info = getFieldValue(item, "mAccessibilityServiceInfo");
+                Object crashed = info == null ? null : getFieldValue(info, "crashed");
+                boolean bound = probeConnection(item).isBound();
+                boolean mapCurrent = cn != null && mapSnapshot.get(cn) == item;
+                sb.append("  - ").append(cn == null ? "null" : cn.flattenToShortString())
+                        .append(" conn=").append(connId(item))
+                        .append(" mId=").append(mId)
+                        .append(" bound=").append(bound)
+                        .append(" reqKey=").append(reqKey)
+                        .append(" mapCurrent=").append(mapCurrent)
+                        .append(" crashed=").append(crashed)
+                        .append('\n');
+            }
+        }
+        return sb.toString();
+    }
+
+    /**
      * 在连接自身的 {@code mLock} 同步保护下探测绑定状态。
      */
     static ConnectionBindProbe.Result probeWithConnectionLock(Object connection) {

@@ -564,16 +564,30 @@ final class EventLogBuffer {
                             .append('\n');
                 }
             }
+            sb.append("\n--- AMS mBoundServices 实时明细 ---\n");
+            sb.append(AmsInspector.dumpBoundServicesDetail());
+
+            String header = sb.toString();
+            StringBuilder fullSb = new StringBuilder(header);
+            String secureDump = header;
             synchronized (sEventLock) {
                 if (!sRawTraceLines.isEmpty()) {
-                    sb.append("\n--- 模块底层原始轨迹 (最近 ")
-                            .append(sRawTraceLines.size()).append(" 条) ---\n");
+                    String traceHeader = "\n--- 模块底层原始轨迹 (最近 "
+                            + sRawTraceLines.size() + " 条) ---\n";
+                    fullSb.append(traceHeader);
                     for (String traceLine : sRawTraceLines) {
-                        sb.append(traceLine).append('\n');
+                        fullSb.append(traceLine).append('\n');
+                    }
+                    int remainingBudget = SECURE_MAX_CHARS - header.length() - traceHeader.length() - 16;
+                    if (remainingBudget > 128) {
+                        String tailTrace = buildTailWithinCharLimit(sRawTraceLines, remainingBudget);
+                        if (!tailTrace.isEmpty()) {
+                            secureDump = header + traceHeader + tailTrace;
+                        }
                     }
                 }
             }
-            String fullDump = sb.toString();
+            String fullDump = fullSb.toString();
             if (receiver != null) {
                 try {
                     Bundle b = new Bundle();
@@ -584,7 +598,7 @@ final class EventLogBuffer {
                 }
             }
             Settings.Secure.putString(resolver, AutoRepairEntry.KEY_DUMP,
-                    truncateToCharLimit(fullDump, SECURE_MAX_CHARS));
+                    truncateToCharLimit(secureDump, SECURE_MAX_CHARS));
         } catch (Throwable t) {
             log("dump info failed: " + t);
             String err = "采集失败: " + t;

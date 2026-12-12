@@ -116,6 +116,8 @@ final class ModuleConfigStore {
                 false, observer);
         resolver.registerContentObserver(Settings.Secure.getUriFor(AutoRepairEntry.KEY_DEBUG_KILL),
                 false, observer);
+        resolver.registerContentObserver(Settings.Secure.getUriFor(AutoRepairEntry.KEY_DEBUG_CMD),
+                false, observer);
         resolver.registerContentObserver(Settings.Secure.getUriFor(AutoRepairEntry.KEY_FIX_MODE),
                 false, observer);
         resolver.registerContentObserver(Settings.Secure.getUriFor(AutoRepairEntry.KEY_FIX_DISABLED),

@@ -3,6 +3,7 @@ package com.accessibilitymanager.probe;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
@@ -1349,6 +1350,25 @@ public class AutoRepairEntryTest {
         // 5. 时钟回拨按冷却过期放行
         assertTrue(RepairPolicy.shouldReinitKeeperAfterSweep(
                 true, true, true, true, 10_000L, 9_000L, cooldown));
+    }
+
+    @Test
+    public void parseDebugCommand_enforcesWhitelistAndStripsNonce() {
+        assertEquals("one_key_pause", RepairPolicy.parseDebugCommand("one_key_pause#123"));
+        assertEquals("one_key_resume", RepairPolicy.parseDebugCommand("one_key_resume"));
+        assertEquals("dump_info", RepairPolicy.parseDebugCommand("dump_info#1"));
+        assertEquals("scan", RepairPolicy.parseDebugCommand(" scan #99 "));
+        assertEquals("enable:pkg/.Cls", RepairPolicy.parseDebugCommand("enable:pkg/.Cls#2"));
+        assertEquals("disable:pkg/pkg.Cls", RepairPolicy.parseDebugCommand("disable:pkg/pkg.Cls"));
+
+        assertNull(RepairPolicy.parseDebugCommand(null));
+        assertNull(RepairPolicy.parseDebugCommand(""));
+        assertNull(RepairPolicy.parseDebugCommand("   "));
+        assertNull(RepairPolicy.parseDebugCommand("#123"));
+        assertNull(RepairPolicy.parseDebugCommand("debug_kill:com.example/.Svc"));
+        assertNull(RepairPolicy.parseDebugCommand("enable_module:0"));
+        assertNull(RepairPolicy.parseDebugCommand("enable:bad"));
+        assertNull(RepairPolicy.parseDebugCommand("unknown_cmd#1"));
     }
 
     private static final class FakeHookHandle implements XposedInterface.HookHandle {

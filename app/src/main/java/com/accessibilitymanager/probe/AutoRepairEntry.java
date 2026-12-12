@@ -13,11 +13,13 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.Message;
 import android.os.PowerManager;
 import android.os.ResultReceiver;
 import android.os.SystemClock;
 import android.provider.Settings;
 import android.util.Log;
+import android.view.KeyEvent;
 
 import com.accessibilitymanager.BuildConfig;
 
@@ -55,6 +57,11 @@ public class AutoRepairEntry extends XposedModule {
     static final String HOOK_ID_BIND_LOCKED = "a11y_repair_bind_locked";
     static final String HOOK_ID_UNBIND_LOCKED = "a11y_repair_unbind_locked";
     static final String HOOK_ID_REDIRECT_SETTINGS = "a11y_repair_settings_redirect";
+    static final String HOOK_ID_ON_KEY_EVENT = "a11y_repair_on_key_event";
+    static final String HOOK_ID_KEY_RESULT = "a11y_repair_key_result";
+    static final String HOOK_ID_KEY_TIMEOUT = "a11y_repair_key_timeout";
+    private static final String KEY_EVENT_DISPATCHER_CLASS =
+            "com.android.server.accessibility.KeyEventDispatcher";
 
     // ── 系统无障碍设置跳转拦截 ────────────────────────────────────────
     /**
@@ -90,6 +97,8 @@ public class AutoRepairEntry extends XposedModule {
     static final String KEY_SCAN = "a11y_module_scan";
     static final String KEY_DEBUG = "a11y_module_debug";
     static final String KEY_DEBUG_KILL = "a11y_module_debug_kill";
+    /** ADB 调试命令通道（受 a11y_module_debug=1 与命令白名单双重约束）。 */
+    static final String KEY_DEBUG_CMD = "a11y_module_debug_cmd";
     /**
      * 实验开关：暂停“主动解绑重复连接”，只保留只读诊断。
      */
@@ -188,6 +197,7 @@ public class AutoRepairEntry extends XposedModule {
     private static final Map<String, InitEventRecord> sLastInit = new HashMap<>();
     private static String sLastDebugKillPkg;
     private static long sLastDebugKillAt;
+    private static String sLastDebugCmdValue;
 
     /** 记录最近一次 initializeService 的连接对象与成败结果，供成败/换连接区分去重。 */
     private static final class InitEventRecord {
@@ -459,6 +469,7 @@ public class AutoRepairEntry extends XposedModule {
         sPowerSaveInitialized = false;
         sLastDebugKillPkg = null;
         sLastDebugKillAt = 0L;
+        sLastDebugCmdValue = null;
         sMountedHookIds.clear();
         sMountedRedirectHooks = "";
         sStarterRequestField = null;
@@ -645,8 +656,9 @@ public class AutoRepairEntry extends XposedModule {
                 sMountedHookIds.add(HOOK_ID_UNBIND_LOCKED);
             }
 
-            // 系统无障碍设置跳转拦截：独立安装，挂载失败不影响服务保活主链路
+            // 系统无障碍设置跳转拦截与调试级按键派发观测：独立安装，挂载失败不影响服务保活主链路
             installAccessibilitySettingsRedirect(classLoader);
+            installKeyEventTraceHooks(classLoader, connClass);
 
             if (!isHotReload) {
                 EventLogBuffer.event("配置", "Modern API 102 模块已加载");
@@ -658,6 +670,157 @@ public class AutoRepairEntry extends XposedModule {
                 EventLogBuffer.log("hook re-bind skipped or failed during hot reload: " + t);
             }
         }
+    }
+
+    /**
+     * 安装调试级按键派发观测钩子（仅在 {@code a11y_module_debug == 1} 时记录轨迹）。
+     *
+     * <p>1. 解决的真实场景与 AOSP 行为：当系统存在多个支持按键拦截的无障碍服务且发生 500ms
+     *    音量键延迟时，{@code KeyEventDispatcher} 默认不会打印具体超时的目标连接；本方法通过
+     *    观测 {@code onKeyEvent}、{@code setOnKeyEventResult} 与 {@code KeyEventDispatcher.handleMessage}
+     *    （{@code what == 1} 超时消息），精确定位未回传按键结果的连接对象、{@code mId} 与 {@code reqKey}。
+     * <p>2. 前置假设与判断边界：
+     *    - 热路径零开销短路：调试开关关闭时（{@code !ModuleConfigStore.isDebugCacheEnabled()}）
+     *      直接 {@code chain.proceed()}，绝不触发反射或日志拼接；
+     *    - 严禁在热路径调用任何 Settings IPC，仅读内存缓存并输出到 {@link EventLogBuffer#log}。
+     * <p>3. 兜底补偿策略：任何类加载、方法查找或反射异常均捕获并降级跳过，绝不影响输入事件正常派发
+     *    及服务保活主链路。
+     */
+    private void installKeyEventTraceHooks(ClassLoader classLoader, Class<?> connClass) {
+        int mounted = 0;
+        try {
+            Method onKeyEventMethod = AmsInspector.findMethod(
+                    connClass, "onKeyEvent", KeyEvent.class, int.class);
+            if (onKeyEventMethod != null) {
+                hook(onKeyEventMethod)
+                        .setId(HOOK_ID_ON_KEY_EVENT)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> {
+                            Object res = chain.proceed();
+                            if (!ModuleConfigStore.isDebugCacheEnabled()) {
+                                return res;
+                            }
+                            try {
+                                if (Boolean.TRUE.equals(res)) {
+                                    Object conn = chain.getThisObject();
+                                    List<Object> args = chain.getArgs();
+                                    KeyEvent ev = args != null && !args.isEmpty()
+                                            && args.get(0) instanceof KeyEvent
+                                            ? (KeyEvent) args.get(0) : null;
+                                    Object seq = args != null && args.size() > 1 ? args.get(1) : null;
+                                    ComponentName cn = AmsInspector.getComponentName(conn);
+                                    Object mId = AmsInspector.getFieldValue(conn, "mId");
+                                    Object reqKey = AmsInspector.getFieldValue(
+                                            conn, "mRequestFilterKeyEvents");
+                                    EventLogBuffer.log("[KeyTrace] SEND comp="
+                                            + (cn == null ? "null" : cn.flattenToShortString())
+                                            + " conn=" + AmsInspector.connId(conn)
+                                            + " mId=" + mId
+                                            + " reqKey=" + reqKey
+                                            + " key=" + (ev == null ? -1 : ev.getKeyCode())
+                                            + " act=" + (ev == null ? -1 : ev.getAction())
+                                            + " seq=" + seq);
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                            return res;
+                        });
+                sMountedHookIds.add(HOOK_ID_ON_KEY_EVENT);
+                mounted++;
+            }
+        } catch (Throwable t) {
+            EventLogBuffer.log("hook onKeyEvent failed: " + t);
+        }
+
+        try {
+            Method setResultMethod = AmsInspector.findMethod(
+                    connClass, "setOnKeyEventResult", boolean.class, int.class);
+            if (setResultMethod != null) {
+                hook(setResultMethod)
+                        .setId(HOOK_ID_KEY_RESULT)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> {
+                            if (ModuleConfigStore.isDebugCacheEnabled()) {
+                                try {
+                                    Object conn = chain.getThisObject();
+                                    List<Object> args = chain.getArgs();
+                                    Object handled = args != null && !args.isEmpty()
+                                            ? args.get(0) : null;
+                                    Object seq = args != null && args.size() > 1 ? args.get(1) : null;
+                                    ComponentName cn = AmsInspector.getComponentName(conn);
+                                    Object mId = AmsInspector.getFieldValue(conn, "mId");
+                                    EventLogBuffer.log("[KeyTrace] RECV comp="
+                                            + (cn == null ? "null" : cn.flattenToShortString())
+                                            + " conn=" + AmsInspector.connId(conn)
+                                            + " mId=" + mId
+                                            + " handled=" + handled
+                                            + " seq=" + seq);
+                                } catch (Throwable ignored) {
+                                }
+                            }
+                            return chain.proceed();
+                        });
+                sMountedHookIds.add(HOOK_ID_KEY_RESULT);
+                mounted++;
+            }
+        } catch (Throwable t) {
+            EventLogBuffer.log("hook setOnKeyEventResult failed: " + t);
+        }
+
+        try {
+            Class<?> dispatcherClass = classLoader.loadClass(KEY_EVENT_DISPATCHER_CLASS);
+            Method handleMessageMethod = AmsInspector.findMethod(
+                    dispatcherClass, "handleMessage", Message.class);
+            if (handleMessageMethod != null) {
+                hook(handleMessageMethod)
+                        .setId(HOOK_ID_KEY_TIMEOUT)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> {
+                            if (ModuleConfigStore.isDebugCacheEnabled()) {
+                                try {
+                                    List<Object> args = chain.getArgs();
+                                    Object msgObj = args != null && !args.isEmpty()
+                                            ? args.get(0) : null;
+                                    if (msgObj instanceof Message && ((Message) msgObj).what == 1) {
+                                        Object dispatcher = chain.getThisObject();
+                                        Object mapObj = AmsInspector.getFieldValue(
+                                                dispatcher, "mPendingEventsMap");
+                                        StringBuilder pending = new StringBuilder();
+                                        if (mapObj instanceof Map) {
+                                            for (Map.Entry<?, ?> entry : new ArrayList<>(
+                                                    ((Map<?, ?>) mapObj).entrySet())) {
+                                                Object conn = entry.getKey();
+                                                Object val = entry.getValue();
+                                                ComponentName cn = AmsInspector.getComponentName(conn);
+                                                Object mId = AmsInspector.getFieldValue(conn, "mId");
+                                                int size = val instanceof java.util.Collection
+                                                        ? ((java.util.Collection<?>) val).size()
+                                                        : (val == null ? 0 : 1);
+                                                if (pending.length() > 0) {
+                                                    pending.append(',');
+                                                }
+                                                pending.append(cn == null ? "null" : cn.flattenToShortString())
+                                                        .append('@').append(AmsInspector.connId(conn))
+                                                        .append("(mId=").append(mId)
+                                                        .append(",n=").append(size).append(')');
+                                            }
+                                        }
+                                        EventLogBuffer.log("[KeyTrace] TIMEOUT pending=["
+                                                + pending + "]");
+                                    }
+                                } catch (Throwable ignored) {
+                                }
+                            }
+                            return chain.proceed();
+                        });
+                sMountedHookIds.add(HOOK_ID_KEY_TIMEOUT);
+                mounted++;
+            }
+        } catch (Throwable t) {
+            EventLogBuffer.log("hook KeyEventDispatcher.handleMessage failed: " + t);
+        }
+
+        EventLogBuffer.log("[配置] 按键派发观测钩子已挂载 (" + mounted + "/3)");
     }
 
     /**
@@ -1416,6 +1579,10 @@ public class AutoRepairEntry extends XposedModule {
                     }
                     if (KEY_DEBUG_KILL.equals(key)) {
                         scheduleDebugKill();
+                        return;
+                    }
+                    if (KEY_DEBUG_CMD.equals(key)) {
+                        handleDebugCommandSetting();
                         return;
                     }
                     if (KEY_SCAN.equals(key)) {
@@ -2281,6 +2448,35 @@ public class AutoRepairEntry extends XposedModule {
             EventLogBuffer.log("extractResultReceiver failed: " + t);
             return null;
         }
+    }
+
+    /**
+     * 处理通过 ADB Settings 通道（{@code a11y_module_debug_cmd}）下发的白名单调试命令。
+     *
+     * <p>1. 解决的真实场景：命令行联调一键开关、快照采集（{@code dump_info}）与状态扫描时，
+     *    提供与管理器广播等效且受控的直接入口，便于自动化复现与日志采证。
+     * <p>2. 前置假设与判断边界：必须先校验 {@code a11y_module_debug == 1}，去重相同的原始值
+     *    避免 ContentObserver 重入重复触发，并经 {@link RepairPolicy#parseDebugCommand}
+     *    白名单校验后才路由至 {@link #applyServiceCommand}。
+     * <p>3. 兜底补偿策略：未开调试开关、值未变更或不在白名单内的命令一律静默忽略。
+     */
+    private static void handleDebugCommandSetting() {
+        if (!"1".equals(ModuleConfigStore.readConfig(KEY_DEBUG))) {
+            EventLogBuffer.log("debug cmd ignored (debug disabled)");
+            return;
+        }
+        String raw = ModuleConfigStore.readSecure(KEY_DEBUG_CMD);
+        if (raw == null || raw.isEmpty() || raw.equals(sLastDebugCmdValue)) {
+            return;
+        }
+        String cmd = RepairPolicy.parseDebugCommand(raw);
+        if (cmd == null) {
+            EventLogBuffer.log("debug cmd rejected (not in whitelist): " + raw);
+            return;
+        }
+        sLastDebugCmdValue = raw;
+        EventLogBuffer.log("[调试] 收到ADB命令: " + cmd);
+        applyServiceCommand(cmd, null);
     }
 
     private static void scheduleDebugKill() {
