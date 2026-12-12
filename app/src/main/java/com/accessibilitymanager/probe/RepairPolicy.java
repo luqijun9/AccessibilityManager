@@ -2,6 +2,7 @@ package com.accessibilitymanager.probe;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
@@ -619,6 +620,134 @@ public final class RepairPolicy {
             return ConnectionDedupeAction.WAIT;
         }
         return ConnectionDedupeAction.GIVE_UP;
+    }
+
+    /**
+     * 基于 AMS 真值（mBoundServices + mComponentNameToServiceMap）的全量多连接清扫动作。
+     */
+    enum MultiConnectionSweepAction {
+        /** 当前无多余连接且无待解绑残留连接，无需动作 */
+        NONE,
+        /** AMS map 尚未稳定指向某个已绑定的主连接，延后重试 */
+        WAIT,
+        /** 已确认唯一主连接，按 unbindTargets 列表逐一执行 unbindLocked */
+        UNBIND_TARGETS,
+        /** 重试耗尽仍无法确认唯一主连接，安全放弃本次清扫 */
+        GIVE_UP
+    }
+
+    /** 一次基于 AMS 真值的多连接清扫决策结果（纯值对象，便于单测）。 */
+    static final class MultiConnectionSweepPlan {
+        final MultiConnectionSweepAction action;
+        final Object keeper;
+        final List<Object> unbindTargets;
+
+        MultiConnectionSweepPlan(MultiConnectionSweepAction action, Object keeper,
+                List<Object> unbindTargets) {
+            this.action = action;
+            this.keeper = keeper;
+            this.unbindTargets = unbindTargets == null || unbindTargets.isEmpty()
+                    ? Collections.emptyList()
+                    : Collections.unmodifiableList(new ArrayList<>(unbindTargets));
+        }
+    }
+
+    /**
+     * 基于 AMS 真值（mBoundServices + mComponentNameToServiceMap）规划一次多连接清扫决策。
+     *
+     * <p>1. 解决的真实场景与 OEM 行为：
+     *    <ul>
+     *      <li>Android 原生 {@code AccessibilityServiceConnection.binderDied()} 仅将连接移出
+     *          {@code mBoundServices} 并置空接口，不会调用 {@code Context.unbindService()}，导致
+     *          省电查杀、关开修复或一键暂停/恢复后，同一服务在 AMS 中可能同时累积 2~3 条甚至更多
+     *          {@code ConnectionRecord} 与 {@code mBoundServices} 记录（实测 MacroDroid 会同时出现
+     *          2 条 Bound + 3 条 ConnectionRecord，导致按键拦截链路重复派发与音量键明显延迟）。</li>
+     *      <li>旧实现仅靠单槽位 {@code sConnections} 对比两对象，在 3 连接并发到达、旧连接抢先死亡
+     *          或任务合并覆盖时会遗漏第 3 条连接或直接 {@code GIVE_UP}。</li>
+     *    </ul>
+     * <p>2. 前置假设与判断边界：
+     *    <ul>
+     *      <li>所有连接均按对象身份（{@code ==}）去重，不依赖 {@code equals()}；</li>
+     *      <li>仅当 AMS 的 {@code mComponentNameToServiceMap} 明确指向某条“当前已绑定且位于
+     *          {@code mBoundServices} 中”的主连接（keeper）时，才允许对其余多余连接
+     *          （{@code mBoundServices} 中 {@code != keeper} 的全部条目 + 尚未解绑的残留死亡候选连接）
+     *          执行 {@code unbindLocked()}；这样即使 {@code removeServiceLocked} 重建 map 也能确保主连接存活；</li>
+     *      <li>若 map 尚未指向任何已绑定的 {@code mBoundServices} 成员（AMS 正在重建 map 或尚在绑定中），
+     *          在存在多余连接或残留候选时返回 {@code WAIT}，最多等待 {@code maxAttempts} 次；
+     *          超时仍无法确认唯一主连接时返回 {@code GIVE_UP}，绝不在未知状态下盲目解绑；</li>
+     *      <li>若服务已全部崩溃（{@code mBoundServices} 为空且 {@code amsCurrent == null}），绝不盲目解绑
+     *          残留连接，等待新主连接建立后再清理或安全放弃。</li>
+     *    </ul>
+     * <p>3. 兜底补偿策略：
+     *    单次 {@code initializeService} 漏网或 {@code GIVE_UP} 后，状态机 {@code STABILITY} 复查、
+     *    {@code syncMachines}（含热重载、一键恢复、退出省电、总开关恢复）与手动扫描都会再次触发全量清扫，
+     *    确保多连接与僵尸连接不会长期滞留。
+     */
+    static MultiConnectionSweepPlan planMultiConnectionSweep(
+            List<?> boundServicesForComponent,
+            Object amsCurrent,
+            boolean amsCurrentBound,
+            Collection<?> extraStaleCandidates,
+            int attempts,
+            int maxAttempts) {
+        List<Object> uniqueInBound = new ArrayList<>();
+        if (boundServicesForComponent != null) {
+            for (Object conn : boundServicesForComponent) {
+                if (conn != null && !containsIdentity(uniqueInBound, conn)) {
+                    uniqueInBound.add(conn);
+                }
+            }
+        }
+        List<Object> uniqueExtras = new ArrayList<>();
+        if (extraStaleCandidates != null) {
+            for (Object conn : extraStaleCandidates) {
+                if (conn != null
+                        && !containsIdentity(uniqueInBound, conn)
+                        && !containsIdentity(uniqueExtras, conn)) {
+                    uniqueExtras.add(conn);
+                }
+            }
+        }
+
+        if (amsCurrent != null && amsCurrentBound && containsIdentity(uniqueInBound, amsCurrent)) {
+            List<Object> targets = new ArrayList<>();
+            for (Object conn : uniqueInBound) {
+                if (conn != amsCurrent) {
+                    targets.add(conn);
+                }
+            }
+            for (Object conn : uniqueExtras) {
+                if (conn != amsCurrent) {
+                    targets.add(conn);
+                }
+            }
+            if (targets.isEmpty()) {
+                return new MultiConnectionSweepPlan(
+                        MultiConnectionSweepAction.NONE, amsCurrent, Collections.emptyList());
+            }
+            return new MultiConnectionSweepPlan(
+                    MultiConnectionSweepAction.UNBIND_TARGETS, amsCurrent, targets);
+        }
+
+        if (uniqueInBound.size() <= 1 && uniqueExtras.isEmpty()) {
+            return new MultiConnectionSweepPlan(
+                    MultiConnectionSweepAction.NONE, null, Collections.emptyList());
+        }
+        if (attempts < Math.max(1, maxAttempts)) {
+            return new MultiConnectionSweepPlan(
+                    MultiConnectionSweepAction.WAIT, null, Collections.emptyList());
+        }
+        return new MultiConnectionSweepPlan(
+                MultiConnectionSweepAction.GIVE_UP, null, Collections.emptyList());
+    }
+
+    private static boolean containsIdentity(List<?> list, Object target) {
+        for (int i = 0; i < list.size(); i++) {
+            if (list.get(i) == target) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

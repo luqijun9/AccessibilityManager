@@ -361,6 +361,8 @@ final class PackageRepairCoordinator {
             AmsInspector.BoundLookupResult lookup = env.amsSnapshot.lookupBound(component);
             if (lookup.connection != null) {
                 AmsInspector.clearCrashedMarker(lookup.connection, component);
+                AmsInspector.scheduleDuplicateSweepIfNeeded(
+                        component, env.amsSnapshot, "scan_" + reason);
                 continue;
             }
             if (!lookup.checkAvailable) {
@@ -485,6 +487,8 @@ final class PackageRepairCoordinator {
                     keyObj.getPackageName(), keyObj.getClassName());
             managedKeys.add(keyObj.flatten());
             handleServiceEvent(component, ServiceRepairStateMachine.Event.sync(), env);
+            AmsInspector.scheduleDuplicateSweepIfNeeded(
+                    component, env.amsSnapshot, "sync_" + reason);
         }
 
         List<Map.Entry<String, ServiceRepairStateMachine>> entries =
@@ -609,12 +613,17 @@ final class PackageRepairCoordinator {
             EventLogBuffer.event("失败", "状态机处理异常: " + key + " " + t);
             return;
         }
-        if (transition.isNoOp()) {
-            return;
+        if (!transition.isNoOp()) {
+            EventLogBuffer.log("fsm " + key + ": " + transition.getFrom() + " -> " + transition.getTo()
+                    + " event=" + event.getType() + " effects=" + transition.getEffects().size());
+            executeMachineEffects(component, transition, env);
         }
-        EventLogBuffer.log("fsm " + key + ": " + transition.getFrom() + " -> " + transition.getTo()
-                + " event=" + event.getType() + " effects=" + transition.getEffects().size());
-        executeMachineEffects(component, transition, env);
+        if (event.getType() == ServiceRepairStateMachine.Event.Type.TIMER
+                && event.getTimerType() == ServiceRepairStateMachine.TimerType.STABILITY
+                && snapshot.bound) {
+            AmsInspector.scheduleDuplicateSweepIfNeeded(
+                    component, env != null ? env.amsSnapshot : null, "stability");
+        }
     }
 
     private static void executeMachineEffects(ComponentName component,

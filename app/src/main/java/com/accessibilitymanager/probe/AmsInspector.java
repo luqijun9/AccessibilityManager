@@ -13,6 +13,7 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -130,6 +131,36 @@ final class AmsInspector {
             }
             return false;
         }
+
+        /**
+         * 判断同一 {@code UserState.mBoundServices} 中是否存在同一组件的重复连接（按对象身份去重 >= 2）。
+         */
+        boolean hasDuplicateBound(ComponentName target) {
+            if (target == null) {
+                return false;
+            }
+            for (UserStateSnapshot us : userStates) {
+                List<Object> seen = null;
+                for (Object item : us.boundServices) {
+                    if (item == null) {
+                        continue;
+                    }
+                    ComponentName name = getComponentName(item);
+                    if (target.equals(name)) {
+                        if (seen == null) {
+                            seen = new ArrayList<>(2);
+                        }
+                        if (!containsIdentity(seen, item)) {
+                            seen.add(item);
+                            if (seen.size() >= 2) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            return false;
+        }
     }
 
     private static final class UserStateSnapshot {
@@ -151,32 +182,42 @@ final class AmsInspector {
     }
 
     /**
-     * 一条待确认的重复连接：等到 AMS 的 mComponentNameToServiceMap 明确指向 incoming 后，
-     * 才解绑 existing；否则先等待/重试，避免和 AMS 的 map 重建赛跑。
+     * 一条基于 AMS 真值的待清扫任务：定时核对 {@code UserState.mBoundServices}、
+     * {@code mComponentNameToServiceMap} 与已知残留连接，保留唯一主连接并解除全部多余连接。
      */
-    private static final class ConnectionDedupeTask {
+    private static final class ConnectionSweepTask {
         final ComponentName component;
         final String key;
-        Object incoming;
-        Object existing;
+        String reason;
         int attempts;
         Runnable runnable;
 
-        ConnectionDedupeTask(ComponentName component, Object incoming, Object existing) {
+        ConnectionSweepTask(ComponentName component, String reason) {
             this.component = component;
             this.key = component.flattenToString();
-            this.incoming = incoming;
-            this.existing = existing;
+            this.reason = reason;
         }
     }
 
     private static final int MAX_OBSERVED_USER_STATES = 16;
+    private static final int MAX_KNOWN_CONNECTIONS_PER_COMPONENT = 8;
     private static final Object sObservedUserStatesLock = new Object();
     private static final List<ObservedUserState> sObservedUserStates = new ArrayList<>();
+    /**
+     * 已执行过 unbindLocked 的连接对象登记表（叶子锁，严禁嵌套其他锁或访问 Settings）。
+     *
+     * <p>1. 解决场景：AMS {@code unbindLocked} 钩子与模块清扫线程分别运行在 system_server 主线程与
+     *    {@code A11yAutoRepair} 线程，记录已解绑连接可避免对同一对象重复调用 {@code unbindLocked}
+     *    引发 {@code Service not registered}。
+     * <p>2. 兜底策略：使用 {@link WeakHashMap} 随连接对象 GC 自动释放，绝不泄漏系统连接对象。
+     */
+    private static final Object sUnboundConnectionsLock = new Object();
+    private static final WeakHashMap<Object, Boolean> sUnboundConnections = new WeakHashMap<>();
 
     // 以下集合仅在 sHandler 线程读写
     private static final Map<String, Object> sConnections = new HashMap<>();
-    private static final Map<String, ConnectionDedupeTask> sPendingConnectionDedupe = new HashMap<>();
+    private static final Map<String, List<WeakReference<Object>>> sKnownConnectionsByComponent = new HashMap<>();
+    private static final Map<String, ConnectionSweepTask> sPendingConnectionDedupe = new HashMap<>();
     private static boolean sBoundCheckErrorLogged;
     private static volatile String sLastBindProbeStrategy;
     private static volatile String sLastBindProbeSchema;
@@ -201,7 +242,156 @@ final class AmsInspector {
     static void putKnownConnection(String key, Object connection) {
         if (key != null && connection != null) {
             sConnections.put(key, connection);
+            recordObservedConnection(key, connection);
         }
+    }
+
+    /** 标记连接正在重新绑定（从已解绑黑名单移出），供 bindLocked 钩子调用。 */
+    static void markConnectionBinding(Object connection) {
+        if (connection == null) {
+            return;
+        }
+        synchronized (sUnboundConnectionsLock) {
+            sUnboundConnections.remove(connection);
+        }
+    }
+
+    /** 标记连接已完成或触发过 unbindLocked，防止重复解绑同一连接对象。 */
+    static void markConnectionUnbound(Object connection) {
+        if (connection == null) {
+            return;
+        }
+        synchronized (sUnboundConnectionsLock) {
+            sUnboundConnections.put(connection, Boolean.TRUE);
+        }
+    }
+
+    static boolean isConnectionMarkedUnbound(Object connection) {
+        if (connection == null) {
+            return false;
+        }
+        synchronized (sUnboundConnectionsLock) {
+            return Boolean.TRUE.equals(sUnboundConnections.get(connection));
+        }
+    }
+
+    /**
+     * 登记同一组件最近出现过的连接对象弱引用（仅在 sHandler 线程读写）。
+     *
+     * <p>1. 解决的真实场景与 OEM 行为：Android 在服务 {@code binderDied} 时仅将其从
+     *    {@code mBoundServices} 摘除，并不调用 {@code Context.unbindService()}，因此僵尸连接会脱离
+     *    {@code mBoundServices} 但仍残留在 AMS {@code ConnectionRecord} 中；同时单槽位 {@code sConnections}
+     *    在 3 次连续重连时会覆盖丢失第 1 条连接。
+     * <p>2. 前置假设与判断边界：清理已 GC 或已标记 unbound 的条目后按对象身份（{@code ==}）去重追加，
+     *    每组件上限 {@link #MAX_KNOWN_CONNECTIONS_PER_COMPONENT}（8）条，超出时淘汰最旧条目。
+     * <p>3. 兜底补偿策略：强引用绝不长期持有连接对象，待清扫时还会按 {@code UserState} 身份二次校验隔离。
+     */
+    static void recordObservedConnection(String key, Object connection) {
+        if (key == null || key.isEmpty() || connection == null) {
+            return;
+        }
+        List<WeakReference<Object>> list = sKnownConnectionsByComponent.get(key);
+        if (list == null) {
+            list = new ArrayList<>(4);
+            sKnownConnectionsByComponent.put(key, list);
+        }
+        boolean found = false;
+        Iterator<WeakReference<Object>> it = list.iterator();
+        while (it.hasNext()) {
+            Object item = it.next().get();
+            if (item == null || (item != connection && isConnectionMarkedUnbound(item))) {
+                it.remove();
+                continue;
+            }
+            if (item == connection) {
+                found = true;
+            }
+        }
+        if (!found) {
+            list.add(new WeakReference<>(connection));
+            while (list.size() > MAX_KNOWN_CONNECTIONS_PER_COMPONENT) {
+                list.remove(0);
+            }
+        }
+    }
+
+    /** 判断同一组件是否观测到至少 2 个尚未标记解绑的活跃/僵尸连接对象。 */
+    static boolean hasMultipleKnownActiveConnections(String key) {
+        if (key == null || key.isEmpty()) {
+            return false;
+        }
+        List<WeakReference<Object>> list = sKnownConnectionsByComponent.get(key);
+        if (list == null || list.isEmpty()) {
+            return false;
+        }
+        int active = 0;
+        Iterator<WeakReference<Object>> it = list.iterator();
+        while (it.hasNext()) {
+            Object item = it.next().get();
+            if (item == null || isConnectionMarkedUnbound(item)) {
+                it.remove();
+                continue;
+            }
+            active++;
+        }
+        if (list.isEmpty()) {
+            sKnownConnectionsByComponent.remove(key);
+        }
+        return active >= 2;
+    }
+
+    private static List<Object> collectStaleCandidatesForUserState(String key, Object targetUserState) {
+        List<Object> result = new ArrayList<>();
+        if (key == null || key.isEmpty() || targetUserState == null) {
+            return result;
+        }
+        List<WeakReference<Object>> list = sKnownConnectionsByComponent.get(key);
+        if (list == null || list.isEmpty()) {
+            return result;
+        }
+        Iterator<WeakReference<Object>> it = list.iterator();
+        while (it.hasNext()) {
+            Object item = it.next().get();
+            if (item == null || isConnectionMarkedUnbound(item)) {
+                it.remove();
+                continue;
+            }
+            if (getUserState(item) == targetUserState && !containsIdentity(result, item)) {
+                result.add(item);
+            }
+        }
+        if (list.isEmpty()) {
+            sKnownConnectionsByComponent.remove(key);
+        }
+        return result;
+    }
+
+    private static void removeKnownObservedConnection(String key, Object connection) {
+        if (key == null || connection == null) {
+            return;
+        }
+        List<WeakReference<Object>> list = sKnownConnectionsByComponent.get(key);
+        if (list == null) {
+            return;
+        }
+        Iterator<WeakReference<Object>> it = list.iterator();
+        while (it.hasNext()) {
+            Object item = it.next().get();
+            if (item == null || item == connection) {
+                it.remove();
+            }
+        }
+        if (list.isEmpty()) {
+            sKnownConnectionsByComponent.remove(key);
+        }
+    }
+
+    /** 实时采样 AMS 快照检测目标组件是否存在 {@code mBoundServices} 多连接重复。 */
+    static boolean hasDuplicateBoundLive(ComponentName target) {
+        if (target == null) {
+            return false;
+        }
+        return captureAmsSnapshot().hasDuplicateBound(target);
     }
 
     static int connectionCount() {
@@ -720,50 +910,105 @@ final class AmsInspector {
     }
 
     /**
-     * 发现同组件两个 bound 连接后，先登记一条延迟确认，而不是立即 unbind。
+     * 兼容保留入口：登记连接对象后转发至基于 AMS 真值的全量重复连接清扫。
      */
     static void scheduleConnectionDedupe(ComponentName component,
             Object incoming, Object existing) {
-        if (component == null || incoming == null || existing == null
-                || incoming == existing) {
+        if (component == null) {
+            return;
+        }
+        String key = component.flattenToString();
+        if (existing != null) {
+            recordObservedConnection(key, existing);
+        }
+        if (incoming != null) {
+            recordObservedConnection(key, incoming);
+        }
+        scheduleDuplicateSweep(component, "legacy_dedupe");
+    }
+
+    /**
+     * 在巡检、稳定性复查或手动扫描期间按需触发重复连接清扫（优先复用已有 AMS 快照）。
+     *
+     * <p>1. 解决的真实场景与 OEM 行为：省电查杀、一键恢复或并发恢复期间，若 {@code initializeService}
+     *    瞬时去重因竞态漏网或 {@code GIVE_UP}，多余连接会长期滞留并造成 MacroDroid 音量键延迟。
+     * <p>2. 前置假设与判断边界：先校验去重总门控（模块启用、非演练、非忽略系统、已锁定）；
+     *    仅当 {@code mBoundServices} 中已有 {@code >= 2} 条同组件连接，或本地追踪到至少 2 个未解绑
+     *    活跃/僵尸连接对象时才调度延迟清扫，平时零开销。
+     * <p>3. 兜底补偿策略：若开启了调试暂停解绑开关，仅记录调试事件并跳过解绑，便于对照抓包。
+     */
+    static void scheduleDuplicateSweepIfNeeded(ComponentName component, AmsSnapshot snapshot,
+            String reason) {
+        if (component == null) {
+            return;
+        }
+        if (!RepairPolicy.shouldAttemptConnectionDedupe(
+                ModuleConfigStore.isModuleEnabled(),
+                ModuleConfigStore.isDryRun(),
+                ModuleConfigStore.shouldIgnoreSystemApp(component.getPackageName()),
+                ModuleConfigStore.isManaged(component))) {
+            return;
+        }
+        String key = component.flattenToString();
+        boolean dupInBound = snapshot != null
+                ? snapshot.hasDuplicateBound(component)
+                : hasDuplicateBoundLive(component);
+        boolean multiKnown = hasMultipleKnownActiveConnections(key);
+        if (!dupInBound && !multiKnown) {
+            return;
+        }
+        if (ModuleConfigStore.isDebugPauseUnbind()) {
+            EventLogBuffer.event("调试",
+                    "巡检检测到重复连接但解绑已暂停: " + component.flattenToShortString(),
+                    "action=duplicate_sweep_paused reason=" + (reason == null ? "" : reason));
+            return;
+        }
+        scheduleDuplicateSweep(component, reason == null ? "sweep" : reason);
+    }
+
+    /**
+     * 安排一次基于 AMS 真值的延迟全量重复连接清扫（同一组件只保留一个 pending 定时器）。
+     *
+     * <p>1. 解决场景：3 条以上连接并发建立或 {@code binderDied} 与 {@code initializeService} 交错时，
+     *    旧的单对任务会因为覆写 {@code pending.existing/incoming} 而遗忘最早的连接对象；
+     *    改用无连接引用的清扫任务，合并时仅刷新触发原因而不丢失任何候选连接。
+     * <p>2. 兜底策略：500ms 延迟给 AMS 完成 {@code mComponentNameToServiceMap} 切换，绝不和 map 重建赛跑。
+     */
+    static void scheduleDuplicateSweep(ComponentName component, String reason) {
+        if (component == null) {
             return;
         }
         Handler handler = sHandler;
         if (handler == null) {
-            EventLogBuffer.log("duplicate dedupe skipped (handler null): "
+            EventLogBuffer.log("duplicate sweep skipped (handler null): "
                     + component.flattenToShortString());
             return;
         }
         String key = component.flattenToString();
-        ConnectionDedupeTask pending = sPendingConnectionDedupe.get(key);
+        String normalizedReason = (reason == null || reason.isEmpty()) ? "sweep" : reason;
+        ConnectionSweepTask pending = sPendingConnectionDedupe.get(key);
         if (pending != null) {
-            if (incoming == pending.existing) {
-                // 最新事件又回到了旧连接对象：震荡取消，避免把当前连接误解绑
-                finishConnectionDedupe(pending);
-                return;
+            pending.reason = normalizedReason;
+            if (ModuleConfigStore.isDebugCacheEnabled()) {
+                EventLogBuffer.log("duplicate sweep coalesced: " + component.flattenToShortString()
+                        + " reason=" + normalizedReason + " attempts=" + pending.attempts);
             }
-            pending.incoming = incoming;
-            pending.existing = existing;
-            EventLogBuffer.log("duplicate dedupe coalesced: " + component.flattenToShortString()
-                    + " old=" + connId(existing) + " new=" + connId(incoming)
-                    + " attempts=" + pending.attempts);
             return;
         }
-        ConnectionDedupeTask task = new ConnectionDedupeTask(component, incoming, existing);
-        task.runnable = () -> runConnectionDedupe(task);
+        ConnectionSweepTask task = new ConnectionSweepTask(component, normalizedReason);
+        task.runnable = () -> runDuplicateSweep(task);
         sPendingConnectionDedupe.put(key, task);
         handler.postDelayed(task.runnable, RepairPolicy.CONNECTION_DEDUPE_DELAY_MS);
-        EventLogBuffer.log("duplicate dedupe scheduled in " + RepairPolicy.CONNECTION_DEDUPE_DELAY_MS
-                + "ms: " + component.flattenToShortString()
-                + " old=" + connId(existing) + " new=" + connId(incoming));
+        EventLogBuffer.log("duplicate sweep scheduled in " + RepairPolicy.CONNECTION_DEDUPE_DELAY_MS
+                + "ms: " + component.flattenToShortString() + " reason=" + normalizedReason);
     }
 
-    private static void runConnectionDedupe(ConnectionDedupeTask task) {
+    private static void runDuplicateSweep(ConnectionSweepTask task) {
         if (task == null || sPendingConnectionDedupe.get(task.key) != task) {
             return;
         }
-        if (task.incoming == task.existing || sHandler == null) {
-            finishConnectionDedupe(task);
+        if (sHandler == null) {
+            finishConnectionSweep(task);
             return;
         }
         if (!RepairPolicy.shouldAttemptConnectionDedupe(
@@ -771,79 +1016,135 @@ final class AmsInspector {
                 ModuleConfigStore.isDryRun(),
                 ModuleConfigStore.shouldIgnoreSystemApp(task.component.getPackageName()),
                 ModuleConfigStore.isManaged(task.component))) {
-            finishConnectionDedupe(task);
+            finishConnectionSweep(task);
             return;
         }
         if (ModuleConfigStore.isDebugPauseUnbind()) {
             EventLogBuffer.event("调试",
-                    "重复连接确认已暂停: " + task.component.flattenToShortString()
-                            + " old=" + connId(task.existing) + " new=" + connId(task.incoming),
-                    "action=duplicate_dedupe_paused");
-            finishConnectionDedupe(task);
+                    "重复连接清扫已暂停: " + task.component.flattenToShortString(),
+                    "action=duplicate_sweep_paused reason=" + task.reason);
+            finishConnectionSweep(task);
             return;
         }
 
-        Object current = sConnections.get(task.key);
-        boolean existingBound = isConnectionBound(task.existing);
-        boolean incomingBound = isConnectionBound(task.incoming);
-        Object amsCurrent = findAmsCurrentConnection(task.component);
-        boolean amsPointsIncoming = amsCurrent == task.incoming;
-        boolean amsPointsExisting = amsCurrent == task.existing;
-        RepairPolicy.ConnectionDedupeAction action = RepairPolicy.decideConnectionDedupe(
-                existingBound, incomingBound, current == task.incoming,
-                amsPointsIncoming, amsPointsExisting, task.attempts,
-                RepairPolicy.CONNECTION_DEDUPE_MAX_ATTEMPTS);
-
-        switch (action) {
-            case WAIT:
-                task.attempts++;
-                EventLogBuffer.log("duplicate dedupe wait #" + task.attempts
-                        + ": " + task.component.flattenToShortString()
-                        + " old=" + connId(task.existing)
-                        + " new=" + connId(task.incoming)
-                        + " ams=" + connId(amsCurrent)
-                        + " oldBound=" + existingBound
-                        + " newBound=" + incomingBound);
-                sHandler.removeCallbacks(task.runnable);
-                sHandler.postDelayed(task.runnable, RepairPolicy.CONNECTION_DEDUPE_DELAY_MS);
-                return;
-            case UNBIND_EXISTING:
-                EventLogBuffer.event("警告",
-                        "AMS 已切换到新连接，解除旧连接: " + task.component.flattenToShortString()
-                                + " old=" + connId(task.existing)
-                                + " new=" + connId(task.incoming),
-                        "action=duplicate_unbind_old ams=" + connId(amsCurrent));
-                unbindConnection(task.existing, "duplicate_confirmed");
-                finishConnectionDedupe(task);
-                return;
-            case UNBIND_INCOMING:
-                EventLogBuffer.event("警告",
-                        "AMS 仍指向旧连接，解除多余新连接: " + task.component.flattenToShortString()
-                                + " old=" + connId(task.existing)
-                                + " new=" + connId(task.incoming),
-                        "action=duplicate_unbind_incoming ams=" + connId(amsCurrent));
-                unbindConnection(task.incoming, "duplicate_incoming");
-                if (sConnections.get(task.key) == task.incoming) {
-                    sConnections.put(task.key, task.existing);
+        List<UserStateEntry> entries = collectUniqueUserStateEntries();
+        boolean needWait = false;
+        for (UserStateEntry entry : entries) {
+            if (entry == null || entry.userState == null) {
+                continue;
+            }
+            final List<Object> boundForComponent = new ArrayList<>();
+            final Object[] amsCurrentHolder = new Object[1];
+            Runnable reader = () -> {
+                Object boundServices = getFieldValue(entry.userState, "mBoundServices");
+                if (boundServices instanceof Iterable) {
+                    for (Object item : (Iterable<?>) boundServices) {
+                        if (item != null && task.component.equals(getComponentName(item))) {
+                            boundForComponent.add(item);
+                        }
+                    }
                 }
-                finishConnectionDedupe(task);
-                return;
-            case GIVE_UP:
-            default:
-                EventLogBuffer.log("duplicate dedupe give up: "
-                        + task.component.flattenToShortString()
-                        + " old=" + connId(task.existing)
-                        + " new=" + connId(task.incoming)
-                        + " ams=" + connId(amsCurrent)
-                        + " oldBound=" + existingBound
-                        + " newBound=" + incomingBound
-                        + " attempts=" + task.attempts);
-                finishConnectionDedupe(task);
-                return;
+                Object map = getFieldValue(entry.userState, "mComponentNameToServiceMap");
+                if (map instanceof Map) {
+                    amsCurrentHolder[0] = ((Map<?, ?>) map).get(task.component);
+                }
+            };
+            if (entry.lock != null) {
+                synchronized (entry.lock) {
+                    reader.run();
+                }
+            } else {
+                reader.run();
+            }
+
+            Object amsCurrent = amsCurrentHolder[0];
+            boolean amsCurrentBound = amsCurrent != null && isConnectionBound(amsCurrent);
+            List<Object> extraStaleCandidates =
+                    collectStaleCandidatesForUserState(task.key, entry.userState);
+
+            RepairPolicy.MultiConnectionSweepPlan plan = RepairPolicy.planMultiConnectionSweep(
+                    boundForComponent,
+                    amsCurrent,
+                    amsCurrentBound,
+                    extraStaleCandidates,
+                    task.attempts,
+                    RepairPolicy.CONNECTION_DEDUPE_MAX_ATTEMPTS);
+
+            switch (plan.action) {
+                case UNBIND_TARGETS: {
+                    List<Object> targetsToUnbind = new ArrayList<>();
+                    for (Object target : plan.unbindTargets) {
+                        if (target == null) {
+                            continue;
+                        }
+                        if (isConnectionMarkedUnbound(target)) {
+                            removeKnownObservedConnection(task.key, target);
+                            continue;
+                        }
+                        targetsToUnbind.add(target);
+                    }
+                    if (!targetsToUnbind.isEmpty()) {
+                        StringBuilder unbindIds = new StringBuilder("[");
+                        for (int i = 0; i < targetsToUnbind.size(); i++) {
+                            if (i > 0) {
+                                unbindIds.append(',');
+                            }
+                            unbindIds.append(connId(targetsToUnbind.get(i)));
+                        }
+                        unbindIds.append(']');
+                        EventLogBuffer.event("警告",
+                                "AMS 清理重复连接: " + task.component.flattenToShortString()
+                                        + " keep=" + connId(plan.keeper)
+                                        + " unbind=" + unbindIds,
+                                "action=duplicate_sweep_unbind reason=" + task.reason
+                                        + " count=" + targetsToUnbind.size());
+                        for (Object target : targetsToUnbind) {
+                            unbindConnection(target, "duplicate_sweep:" + task.reason);
+                            removeKnownObservedConnection(task.key, target);
+                        }
+                        if (plan.keeper != null) {
+                            sConnections.put(task.key, plan.keeper);
+                            recordObservedConnection(task.key, plan.keeper);
+                        }
+                    }
+                    break;
+                }
+                case WAIT:
+                    needWait = true;
+                    EventLogBuffer.log("duplicate sweep wait #" + (task.attempts + 1)
+                            + ": " + task.component.flattenToShortString()
+                            + " boundCount=" + boundForComponent.size()
+                            + " extraCount=" + extraStaleCandidates.size()
+                            + " ams=" + connId(amsCurrent)
+                            + " amsBound=" + amsCurrentBound
+                            + " reason=" + task.reason);
+                    break;
+                case GIVE_UP:
+                    EventLogBuffer.log("duplicate sweep give up: "
+                            + task.component.flattenToShortString()
+                            + " boundCount=" + boundForComponent.size()
+                            + " extraCount=" + extraStaleCandidates.size()
+                            + " ams=" + connId(amsCurrent)
+                            + " amsBound=" + amsCurrentBound
+                            + " attempts=" + task.attempts
+                            + " reason=" + task.reason);
+                    break;
+                case NONE:
+                default:
+                    break;
+            }
         }
+
+        if (needWait) {
+            task.attempts++;
+            sHandler.removeCallbacks(task.runnable);
+            sHandler.postDelayed(task.runnable, RepairPolicy.CONNECTION_DEDUPE_DELAY_MS);
+            return;
+        }
+        finishConnectionSweep(task);
     }
 
-    private static void finishConnectionDedupe(ConnectionDedupeTask task) {
+    private static void finishConnectionSweep(ConnectionSweepTask task) {
         if (task == null) {
             return;
         }
@@ -857,6 +1158,11 @@ final class AmsInspector {
 
     private static void unbindConnection(Object connection, String reason) {
         if (connection == null) {
+            return;
+        }
+        if (isConnectionMarkedUnbound(connection)) {
+            EventLogBuffer.log("unbindConnection (" + reason + ") skipped (already unbound): "
+                    + connId(connection));
             return;
         }
         try {
@@ -879,6 +1185,9 @@ final class AmsInspector {
         } catch (Throwable t) {
             EventLogBuffer.log("unbindConnection (" + reason + ") failed for "
                     + connId(connection) + ": " + t);
+        } finally {
+            // 无论成功或系统已先注销（如 Service not registered），均标记为已解绑，杜绝无限重试同一对象
+            markConnectionUnbound(connection);
         }
     }
 
@@ -978,22 +1287,38 @@ final class AmsInspector {
         Object conns = state.get(STATE_CONNECTIONS);
         if (conns instanceof Map) {
             sConnections.clear();
+            sKnownConnectionsByComponent.clear();
             for (Map.Entry<?, ?> entry : ((Map<?, ?>) conns).entrySet()) {
                 if (entry.getKey() instanceof String && entry.getValue() != null) {
-                    sConnections.put((String) entry.getKey(), entry.getValue());
+                    String key = (String) entry.getKey();
+                    Object conn = entry.getValue();
+                    sConnections.put(key, conn);
+                    recordObservedConnection(key, conn);
                 }
             }
         }
     }
 
     static void clearForHotReload() {
+        Handler handler = sHandler;
         sHandler = null;
+        if (handler != null) {
+            for (ConnectionSweepTask task : sPendingConnectionDedupe.values()) {
+                if (task != null && task.runnable != null) {
+                    handler.removeCallbacks(task.runnable);
+                }
+            }
+        }
         sBoundCheckErrorLogged = false;
         sLastBindProbeStrategy = null;
         sLastBindProbeSchema = null;
         sBindProbeLogged = false;
         sConnections.clear();
+        sKnownConnectionsByComponent.clear();
         sPendingConnectionDedupe.clear();
+        synchronized (sUnboundConnectionsLock) {
+            sUnboundConnections.clear();
+        }
         synchronized (sObservedUserStatesLock) {
             sObservedUserStates.clear();
         }

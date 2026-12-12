@@ -609,6 +609,7 @@ public class AutoRepairEntry extends XposedModule {
                         .intercept(chain -> {
                             Object conn = chain.getThisObject();
                             AmsInspector.recordUserStatePassive(conn);
+                            AmsInspector.markConnectionBinding(conn);
                             if (ModuleConfigStore.isDebugCacheEnabled()) {
                                 ComponentName cn = AmsInspector.getComponentName(conn);
                                 if (cn != null && ModuleConfigStore.isManagedCached(cn)) {
@@ -630,6 +631,7 @@ public class AutoRepairEntry extends XposedModule {
                         .intercept(chain -> {
                             Object conn = chain.getThisObject();
                             AmsInspector.recordUserStatePassive(conn);
+                            AmsInspector.markConnectionUnbound(conn);
                             if (ModuleConfigStore.isDebugCacheEnabled()) {
                                 ComponentName cn = AmsInspector.getComponentName(conn);
                                 if (cn != null && ModuleConfigStore.isManagedCached(cn)) {
@@ -1143,12 +1145,27 @@ public class AutoRepairEntry extends XposedModule {
                     }
                     String pkg = component.getPackageName();
                     boolean ignoreSystem = ModuleConfigStore.shouldIgnoreSystemApp(pkg);
+                    // 无论 bind 初始化还是 binderDied 断开，均登记连接弱引用用于追踪残留僵尸连接
+                    AmsInspector.recordObservedConnection(connKey, connection);
+                    // 1. 解决场景：省电暂停或一键暂停/恢复交叠窗口下，AMS 仍可能把滞留旧 ServiceConnection
+                    //    一起唤醒造成多连接；清扫仅解绑多余连接而不修改启用列表或拉起服务，
+                    //    因此去重门控统一按模块总开关（isModuleEnabled）判定，与 AmsInspector 执行层对齐。
+                    // 2. 前置边界：仍严格受 dryRun、ignoreSystem 与 managed 三重门控约束。
+                    boolean allowDedupe = RepairPolicy.shouldAttemptConnectionDedupe(
+                            ModuleConfigStore.isModuleEnabled(),
+                            ModuleConfigStore.isDryRun(),
+                            ignoreSystem,
+                            ModuleConfigStore.isManaged(component));
                     if (!died) {
                         Object existing = AmsInspector.getKnownConnection(connKey);
                         boolean existingBound = existing != null
                                 && AmsInspector.isConnectionBound(existing);
                         if (!hasInterface && existingBound && existing != connection) {
-                            // 新连接初始化失败但旧连接仍然持有服务接口：保留旧连接，避免把失败重绑放大成整包关开。
+                            // 新连接初始化失败但旧连接仍然持有服务接口：保留旧连接，避免把失败重绑放大成整包关开；
+                            // 若允许去重则仍调度一次清扫，清理可能残留在 AMS 中的失败额外连接。
+                            if (allowDedupe && !pauseUnbind) {
+                                AmsInspector.scheduleDuplicateSweep(component, "failed_init_extra");
+                            }
                             if (ModuleConfigStore.isDebugCacheEnabled()) {
                                 EventLogBuffer.log("ignore failed initializeService, existing connection still bound: "
                                         + component.flattenToShortString()
@@ -1157,13 +1174,8 @@ public class AutoRepairEntry extends XposedModule {
                             }
                             return;
                         }
-                        boolean allowDedupe = RepairPolicy.shouldAttemptConnectionDedupe(
-                                ModuleConfigStore.isKeepAliveEffective(),
-                                ModuleConfigStore.isDryRun(),
-                                ignoreSystem,
-                                ModuleConfigStore.isManaged(component));
-                        if (allowDedupe && existing != null && existing != connection
-                                && existingBound) {
+                        if (allowDedupe && ((existing != null && existing != connection)
+                                || AmsInspector.hasMultipleKnownActiveConnections(connKey))) {
                             if (pauseUnbind) {
                                 EventLogBuffer.event("调试",
                                         "重复连接解绑已暂停: " + component.flattenToShortString()
@@ -1171,8 +1183,7 @@ public class AutoRepairEntry extends XposedModule {
                                                 + " new=" + AmsInspector.connId(connection),
                                         "action=duplicate_unbind_paused");
                             } else {
-                                AmsInspector.scheduleConnectionDedupe(
-                                        component, connection, existing);
+                                AmsInspector.scheduleDuplicateSweep(component, "init");
                             }
                         } else if (existing != null && existing != connection
                                 && !existingBound && ModuleConfigStore.isDebugCacheEnabled()) {
@@ -1233,6 +1244,22 @@ public class AutoRepairEntry extends XposedModule {
         boolean newerConnectionBound = currentBound != null;
         if (newerConnectionBound) {
             AmsInspector.clearCrashedMarker(currentBound, component);
+            // 1. 解决场景：Android 原生 binderDied 只移出 mBoundServices 而不调用 unbindService，
+            //    导致已死亡的旧连接对象作为僵尸 ServiceConnection 长期残留在 AMS 中；若后续应用
+            //    重建或切换连接会直接被连带唤醒形成双连接。
+            // 2. 前置条件与边界：仅当新连接已绑定（currentBound != connection）且通过全部去重门控时，
+            //    调度一次清扫任务清理该僵尸连接；未开启暂停解绑开关时才实际执行。
+            // 3. 兜底策略：若新连接也在清扫等待期间死亡，planMultiConnectionSweep 会自动退让为 WAIT/GIVE_UP，
+            //    绝不会影响后续正常的崩溃重启流程。
+            if (currentBound != connection
+                    && RepairPolicy.shouldAttemptConnectionDedupe(
+                            ModuleConfigStore.isModuleEnabled(),
+                            ModuleConfigStore.isDryRun(),
+                            ModuleConfigStore.shouldIgnoreSystemApp(component.getPackageName()),
+                            ModuleConfigStore.isManaged(component))
+                    && !ModuleConfigStore.isDebugPauseUnbind()) {
+                AmsInspector.scheduleDuplicateSweep(component, "stale_binder_died");
+            }
         } else {
             Long last = sLastDied.get(key);
             if (last != null && now - last < DEDUPE_MS) {

@@ -1221,6 +1221,78 @@ public class AutoRepairEntryTest {
                 merged);
     }
 
+    @Test
+    public void planMultiConnectionSweep_clearsTwoThreeAndZombieConnections() {
+        Object c0 = new Object();
+        Object c1 = new Object();
+        Object c2 = new Object();
+        Object c3 = new Object();
+
+        // 1. 2 条已绑定连接 + amsCurrent 指向新连接 -> 保留 c2，解绑 c1
+        RepairPolicy.MultiConnectionSweepPlan twoPlan = RepairPolicy.planMultiConnectionSweep(
+                Arrays.asList(c1, c2), c2, true, null, 0, 2);
+        assertEquals(RepairPolicy.MultiConnectionSweepAction.UNBIND_TARGETS, twoPlan.action);
+        assertEquals(c2, twoPlan.keeper);
+        assertEquals(Collections.singletonList(c1), twoPlan.unbindTargets);
+
+        // 2. 3 条已绑定连接 (c1, c2, c3) + amsCurrent == c3 -> 同时解绑 [c1, c2]
+        RepairPolicy.MultiConnectionSweepPlan threePlan = RepairPolicy.planMultiConnectionSweep(
+                Arrays.asList(c1, c2, c3), c3, true, null, 0, 2);
+        assertEquals(RepairPolicy.MultiConnectionSweepAction.UNBIND_TARGETS, threePlan.action);
+        assertEquals(c3, threePlan.keeper);
+        assertEquals(Arrays.asList(c1, c2), threePlan.unbindTargets);
+
+        // 3. 2 条已绑定 + 1 条脱离 mBoundServices 的僵尸连接 c0 -> 同时解绑 [c1, c0] 且不重复
+        RepairPolicy.MultiConnectionSweepPlan zombiePlan = RepairPolicy.planMultiConnectionSweep(
+                Arrays.asList(c1, c2), c2, true, Arrays.asList(c0, c1, c2), 0, 2);
+        assertEquals(RepairPolicy.MultiConnectionSweepAction.UNBIND_TARGETS, zombiePlan.action);
+        assertEquals(c2, zombiePlan.keeper);
+        assertEquals(Arrays.asList(c1, c0), zombiePlan.unbindTargets);
+    }
+
+    @Test
+    public void planMultiConnectionSweep_handlesIdentityDedupeWaitGiveUpAndSingleHealthy() {
+        Object c1 = new Object();
+        Object c2 = new Object();
+        Object c3 = new Object();
+
+        // 4. 相同对象重复出现 -> 按对象身份去重，返回 NONE，绝不误解绑 keeper
+        RepairPolicy.MultiConnectionSweepPlan sameObjPlan = RepairPolicy.planMultiConnectionSweep(
+                Arrays.asList(c1, c1), c1, true, Collections.singletonList(c1), 0, 2);
+        assertEquals(RepairPolicy.MultiConnectionSweepAction.NONE, sameObjPlan.action);
+        assertEquals(c1, sameObjPlan.keeper);
+        assertTrue(sameObjPlan.unbindTargets.isEmpty());
+
+        // 5. amsCurrent 为 null / 未绑定 / 不在 mBoundServices 且存在多连接 -> 先 WAIT，耗尽后 GIVE_UP
+        assertEquals(RepairPolicy.MultiConnectionSweepAction.WAIT,
+                RepairPolicy.planMultiConnectionSweep(
+                        Arrays.asList(c1, c2), null, false, null, 0, 2).action);
+        assertEquals(RepairPolicy.MultiConnectionSweepAction.WAIT,
+                RepairPolicy.planMultiConnectionSweep(
+                        Arrays.asList(c1, c2), c2, false, null, 1, 2).action);
+        assertEquals(RepairPolicy.MultiConnectionSweepAction.WAIT,
+                RepairPolicy.planMultiConnectionSweep(
+                        Arrays.asList(c1, c2), c3, true, null, 0, 2).action);
+        assertEquals(RepairPolicy.MultiConnectionSweepAction.GIVE_UP,
+                RepairPolicy.planMultiConnectionSweep(
+                        Arrays.asList(c1, c2), c3, true, null, 2, 2).action);
+
+        // 6. 单连接健康且无残留 -> 返回 NONE
+        RepairPolicy.MultiConnectionSweepPlan healthyPlan = RepairPolicy.planMultiConnectionSweep(
+                Collections.singletonList(c1), c1, true, null, 0, 2);
+        assertEquals(RepairPolicy.MultiConnectionSweepAction.NONE, healthyPlan.action);
+        assertEquals(c1, healthyPlan.keeper);
+        assertTrue(healthyPlan.unbindTargets.isEmpty());
+
+        // 7. 全崩溃无存活连接（mBoundServices 为空、amsCurrent == null、存在残留连接）-> 不盲目解绑，先 WAIT 后 GIVE_UP
+        assertEquals(RepairPolicy.MultiConnectionSweepAction.WAIT,
+                RepairPolicy.planMultiConnectionSweep(
+                        Collections.emptyList(), null, false, Collections.singletonList(c1), 0, 2).action);
+        assertEquals(RepairPolicy.MultiConnectionSweepAction.GIVE_UP,
+                RepairPolicy.planMultiConnectionSweep(
+                        Collections.emptyList(), null, false, Collections.singletonList(c1), 2, 2).action);
+    }
+
     private static final class FakeHookHandle implements XposedInterface.HookHandle {
         private final String id;
         private final boolean throwOnUnhook;
