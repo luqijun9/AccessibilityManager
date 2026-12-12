@@ -1151,6 +1151,14 @@ final class PackageRepairCoordinator {
             return;
         }
 
+        // 1. 解决的真实场景与 AOSP 行为：在 500ms 后重新写回启用列表拉起服务前，先将待修批次成员
+        //    因 binderDied 残留的僵尸旧连接从 AMS 注销（unbindLocked），避免重连时新旧连接同时撞进
+        //    应用进程内同一个 AccessibilityService 单例，导致事后解绑旧连接时误清空客户端 mConnectionId。
+        // 2. 前置边界：unbindStaleConnectionsForBatch 严格仅清理当前已断开的旧连接，绝不触碰健康连接。
+        // 3. 兜底策略：即便此阶段因开关未清理或出现系统并发连接，重连后还会由 runDuplicateSweep 与
+        //    scheduleKeeperReinit 清理多余连接并重建主连接握手。
+        AmsInspector.unbindStaleConnectionsForBatch(batch, "repair:" + request.reason);
+
         if (allowKill) {
             sLastPackageKillAt.put(request.pkg, SystemClock.elapsedRealtime());
             String killMeta = killAppProcesses(request.pkg);

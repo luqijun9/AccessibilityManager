@@ -214,10 +214,23 @@ final class AmsInspector {
     private static final Object sUnboundConnectionsLock = new Object();
     private static final WeakHashMap<Object, Boolean> sUnboundConnections = new WeakHashMap<>();
 
+    /** 记录最近一次对主连接重调 initializeService() 的对象引用与时间，用于 3s 防重入冷却。 */
+    private static final class ReinitRecord {
+        final WeakReference<Object> keeperRef;
+        final long at;
+
+        ReinitRecord(WeakReference<Object> keeperRef, long at) {
+            this.keeperRef = keeperRef;
+            this.at = at;
+        }
+    }
+
     // 以下集合仅在 sHandler 线程读写
     private static final Map<String, Object> sConnections = new HashMap<>();
     private static final Map<String, List<WeakReference<Object>>> sKnownConnectionsByComponent = new HashMap<>();
     private static final Map<String, ConnectionSweepTask> sPendingConnectionDedupe = new HashMap<>();
+    private static final Map<String, Runnable> sPendingKeeperReinit = new HashMap<>();
+    private static final Map<String, ReinitRecord> sLastKeeperReinit = new HashMap<>();
     private static boolean sBoundCheckErrorLogged;
     private static volatile String sLastBindProbeStrategy;
     private static volatile String sLastBindProbeSchema;
@@ -1105,6 +1118,7 @@ final class AmsInspector {
                         if (plan.keeper != null) {
                             sConnections.put(task.key, plan.keeper);
                             recordObservedConnection(task.key, plan.keeper);
+                            scheduleKeeperReinit(task.component, plan.keeper, task.reason);
                         }
                     }
                     break;
@@ -1153,6 +1167,160 @@ final class AmsInspector {
         }
         if (task.runnable != null && sHandler != null) {
             sHandler.removeCallbacks(task.runnable);
+        }
+    }
+
+    /**
+     * 防线 1（事前预防）：在包级关开修复或一键暂停移出启用列表后、重新拉起前，
+     * 提前将目标批次内已断开但仍滞留在 AMS 中的历史僵尸连接 {@code unbindLocked()}。
+     *
+     * <p>1. 解决的真实场景与 AOSP 行为：Android 在 {@code binderDied} 时只将旧连接从
+     *    {@code mBoundServices} 移除而不解绑；若直接写回启用列表拉起新连接，新旧连接会同时撞进
+     *    应用内同一个 {@code AccessibilityService} 单例，随后事后解绑旧连接时极易把客户端
+     *    {@code mConnectionId} 清成 {@code NO_ID (-1)}。
+     * <p>2. 前置假设与判断边界：仅清理通过 {@link RepairPolicy#shouldPreUnbindStaleConnection}
+     *    全部门控且当前处于断开状态（{@code !isConnectionBound}）、尚未解绑的旧连接；
+     *    绝对不触碰仍健康绑定的连接。
+     * <p>3. 兜底补偿策略：若运行期间仍因系统自发重连产生双连接，后续 {@link #runDuplicateSweep}
+     *    及 {@link #scheduleKeeperReinit} 会负责清理并重建主连接握手。
+     */
+    static int unbindStaleConnectionsForBatch(Collection<ComponentKey> batch, String reason) {
+        if (batch == null || batch.isEmpty()) {
+            return 0;
+        }
+        boolean moduleEnabled = ModuleConfigStore.isModuleEnabled();
+        boolean dryRun = ModuleConfigStore.isDryRun();
+        boolean pauseUnbind = ModuleConfigStore.isDebugPauseUnbind();
+        int totalUnbound = 0;
+
+        for (ComponentKey keyObj : batch) {
+            if (keyObj == null) {
+                continue;
+            }
+            ComponentName component = new ComponentName(
+                    keyObj.getPackageName(), keyObj.getClassName());
+            String flat = component.flattenToString();
+            List<Object> candidates = new ArrayList<>();
+            List<WeakReference<Object>> observed = sKnownConnectionsByComponent.get(flat);
+            if (observed != null) {
+                for (WeakReference<Object> ref : observed) {
+                    Object conn = ref == null ? null : ref.get();
+                    if (conn != null && !containsIdentity(candidates, conn)) {
+                        candidates.add(conn);
+                    }
+                }
+            }
+            Object latest = sConnections.get(flat);
+            if (latest != null && !containsIdentity(candidates, latest)) {
+                candidates.add(latest);
+            }
+            if (candidates.isEmpty()) {
+                continue;
+            }
+
+            boolean ignoreSystem = ModuleConfigStore.shouldIgnoreSystemApp(component.getPackageName());
+            boolean managed = ModuleConfigStore.isManaged(component);
+            List<Object> toUnbind = new ArrayList<>();
+            for (Object conn : candidates) {
+                boolean bound = isConnectionBound(conn);
+                boolean alreadyUnbound = isConnectionMarkedUnbound(conn);
+                if (RepairPolicy.shouldPreUnbindStaleConnection(
+                        moduleEnabled, dryRun, pauseUnbind, ignoreSystem, managed,
+                        bound, alreadyUnbound)) {
+                    toUnbind.add(conn);
+                }
+            }
+            if (toUnbind.isEmpty()) {
+                continue;
+            }
+
+            StringBuilder ids = new StringBuilder("[");
+            for (int i = 0; i < toUnbind.size(); i++) {
+                if (i > 0) {
+                    ids.append(',');
+                }
+                ids.append(connId(toUnbind.get(i)));
+            }
+            ids.append(']');
+            for (Object conn : toUnbind) {
+                unbindConnection(conn, "pre_clean:" + (reason == null ? "" : reason));
+                removeKnownObservedConnection(flat, conn);
+                totalUnbound++;
+            }
+            EventLogBuffer.event("保活",
+                    "重开前预清理僵尸连接: " + component.flattenToShortString() + " unbind=" + ids,
+                    "action=pre_clean_stale reason=" + (reason == null ? "" : reason)
+                            + " count=" + toUnbind.size());
+        }
+        return totalUnbound;
+    }
+
+    /**
+     * 防线 2（事后自愈）：清扫多余连接并调用 {@code unbindLocked()} 后，延迟 150ms 对保留主连接
+     * 重调一次 {@code initializeService()}，恢复应用端可能被旧连接 {@code init(null)} 清空的
+     * {@code mConnectionId}，防止 {@code KeyEventDispatcher} 出现 500ms 按键超时。
+     */
+    private static void scheduleKeeperReinit(ComponentName component, Object keeper,
+            String reason) {
+        if (component == null || keeper == null || sHandler == null) {
+            return;
+        }
+        String key = component.flattenToString();
+        Runnable old = sPendingKeeperReinit.remove(key);
+        if (old != null) {
+            sHandler.removeCallbacks(old);
+        }
+        Runnable task = () -> runKeeperReinit(component, keeper, reason);
+        sPendingKeeperReinit.put(key, task);
+        sHandler.postDelayed(task, RepairPolicy.KEEPER_REINIT_DELAY_MS);
+    }
+
+    private static void runKeeperReinit(ComponentName component, Object keeper, String reason) {
+        if (component == null || keeper == null) {
+            return;
+        }
+        String key = component.flattenToString();
+        sPendingKeeperReinit.remove(key);
+
+        Object amsCurrent = findAmsCurrentConnection(component);
+        boolean stillCurrent = amsCurrent == keeper;
+        boolean stillBound = isConnectionBound(keeper);
+        ReinitRecord last = sLastKeeperReinit.get(key);
+        boolean sameKeeper = last != null && last.keeperRef != null
+                && last.keeperRef.get() == keeper;
+        long lastAt = last == null ? 0L : last.at;
+        long now = SystemClock.elapsedRealtime();
+
+        if (!RepairPolicy.shouldReinitKeeperAfterSweep(
+                true, stillCurrent, stillBound, sameKeeper, lastAt, now,
+                RepairPolicy.KEEPER_REINIT_COOLDOWN_MS)) {
+            if (ModuleConfigStore.isDebugCacheEnabled()) {
+                EventLogBuffer.log("keeper reinit skipped: " + component.flattenToShortString()
+                        + " stillCurrent=" + stillCurrent + " stillBound=" + stillBound
+                        + " sameKeeper=" + sameKeeper);
+            }
+            return;
+        }
+
+        Method initMethod = findMethod(keeper.getClass(), "initializeService");
+        if (initMethod == null) {
+            EventLogBuffer.log("keeper reinit skipped: initializeService not found on "
+                    + keeper.getClass());
+            return;
+        }
+        try {
+            sLastKeeperReinit.put(key, new ReinitRecord(new WeakReference<>(keeper), now));
+            // 重要：绝不在外部持有 mLock 时调用 initializeService()；
+            // AOSP initializeService() 内部会在持锁读取 mServiceInterface 后主动释放锁，
+            // 再执行跨进程 Binder IPC (serviceInterface.init(...))，外部持锁会引入锁内 Binder IPC 风险。
+            initMethod.invoke(keeper);
+            EventLogBuffer.event("保活",
+                    "清理旧连接后重建主连接握手: " + component.flattenToShortString()
+                            + " conn=" + connId(keeper),
+                    "action=keeper_reinit reason=" + (reason == null ? "" : reason));
+        } catch (Throwable t) {
+            EventLogBuffer.log("reinit keeper failed for " + component.flattenToShortString()
+                    + ": " + t);
         }
     }
 
@@ -1308,6 +1476,11 @@ final class AmsInspector {
                     handler.removeCallbacks(task.runnable);
                 }
             }
+            for (Runnable task : sPendingKeeperReinit.values()) {
+                if (task != null) {
+                    handler.removeCallbacks(task);
+                }
+            }
         }
         sBoundCheckErrorLogged = false;
         sLastBindProbeStrategy = null;
@@ -1316,6 +1489,8 @@ final class AmsInspector {
         sConnections.clear();
         sKnownConnectionsByComponent.clear();
         sPendingConnectionDedupe.clear();
+        sPendingKeeperReinit.clear();
+        sLastKeeperReinit.clear();
         synchronized (sUnboundConnectionsLock) {
             sUnboundConnections.clear();
         }

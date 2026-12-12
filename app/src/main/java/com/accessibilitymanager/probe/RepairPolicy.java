@@ -128,6 +128,17 @@ public final class RepairPolicy {
     static final long CONNECTION_DEDUPE_DELAY_MS = 500L;
     /** 最多再确认 2 次（总计约 1.5s），避免在 AMS 异常时无限重试。 */
     static final int CONNECTION_DEDUPE_MAX_ATTEMPTS = 2;
+    /**
+     * 清扫旧连接执行 {@code unbindLocked()} 后等待 150ms 再对主连接重调 {@code initializeService()}：
+     * 确保应用进程先消费完旧连接释放时发出的 {@code init(null)} / {@code UNBIND_SERVICE}，
+     * 主连接的 {@code DO_INIT} 严格成为最后到达的握手消息，从而恢复被清空的客户端 {@code mConnectionId}。
+     */
+    static final long KEEPER_REINIT_DELAY_MS = 150L;
+    /**
+     * 同一 {@code (component, keeper)} 主动重握手的冷却时间（3s）：
+     * 防止多个清扫路径短时间并发触发重复 {@code initializeService()} 握手引发不必要振荡。
+     */
+    static final long KEEPER_REINIT_COOLDOWN_MS = 3_000L;
 
     // ── 连接寿命与快速失败退避 ────────────────────────────────────────
     /** 连接存活超过 30 秒视为健康服务：下一次崩溃按“新故障”处理并清空快速失败计数 */
@@ -761,6 +772,57 @@ public final class RepairPolicy {
     static boolean shouldAttemptConnectionDedupe(boolean moduleEnabled, boolean dryRun,
             boolean ignoreSystem, boolean managed) {
         return moduleEnabled && !dryRun && !ignoreSystem && managed;
+    }
+
+    /**
+     * 判定在关开修复或一键暂停移出启用列表时，是否允许提前预清理某个历史僵尸连接。
+     *
+     * <p>1. 解决的真实场景与 AOSP 行为：Android 在服务 {@code binderDied} 后只把连接从
+     *    {@code mBoundServices} 摘除，不会自动 {@code unbindService}；若直接做关开修复并在 500ms
+     *    后重新拉起进程，AMS 会创建新连接并把残留的旧连接一起唤醒，导致新旧连接撞进应用内同一个
+     *    {@code AccessibilityService} 单例；后续解绑旧连接时又会触发 {@code init(null)} 把客户端
+     *    {@code mConnectionId} 置为 {@code NO_ID (-1)}，引起 {@code KeyEventDispatcher} 500ms 音量键超时。
+     * <p>2. 前置假设与判断边界：必须满足 {@link #shouldAttemptConnectionDedupe} 全部门控、
+     *    未开启调试暂停解绑（{@code !pauseUnbind}）、连接当前已断开（{@code !connectionBound}）
+     *    且尚未标记为已解绑（{@code !alreadyMarkedUnbound}）；绝不对当前仍健康绑定的连接预清理。
+     * <p>3. 兜底补偿策略：若因开关限制未预清理或由系统自发并发重连产生多连接，后续由
+     *    {@link #planMultiConnectionSweep} 清扫旧连接并在 {@link #shouldReinitKeeperAfterSweep}
+     *    通过后重建主连接客户端握手。
+     */
+    static boolean shouldPreUnbindStaleConnection(boolean moduleEnabled, boolean dryRun,
+            boolean pauseUnbind, boolean ignoreSystem, boolean managed,
+            boolean connectionBound, boolean alreadyMarkedUnbound) {
+        return shouldAttemptConnectionDedupe(moduleEnabled, dryRun, ignoreSystem, managed)
+                && !pauseUnbind
+                && !connectionBound
+                && !alreadyMarkedUnbound;
+    }
+
+    /**
+     * 判定清扫完多余旧连接后，是否需要对保留的主连接（keeper）重调 {@code initializeService()} 重建握手。
+     *
+     * <p>1. 解决的真实场景与 AOSP 行为：当新旧连接已在同一应用进程内撞车后再事后 {@code unbindLocked}
+     *    旧连接时，旧连接的 {@code resetLocked() -> mServiceInterface.init(null, oldId, null)}
+     *    会把应用进程内单例 {@code AccessibilityService} 的标量字段 {@code mConnectionId} 清成
+     *    {@code NO_ID (-1)}；此后应用无法再回传 {@code setOnKeyEventResult()}，每次按音量键都要硬等
+     *    {@code KeyEventDispatcher} 500ms 超时。
+     * <p>2. 前置假设与判断边界：仅当本次清扫实际执行了 {@code unbindLocked}（{@code unboundAny}）、
+     *    目标连接在 150ms 延迟后仍是 AMS 的 {@code mComponentNameToServiceMap} 当前连接
+     *    （{@code keeperStillAmsCurrent}）且仍处于绑定态（{@code keeperStillBound}）时才允许重握手；
+     *    同一 {@code keeper} 在 {@code cooldownMs}（3s）冷却期内不重复重握手（时间回拨按过期放行）。
+     * <p>3. 兜底补偿策略：若主连接在 150ms 窗口内已切换或掉线，直接安全跳过，由状态机正常接管后续恢复。
+     */
+    static boolean shouldReinitKeeperAfterSweep(boolean unboundAny,
+            boolean keeperStillAmsCurrent, boolean keeperStillBound,
+            boolean sameKeeperAsLastReinit, long lastReinitAt, long now, long cooldownMs) {
+        if (!unboundAny || !keeperStillAmsCurrent || !keeperStillBound) {
+            return false;
+        }
+        if (sameKeeperAsLastReinit && lastReinitAt > 0L && cooldownMs > 0L
+                && now >= lastReinitAt && now - lastReinitAt < cooldownMs) {
+            return false;
+        }
+        return true;
     }
 
     /**

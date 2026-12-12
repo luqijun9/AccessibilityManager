@@ -2166,6 +2166,12 @@ public class AutoRepairEntry extends XposedModule {
             return;
         }
 
+        // 1. 解决的真实场景：一键暂停把目标服务移出启用列表后，清理其中因历史崩溃残留且尚未注销的
+        //    僵尸 ServiceConnection，避免后续一键恢复重新拉起服务时新旧连接撞进同一个应用实例。
+        // 2. 前置边界：仅清理当前已断开的旧连接（!isConnectionBound），不干扰正由系统正常移除的绑定连接。
+        // 3. 兜底策略：一键恢复后的延迟巡检与 initializeService 清扫仍会做二次清扫并重建主连接握手。
+        AmsInspector.unbindStaleConnectionsForBatch(targets, "one_key_pause");
+
         StringBuilder summary = new StringBuilder();
         for (ComponentKey key : targets) {
             if (summary.length() > 0) {

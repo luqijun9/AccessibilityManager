@@ -1293,6 +1293,64 @@ public class AutoRepairEntryTest {
                         Collections.emptyList(), null, false, Collections.singletonList(c1), 2, 2).action);
     }
 
+    @Test
+    public void shouldPreUnbindStaleConnection_onlyAllowsUnboundManagedConnections() {
+        // 1. 已断开且未标记解绑的托管服务 -> 允许预清理
+        assertTrue(RepairPolicy.shouldPreUnbindStaleConnection(
+                true, false, false, false, true, false, false));
+
+        // 2. 当前已绑定连接 -> 绝不误清
+        assertFalse(RepairPolicy.shouldPreUnbindStaleConnection(
+                true, false, false, false, true, true, false));
+
+        // 3. 已标记解绑 -> 不重复解绑
+        assertFalse(RepairPolicy.shouldPreUnbindStaleConnection(
+                true, false, false, false, true, false, true));
+
+        // 4. 任一门控不满足（停用 / 演练 / 暂停解绑 / 忽略系统 / 未锁定）-> 禁止预清理
+        assertFalse(RepairPolicy.shouldPreUnbindStaleConnection(
+                false, false, false, false, true, false, false));
+        assertFalse(RepairPolicy.shouldPreUnbindStaleConnection(
+                true, true, false, false, true, false, false));
+        assertFalse(RepairPolicy.shouldPreUnbindStaleConnection(
+                true, false, true, false, true, false, false));
+        assertFalse(RepairPolicy.shouldPreUnbindStaleConnection(
+                true, false, false, true, true, false, false));
+        assertFalse(RepairPolicy.shouldPreUnbindStaleConnection(
+                true, false, false, false, false, false, false));
+    }
+
+    @Test
+    public void shouldReinitKeeperAfterSweep_respectsGuardAndCooldown() {
+        long cooldown = RepairPolicy.KEEPER_REINIT_COOLDOWN_MS;
+
+        // 1. 实际解绑且主连接仍为 AMS 当前连接且已绑定 -> 允许重建握手
+        assertTrue(RepairPolicy.shouldReinitKeeperAfterSweep(
+                true, true, true, false, 0L, 10_000L, cooldown));
+
+        // 2. 未解绑 / 非当前主连接 / 主连接已断开 -> 禁止重建握手
+        assertFalse(RepairPolicy.shouldReinitKeeperAfterSweep(
+                false, true, true, false, 0L, 10_000L, cooldown));
+        assertFalse(RepairPolicy.shouldReinitKeeperAfterSweep(
+                true, false, true, false, 0L, 10_000L, cooldown));
+        assertFalse(RepairPolicy.shouldReinitKeeperAfterSweep(
+                true, true, false, false, 0L, 10_000L, cooldown));
+
+        // 3. 同一 keeper 在 3s 冷却期内跳过，满 3s 后放行
+        assertFalse(RepairPolicy.shouldReinitKeeperAfterSweep(
+                true, true, true, true, 10_000L, 12_999L, cooldown));
+        assertTrue(RepairPolicy.shouldReinitKeeperAfterSweep(
+                true, true, true, true, 10_000L, 13_000L, cooldown));
+
+        // 4. 换成新 keeper 即使在 3s 内也立即放行
+        assertTrue(RepairPolicy.shouldReinitKeeperAfterSweep(
+                true, true, true, false, 10_000L, 10_500L, cooldown));
+
+        // 5. 时钟回拨按冷却过期放行
+        assertTrue(RepairPolicy.shouldReinitKeeperAfterSweep(
+                true, true, true, true, 10_000L, 9_000L, cooldown));
+    }
+
     private static final class FakeHookHandle implements XposedInterface.HookHandle {
         private final String id;
         private final boolean throwOnUnhook;
