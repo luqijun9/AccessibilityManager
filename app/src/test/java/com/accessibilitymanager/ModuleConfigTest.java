@@ -1,9 +1,12 @@
 package com.accessibilitymanager;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 import org.junit.Test;
+
+import java.util.Arrays;
 
 public class ModuleConfigTest {
 
@@ -48,6 +51,19 @@ public class ModuleConfigTest {
                 ModuleConfig.shouldDrainForSecureKey(ModuleConfig.KEY_CMD_ACK));
         assertFalse(ModuleConfig.shouldDrainForSecureKey(ModuleConfig.KEY_SERVICES));
         assertFalse(ModuleConfig.shouldDrainForSecureKey("enabled_accessibility_services"));
+        assertFalse(ModuleConfig.shouldDrainForSecureKey(ModuleConfig.KEY_PAUSE_IN_POWER_SAVE));
+        assertFalse(ModuleConfig.shouldDrainForSecureKey(ModuleConfig.KEY_ONE_KEY_SNAPSHOT));
+    }
+
+    @Test
+    public void parseSnapshotList_handlesEmptyWhitespaceAndDuplicates() {
+        assertEquals(0, ModuleConfig.countSnapshotServices(null));
+        assertEquals(0, ModuleConfig.countSnapshotServices(""));
+        assertEquals(0, ModuleConfig.countSnapshotServices(" :  : "));
+        assertEquals(
+                Arrays.asList("com.foo/.SvcA", "com.bar/com.bar.SvcB"),
+                ModuleConfig.parseSnapshotList(" com.foo/.SvcA : com.bar/com.bar.SvcB : com.foo/.SvcA "));
+        assertEquals(2, ModuleConfig.countSnapshotServices("com.foo/.SvcA:com.bar/com.bar.SvcB"));
     }
 
     @Test

@@ -7,6 +7,12 @@
         app:showAsAction="always"
         android:title="" />
     <item
+        android:id="@+id/one_key_toggle"
+        android:icon="@drawable/ic_power_toggle"
+        app:showAsAction="always"
+        android:visible="false"
+        android:title="一键关闭" />
+    <item
         android:id="@+id/whitelist_mode"
         android:icon="@drawable/ic_block"
         app:showAsAction="always"

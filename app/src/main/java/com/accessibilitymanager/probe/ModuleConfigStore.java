@@ -36,6 +36,12 @@ final class ModuleConfigStore {
     private static volatile String sDebugCache;
     private static volatile String sToastCache;
     private static volatile String sDebugPauseUnbindCache;
+    private static volatile String sPauseInPowerSaveCache;
+    private static volatile String sOneKeySnapshotCache;
+
+    private static volatile boolean sSuperPowerSaveActive;
+    private static volatile boolean sNormalPowerSaveActive;
+    private static volatile int sPowerPauseReason = RepairPolicy.POWER_PAUSE_NONE;
 
     private static String sLastObservedEnabled;
     private static int sLastAccessibilityEnabled = -1;
@@ -119,11 +125,64 @@ final class ModuleConfigStore {
         resolver.registerContentObserver(
                 Settings.Secure.getUriFor(AutoRepairEntry.KEY_DEBUG_PAUSE_UNBIND),
                 false, observer);
+        resolver.registerContentObserver(
+                Settings.Secure.getUriFor(AutoRepairEntry.KEY_PAUSE_IN_POWER_SAVE),
+                false, observer);
+        resolver.registerContentObserver(
+                Settings.Secure.getUriFor(AutoRepairEntry.KEY_ONE_KEY_SNAPSHOT),
+                false, observer);
         resolver.registerContentObserver(Settings.Secure.getUriFor(AutoRepairEntry.SETTING_ENABLED),
                 false, observer);
         resolver.registerContentObserver(
                 Settings.Secure.getUriFor(AutoRepairEntry.SETTING_ACCESSIBILITY_ENABLED),
                 false, observer);
+        registerPowerSaveObservers(resolver, observer);
+    }
+
+    /**
+     * 注册普通省电与跨 ROM 超级省电精确键 URI 监听（零轮询）。
+     *
+     * <p>1. 解决的真实场景与 OEM 行为：Android 无统一公开超级省电广播，各 OEM（ColorOS/MIUI/
+     *    OriginOS/EMUI/OneUI）分别把超级省电状态写入不同 Settings 表的私有键，且部分键在开机
+     *    初期尚未创建，直到用户首次开启超级省电才出现。
+     * <p>2. 前置假设与判断边界：逐个注册候选键的精确 URI，任一 ROM 不支持或抛安全异常时互不影响；
+     *    精确 URI 只在目标键真实变更时回调，平时零后台唤醒与零 IPC。
+     * <p>3. 兜底补偿策略：普通省电同时绑定标准 {@code PowerManager.ACTION_POWER_SAVE_MODE_CHANGED}
+     *    广播与 {@code Global.low_power} URI，任一渠道先到达均可立即响应。
+     */
+    private static void registerPowerSaveObservers(ContentResolver resolver,
+            ContentObserver observer) {
+        if (resolver == null || observer == null) {
+            return;
+        }
+        try {
+            resolver.registerContentObserver(
+                    Settings.Global.getUriFor(AutoRepairEntry.SETTING_LOW_POWER),
+                    false, observer);
+        } catch (Throwable t) {
+            EventLogBuffer.log("register low_power observer failed: " + t);
+        }
+        for (RepairPolicy.SuperPowerKeySpec spec : RepairPolicy.SUPER_POWER_KEY_SPECS) {
+            try {
+                final android.net.Uri uri;
+                switch (spec.table) {
+                    case RepairPolicy.SETTINGS_TABLE_GLOBAL:
+                        uri = Settings.Global.getUriFor(spec.key);
+                        break;
+                    case RepairPolicy.SETTINGS_TABLE_SECURE:
+                        uri = Settings.Secure.getUriFor(spec.key);
+                        break;
+                    case RepairPolicy.SETTINGS_TABLE_SYSTEM:
+                    default:
+                        uri = Settings.System.getUriFor(spec.key);
+                        break;
+                }
+                if (uri != null) {
+                    resolver.registerContentObserver(uri, false, observer);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     /** 监听注册成功后预热内存缓存，保证后续热路径和 AMS 持锁钩子无需再做同步 Settings IPC。 */
@@ -157,6 +216,12 @@ final class ModuleConfigStore {
         }
         if (sDebugPauseUnbindCache == null) {
             sDebugPauseUnbindCache = readSecure(AutoRepairEntry.KEY_DEBUG_PAUSE_UNBIND);
+        }
+        if (sPauseInPowerSaveCache == null) {
+            sPauseInPowerSaveCache = readSecure(AutoRepairEntry.KEY_PAUSE_IN_POWER_SAVE);
+        }
+        if (sOneKeySnapshotCache == null) {
+            sOneKeySnapshotCache = readSecure(AutoRepairEntry.KEY_ONE_KEY_SNAPSHOT);
         }
     }
 
@@ -277,6 +342,30 @@ final class ModuleConfigStore {
 
     static void setToastCache(String value) {
         sToastCache = value;
+    }
+
+    static String getPauseInPowerSaveCache() {
+        return sPauseInPowerSaveCache;
+    }
+
+    static void setPauseInPowerSaveCache(String value) {
+        sPauseInPowerSaveCache = value;
+    }
+
+    static void refreshPauseInPowerSaveCache() {
+        sPauseInPowerSaveCache = readSecure(AutoRepairEntry.KEY_PAUSE_IN_POWER_SAVE);
+    }
+
+    static String getOneKeySnapshotCache() {
+        return sOneKeySnapshotCache;
+    }
+
+    static void setOneKeySnapshotCache(String value) {
+        sOneKeySnapshotCache = value == null ? "" : value;
+    }
+
+    static void refreshOneKeySnapshotCache() {
+        sOneKeySnapshotCache = readSecure(AutoRepairEntry.KEY_ONE_KEY_SNAPSHOT);
     }
 
     static String getLastObservedEnabled() {
@@ -474,7 +563,39 @@ final class ModuleConfigStore {
             }
             return null;
         }
+        if (AutoRepairEntry.KEY_PAUSE_IN_POWER_SAVE.equals(key)) {
+            if (sPauseInPowerSaveCache != null) return sPauseInPowerSaveCache;
+            String secureVal = readSecure(AutoRepairEntry.KEY_PAUSE_IN_POWER_SAVE);
+            if (secureVal != null) {
+                sPauseInPowerSaveCache = secureVal;
+                return secureVal;
+            }
+            return "0";
+        }
+        if (AutoRepairEntry.KEY_ONE_KEY_SNAPSHOT.equals(key)) {
+            if (sOneKeySnapshotCache != null) return sOneKeySnapshotCache;
+            String secureVal = readSecure(AutoRepairEntry.KEY_ONE_KEY_SNAPSHOT);
+            if (secureVal != null) {
+                sOneKeySnapshotCache = secureVal;
+                return secureVal;
+            }
+            return "";
+        }
         return readSecure(key);
+    }
+
+    static boolean writeSecureSetting(String key, String value) {
+        Context context = sContext != null ? sContext : getSystemContext();
+        if (context == null || key == null || key.isEmpty()) {
+            return false;
+        }
+        try {
+            return Settings.Secure.putString(context.getContentResolver(), key,
+                    value == null ? "" : value);
+        } catch (Throwable t) {
+            EventLogBuffer.log("writeSecureSetting " + key + " failed: " + t);
+            return false;
+        }
     }
 
     static String readSecure(String key) {
@@ -539,6 +660,130 @@ final class ModuleConfigStore {
     static boolean isToastEnabled() {
         String value = readConfig(AutoRepairEntry.KEY_TOAST);
         return value == null || "1".equals(value);
+    }
+
+    /** 普通省电模式下是否暂停保活（默认关闭，仅配置为 "1" 时生效）。 */
+    static boolean isPauseInPowerSaveEnabled() {
+        return "1".equals(readConfig(AutoRepairEntry.KEY_PAUSE_IN_POWER_SAVE));
+    }
+
+    static String getOneKeySnapshot() {
+        String value = readConfig(AutoRepairEntry.KEY_ONE_KEY_SNAPSHOT);
+        return value == null ? "" : value;
+    }
+
+    static boolean isOneKeyPaused() {
+        return !getOneKeySnapshot().isEmpty();
+    }
+
+    /**
+     * 判断当前是否允许保活引擎生效：仅当模块总开关开启、未处于省电/超级省电暂停态、
+     * 且未处于「一键暂停」状态时才为 true。
+     *
+     * <p>将所有运行期暂停条件统一收敛于此，既避免直接修改用户开关 {@code KEY_ENABLE}
+     * 导致重启/异常后丢失用户偏好，也能保证状态机在恢复后无需外部配置重写即可自愈。
+     */
+    static boolean isKeepAliveEffective() {
+        return isModuleEnabled()
+                && sPowerPauseReason == RepairPolicy.POWER_PAUSE_NONE
+                && !isOneKeyPaused();
+    }
+
+    static String getKeepAlivePauseReasonLabel() {
+        if (!isModuleEnabled()) {
+            return "module_disabled";
+        }
+        if (isOneKeyPaused()) {
+            return "one_key";
+        }
+        if (sPowerPauseReason != RepairPolicy.POWER_PAUSE_NONE) {
+            return RepairPolicy.powerPauseLabel(sPowerPauseReason);
+        }
+        return "active";
+    }
+
+    static void updateCachedPowerState(boolean superActive, boolean normalActive, int pauseReason) {
+        sSuperPowerSaveActive = superActive;
+        sNormalPowerSaveActive = normalActive;
+        sPowerPauseReason = pauseReason;
+    }
+
+    static int getPowerPauseReason() {
+        return sPowerPauseReason;
+    }
+
+    static boolean isSuperPowerSaveActive() {
+        return sSuperPowerSaveActive;
+    }
+
+    static boolean isNormalPowerSaveActive() {
+        return sNormalPowerSaveActive;
+    }
+
+    /**
+     * 采样标准普通省电状态（仅在初始化、系统省电广播或 low_power 变更回调时触发）。
+     *
+     * <p>优先使用 {@link PowerManager#isPowerSaveMode()}；异常时退回读取 {@code Global.low_power}。
+     */
+    static boolean sampleNormalPowerSaveActive() {
+        Context ctx = sContext != null ? sContext : getSystemContext();
+        if (ctx == null) {
+            return false;
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+                if (pm != null) {
+                    return pm.isPowerSaveMode();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            return Settings.Global.getInt(ctx.getContentResolver(),
+                    AutoRepairEntry.SETTING_LOW_POWER, 0) == 1;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * 按跨 ROM 候选表检测当前是否处于超级省电模式（仅在初始化或精确 URI 回调时调用，不做周期轮询）。
+     *
+     * @return 命中的首个 {@code key=value} 描述；未开启超级省电或不可读时返回 null
+     */
+    static String findActiveSuperPowerSaveKey() {
+        Context ctx = sContext != null ? sContext : getSystemContext();
+        if (ctx == null) {
+            return null;
+        }
+        ContentResolver resolver = ctx.getContentResolver();
+        for (RepairPolicy.SuperPowerKeySpec spec : RepairPolicy.SUPER_POWER_KEY_SPECS) {
+            String val = readSettingValue(resolver, spec.table, spec.key);
+            if (RepairPolicy.isSuperPowerSaveKeyActive(spec.key, val)) {
+                return spec.key + "=" + val.trim();
+            }
+        }
+        return null;
+    }
+
+    private static String readSettingValue(ContentResolver resolver, int table, String key) {
+        if (resolver == null || key == null || key.isEmpty()) {
+            return null;
+        }
+        try {
+            switch (table) {
+                case RepairPolicy.SETTINGS_TABLE_GLOBAL:
+                    return Settings.Global.getString(resolver, key);
+                case RepairPolicy.SETTINGS_TABLE_SECURE:
+                    return Settings.Secure.getString(resolver, key);
+                case RepairPolicy.SETTINGS_TABLE_SYSTEM:
+                default:
+                    return Settings.System.getString(resolver, key);
+            }
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     /**
@@ -608,7 +853,17 @@ final class ModuleConfigStore {
     }
 
     static void showModuleToast(String text) {
-        if (text == null || text.isEmpty() || !isToastEnabled()) {
+        showSystemToast(text, false);
+    }
+
+    /**
+     * 由 system_server 弹系统级 Toast。
+     *
+     * @param force 为 true 时忽略用户 {@code KEY_TOAST} 开关（用于超级省电自动切换提示及用户主动触发的
+     *              一键暂停/恢复结果反馈）；为 false 时遵循“修复提示 Toast”开关。
+     */
+    static void showSystemToast(String text, boolean force) {
+        if (text == null || text.isEmpty() || (!force && !isToastEnabled())) {
             return;
         }
         final Context ctx = sContext != null ? sContext : getSystemContext();
@@ -620,16 +875,16 @@ final class ModuleConfigStore {
                 try {
                     Toast.makeText(ctx, text, Toast.LENGTH_SHORT).show();
                 } catch (Throwable t) {
-                    EventLogBuffer.log("showModuleToast failed: " + t);
+                    EventLogBuffer.log("showSystemToast failed: " + t);
                 }
             });
         } catch (Throwable t) {
-            EventLogBuffer.log("post showModuleToast failed: " + t);
+            EventLogBuffer.log("post showSystemToast failed: " + t);
         }
     }
 
     /**
-     * 采集标准省电、Doze 与亮屏状态摘要（仅通过 PowerManager 读取，不再轮询 OEM Settings 键）。
+     * 采集标准省电、Doze、亮屏及内存缓存中的超级省电/暂停摘要（零新增 OEM 轮询 IPC）。
      */
     static String getPowerStateSummary() {
         Context ctx = sContext;
@@ -654,6 +909,11 @@ final class ModuleConfigStore {
             }
         } catch (Throwable ignored) {
         }
+        if (sb.length() > 0) {
+            sb.append(' ');
+        }
+        sb.append("superPowerSave=").append(sSuperPowerSaveActive)
+                .append(" pause=").append(getKeepAlivePauseReasonLabel());
         return sb.length() == 0 ? "powerSave=unknown" : sb.toString();
     }
 
@@ -763,6 +1023,11 @@ final class ModuleConfigStore {
         sLastAccessibilityEnabled = -1;
         sToastCache = null;
         sDebugPauseUnbindCache = null;
+        sPauseInPowerSaveCache = null;
+        sOneKeySnapshotCache = null;
+        sSuperPowerSaveActive = false;
+        sNormalPowerSaveActive = false;
+        sPowerPauseReason = RepairPolicy.POWER_PAUSE_NONE;
         sSettingsWriter = null;
     }
 
@@ -777,6 +1042,8 @@ final class ModuleConfigStore {
         sIgnoreSystemCache = null;
         sDryRunCache = null;
         sDebugCache = null;
+        sPauseInPowerSaveCache = null;
+        sOneKeySnapshotCache = null;
         sLastEnabledReadError = null;
     }
 }

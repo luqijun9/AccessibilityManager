@@ -1110,6 +1110,117 @@ public class AutoRepairEntryTest {
                 "null"), unhookedOrder);
     }
 
+    @Test
+    public void superPowerSaveKeyRecognition_handlesCrossRomSemantics() {
+        assertTrue(RepairPolicy.isSuperPowerSaveKey("super_powersave_mode_state"));
+        assertTrue(RepairPolicy.isSuperPowerSaveKey("super_powersave_launcher_enter"));
+        assertTrue(RepairPolicy.isSuperPowerSaveKey("power_supersave_mode_open"));
+        assertTrue(RepairPolicy.isSuperPowerSaveKey("bbk_super_save_power_mode"));
+        assertTrue(RepairPolicy.isSuperPowerSaveKey("SmartModeStatus"));
+        assertTrue(RepairPolicy.isSuperPowerSaveKey("ultra_powersaving_mode"));
+        assertTrue(RepairPolicy.isSuperPowerSaveKey("EXTREME_POWER_MODE"));
+        assertFalse(RepairPolicy.isSuperPowerSaveKey("low_power"));
+        assertFalse(RepairPolicy.isSuperPowerSaveKey(null));
+
+        // ColorOS / MIUI / vivo / 三星 / 类原生均以 "1" 或 "true" 表示超级省电开启
+        assertTrue(RepairPolicy.isSuperPowerSaveKeyActive("super_powersave_mode_state", "1"));
+        assertTrue(RepairPolicy.isSuperPowerSaveKeyActive("power_supersave_mode_open", "1"));
+        assertTrue(RepairPolicy.isSuperPowerSaveKeyActive("bbk_super_save_power_mode", "1"));
+        assertTrue(RepairPolicy.isSuperPowerSaveKeyActive("ultra_powersaving_mode", "true"));
+        assertFalse(RepairPolicy.isSuperPowerSaveKeyActive("super_powersave_mode_state", "0"));
+        assertFalse(RepairPolicy.isSuperPowerSaveKeyActive("super_powersave_mode_state", null));
+
+        // 华为 EMUI/HarmonyOS SmartModeStatus: 1=正常, 4=普通省电, 仅 3=超级省电
+        assertFalse(RepairPolicy.isSuperPowerSaveKeyActive("SmartModeStatus", "1"));
+        assertFalse(RepairPolicy.isSuperPowerSaveKeyActive("SmartModeStatus", "4"));
+        assertTrue(RepairPolicy.isSuperPowerSaveKeyActive("SmartModeStatus", "3"));
+    }
+
+    @Test
+    public void powerPauseResolution_prioritizesSuperPowerAndSupportsNormalToggle() {
+        // 超级省电默认自动暂停，且优先级高于普通省电（ColorOS 进超级省电会同时置 low_power=1）
+        assertEquals(RepairPolicy.POWER_PAUSE_SUPER,
+                RepairPolicy.resolvePowerPauseState(true, false, false));
+        assertEquals(RepairPolicy.POWER_PAUSE_SUPER,
+                RepairPolicy.resolvePowerPauseState(true, true, false));
+        assertEquals(RepairPolicy.POWER_PAUSE_SUPER,
+                RepairPolicy.resolvePowerPauseState(true, true, true));
+
+        // 普通省电开关默认关闭（false）时不暂停；开启（true）时暂停
+        assertEquals(RepairPolicy.POWER_PAUSE_NONE,
+                RepairPolicy.resolvePowerPauseState(false, true, false));
+        assertEquals(RepairPolicy.POWER_PAUSE_NORMAL,
+                RepairPolicy.resolvePowerPauseState(false, true, true));
+        assertEquals(RepairPolicy.POWER_PAUSE_NONE,
+                RepairPolicy.resolvePowerPauseState(false, false, true));
+
+        // 仅当彻底退出暂停态才触发恢复巡检；从超级省电切回普通省电继续暂停时不触发恢复
+        assertFalse(RepairPolicy.shouldResumeCheckAfterPowerPause(
+                RepairPolicy.POWER_PAUSE_SUPER, RepairPolicy.POWER_PAUSE_NORMAL));
+        assertTrue(RepairPolicy.shouldResumeCheckAfterPowerPause(
+                RepairPolicy.POWER_PAUSE_SUPER, RepairPolicy.POWER_PAUSE_NONE));
+        assertTrue(RepairPolicy.shouldResumeCheckAfterPowerPause(
+                RepairPolicy.POWER_PAUSE_NORMAL, RepairPolicy.POWER_PAUSE_NONE));
+        assertFalse(RepairPolicy.shouldResumeCheckAfterPowerPause(
+                RepairPolicy.POWER_PAUSE_NONE, RepairPolicy.POWER_PAUSE_NONE));
+    }
+
+    @Test
+    public void powerPauseToast_alwaysShowsForSuperPowerAndRespectsSettingForNormal() {
+        // 超级省电进入/退出即使关闭普通 Toast 开关也应提示
+        assertTrue(RepairPolicy.shouldShowPowerPauseToast(
+                RepairPolicy.POWER_PAUSE_NONE, RepairPolicy.POWER_PAUSE_SUPER, false));
+        assertTrue(RepairPolicy.shouldShowPowerPauseToast(
+                RepairPolicy.POWER_PAUSE_SUPER, RepairPolicy.POWER_PAUSE_NONE, false));
+        assertTrue(RepairPolicy.shouldShowPowerPauseToast(
+                RepairPolicy.POWER_PAUSE_SUPER, RepairPolicy.POWER_PAUSE_NORMAL, false));
+
+        // 普通省电跟随用户 Toast 开关
+        assertFalse(RepairPolicy.shouldShowPowerPauseToast(
+                RepairPolicy.POWER_PAUSE_NONE, RepairPolicy.POWER_PAUSE_NORMAL, false));
+        assertTrue(RepairPolicy.shouldShowPowerPauseToast(
+                RepairPolicy.POWER_PAUSE_NONE, RepairPolicy.POWER_PAUSE_NORMAL, true));
+        assertFalse(RepairPolicy.shouldShowPowerPauseToast(
+                RepairPolicy.POWER_PAUSE_NORMAL, RepairPolicy.POWER_PAUSE_NONE, false));
+
+        // 无状态变化不重复弹 Toast
+        assertFalse(RepairPolicy.shouldShowPowerPauseToast(
+                RepairPolicy.POWER_PAUSE_SUPER, RepairPolicy.POWER_PAUSE_SUPER, true));
+    }
+
+    @Test
+    public void oneKeyPauseSelectionAndMerge_filtersSystemMergesInFlightAndDeduplicates() {
+        String enabled = "com.android.systemui/.SysA11yService:"
+                + "li.songe.gkd/.GkdService:"
+                + "com.arlosoft.macrodroid/com.arlosoft.macrodroid.triggers.services.MacroDroidAccessibilityServiceJellyBean";
+        List<ComponentKey> inFlight = Arrays.asList(
+                ComponentKey.parse("li.songe.gkd/li.songe.gkd.GkdService"),
+                ComponentKey.parse("com.example.foo/.BarService"));
+
+        List<ComponentKey> filtered = RepairPolicy.selectOneKeyPauseTargets(
+                enabled, inFlight, true, pkg -> "com.android.systemui".equals(pkg));
+        assertEquals(3, filtered.size());
+        assertEquals("li.songe.gkd/li.songe.gkd.GkdService", filtered.get(0).flatten());
+        assertEquals("com.arlosoft.macrodroid/com.arlosoft.macrodroid.triggers.services.MacroDroidAccessibilityServiceJellyBean",
+                filtered.get(1).flatten());
+        assertEquals("com.example.foo/com.example.foo.BarService", filtered.get(2).flatten());
+
+        // 关闭忽略系统应用时，系统服务也会被纳入暂停与快照
+        List<ComponentKey> includeSystem = RepairPolicy.selectOneKeyPauseTargets(
+                enabled, null, false, pkg -> "com.android.systemui".equals(pkg));
+        assertEquals(3, includeSystem.size());
+
+        // 合并既有快照时保序去重
+        String merged = RepairPolicy.mergeOneKeySnapshot(
+                "com.example.old/.OldService:li.songe.gkd/.GkdService", filtered);
+        assertEquals(
+                "com.example.old/com.example.old.OldService:"
+                        + "li.songe.gkd/li.songe.gkd.GkdService:"
+                        + "com.arlosoft.macrodroid/com.arlosoft.macrodroid.triggers.services.MacroDroidAccessibilityServiceJellyBean:"
+                        + "com.example.foo/com.example.foo.BarService",
+                merged);
+    }
+
     private static final class FakeHookHandle implements XposedInterface.HookHandle {
         private final String id;
         private final boolean throwOnUnhook;

@@ -286,6 +286,8 @@ public final class ModuleConfig {
     public static final String KEY_FIX_MODE = "a11y_module_fix_mode";
     public static final String KEY_FIX_DISABLED = "a11y_module_fix_disabled";
     public static final String KEY_IGNORE_SYSTEM = "a11y_module_ignore_system";
+    public static final String KEY_PAUSE_IN_POWER_SAVE = "a11y_module_pause_power_save";
+    public static final String KEY_ONE_KEY_SNAPSHOT = "a11y_module_one_key_snapshot";
 
     private static volatile String sLastSyncedServices = null;
 
@@ -304,6 +306,56 @@ public final class ModuleConfig {
     public static boolean isIgnoreSystem(Context context) {
         String val = get(context, KEY_IGNORE_SYSTEM);
         return val == null || !"0".equals(val);
+    }
+
+    /** 同步“省电模式下暂停保活”开关到模块（默认关闭，仅明确为 "1" 时生效）。 */
+    public static boolean setPauseInPowerSave(Context context, boolean enabled) {
+        put(context, KEY_PAUSE_IN_POWER_SAVE, enabled ? "1" : "0");
+        return sendServiceCommandPayload(context, "sync_pause_power_save:" + (enabled ? "1" : "0"));
+    }
+
+    public static boolean isPauseInPowerSave(Context context) {
+        return "1".equals(get(context, KEY_PAUSE_IN_POWER_SAVE));
+    }
+
+    public static String getOneKeySnapshot(Context context) {
+        String value = get(context, KEY_ONE_KEY_SNAPSHOT);
+        return value == null ? "" : value;
+    }
+
+    public static boolean isOneKeyPaused(Context context) {
+        return countSnapshotServices(getOneKeySnapshot(context)) > 0;
+    }
+
+    public static int getOneKeyPausedCount(Context context) {
+        return countSnapshotServices(getOneKeySnapshot(context));
+    }
+
+    public static List<String> parseSnapshotList(String raw) {
+        List<String> result = new ArrayList<>();
+        if (raw == null || raw.trim().isEmpty()) {
+            return result;
+        }
+        Set<String> seen = new LinkedHashSet<>();
+        for (String token : raw.split(":")) {
+            String trimmed = token == null ? "" : token.trim();
+            if (!trimmed.isEmpty() && seen.add(trimmed)) {
+                result.add(trimmed);
+            }
+        }
+        return result;
+    }
+
+    public static int countSnapshotServices(String raw) {
+        return parseSnapshotList(raw).size();
+    }
+
+    public static boolean triggerOneKeyPause(Context context) {
+        return sendServiceCommandPayload(context, "one_key_pause");
+    }
+
+    public static boolean triggerOneKeyResume(Context context) {
+        return sendServiceCommandPayload(context, "one_key_resume");
     }
 
     public static void syncManagedServices(Context context, String daemon,

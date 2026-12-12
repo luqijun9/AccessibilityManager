@@ -140,6 +140,67 @@
                             android:background="@color/divider" />
                     </LinearLayout>
 
+                    <!-- LSPosed 模式下：普通省电模式暂停保活（默认关闭） -->
+                    <LinearLayout
+                        android:id="@+id/work_mode_power_save_slot"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical"
+                        android:visibility="gone">
+
+                        <View
+                            android:layout_width="match_parent"
+                            android:layout_height="1dp"
+                            android:layout_marginLeft="20dp"
+                            android:layout_marginRight="16dp"
+                            android:background="@color/divider" />
+
+                        <LinearLayout
+                            android:id="@+id/pause_in_power_save_row"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:gravity="center_vertical"
+                            android:minHeight="72dp"
+                            android:paddingLeft="20dp"
+                            android:paddingRight="16dp"
+                            android:paddingTop="12dp"
+                            android:paddingBottom="12dp"
+                            android:background="?android:attr/selectableItemBackground"
+                            android:clickable="true"
+                            android:focusable="true">
+
+                            <LinearLayout
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_weight="1"
+                                android:orientation="vertical"
+                                android:paddingRight="16dp">
+
+                                <TextView
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="wrap_content"
+                                    android:text="省电模式下暂停保活"
+                                    android:textColor="@color/text_primary"
+                                    android:textSize="16sp" />
+
+                                <TextView
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="wrap_content"
+                                    android:text="开启普通省电时暂停自动保活，关闭后恢复并自动检查崩溃服务（超级省电默认自动暂停与恢复）"
+                                    android:textColor="@color/text_secondary"
+                                    android:textSize="13sp"
+                                    android:layout_marginTop="2dp" />
+                            </LinearLayout>
+
+                            <com.google.android.material.materialswitch.MaterialSwitch
+                                android:id="@+id/pause_in_power_save"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:clickable="true"
+                                android:focusable="false" />
+                        </LinearLayout>
+                    </LinearLayout>
+
                     <!-- 调试工具：模拟服务崩溃（仅 LSPosed 模块模式 Debug 包） -->
                     <LinearLayout
                         android:id="@+id/debug_tools_row"

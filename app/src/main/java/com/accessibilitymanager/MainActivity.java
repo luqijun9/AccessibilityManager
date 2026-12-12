@@ -140,6 +140,9 @@ public class MainActivity extends Activity {
     TextView batteryWarningText;//电池警告文本
     TextView batteryWarningGo;//电池警告“去设置”按钮
     TextView batteryWarningDismiss;//电池警告“关闭”按钮
+    private View oneKeyPauseBanner;
+    private TextView oneKeyPauseText;
+    private TextView oneKeyResumeBtn;
     private Toolbar toolbar;
 
     //搜索相关
@@ -165,7 +168,11 @@ public class MainActivity extends Activity {
             if (settingValue == null) settingValue = "";
             tmpSettingValue = settingValue;
             // 即使最终值与之前相同（例如模块先移除又补回），也要刷新开关状态
-            runOnUiThread(MainActivity.this::refreshVisibleServiceSwitches);
+            runOnUiThread(() -> {
+                refreshVisibleServiceSwitches();
+                refreshOneKeyPauseUi();
+                QuickToggleTileService.requestSync(MainActivity.this);
+            });
         }
     }
 
@@ -288,6 +295,19 @@ public class MainActivity extends Activity {
                 startActivityForResult(new Intent(MainActivity.this, WhitelistActivity.class), REQUEST_SETTINGS);
                 return true;
             }
+            if (itemId == R.id.one_key_toggle) {
+                if (!sp.getBoolean("lsposed_mode", false)) {
+                    Toast.makeText(MainActivity.this, "请先开启 LSPosed 模块模式", Toast.LENGTH_SHORT).show();
+                    return true;
+                }
+                if (!ModuleConfig.isModuleLoaded(MainActivity.this)) {
+                    ModuleConfig.showLsposedInactiveFallbackDialog(
+                            MainActivity.this, () -> chooseNormalMode(MainActivity.this::StartForeGroundDaemon));
+                    return true;
+                }
+                performOneKeyToggle(ModuleConfig.isOneKeyPaused(MainActivity.this));
+                return true;
+            }
             if (itemId == R.id.search) {
                 enterSearchMode();
                 return true;
@@ -375,6 +395,7 @@ public class MainActivity extends Activity {
         getContentResolver().registerContentObserver(Settings.Secure.getUriFor(Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES), true, mContentOb);
         // 模块处理完命令后写回执，用它精确刷新开关状态，替代固定延迟猜测
         getContentResolver().registerContentObserver(Settings.Secure.getUriFor(ModuleConfig.KEY_CMD_ACK), false, mContentOb);
+        getContentResolver().registerContentObserver(Settings.Secure.getUriFor(ModuleConfig.KEY_ONE_KEY_SNAPSHOT), false, mContentOb);
 
         //获取本机安装的无障碍服务列表，包括开启的和未开启的都有
         l = ((AccessibilityManager) getSystemService(Context.ACCESSIBILITY_SERVICE)).getInstalledAccessibilityServiceList();
@@ -517,6 +538,17 @@ public class MainActivity extends Activity {
             sp.edit().putBoolean("battery_warning_dismissed", true).apply();
             batteryWarning.setVisibility(View.GONE);
         });
+
+        oneKeyPauseBanner = findViewById(R.id.one_key_pause_banner);
+        oneKeyPauseText = findViewById(R.id.one_key_pause_text);
+        oneKeyResumeBtn = findViewById(R.id.one_key_resume_btn);
+        if (oneKeyResumeBtn != null) {
+            oneKeyResumeBtn.setOnClickListener(v -> performOneKeyToggle(true));
+        }
+        if (oneKeyPauseBanner != null) {
+            oneKeyPauseBanner.setOnClickListener(v -> showOneKeySnapshotDialog());
+        }
+        refreshOneKeyPauseUi();
 
         //获得当前开启的无障碍服务列表
         settingValue = Settings.Secure.getString(getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
@@ -1262,6 +1294,7 @@ public class MainActivity extends Activity {
             }
         }
         updateToolbarMenu();
+        QuickToggleTileService.requestSync(this);
         ModuleConfig.requestModuleHeartbeat(this);
         checkLsposedInactiveAfterPing();
         syncModuleLogsIfNeeded();
@@ -1912,6 +1945,93 @@ public class MainActivity extends Activity {
                 permItem.setVisible(false);
             }
         }
+        refreshOneKeyPauseUi();
+    }
+
+    private void performOneKeyToggle(boolean resume) {
+        if (!sp.getBoolean("lsposed_mode", false)) {
+            Toast.makeText(this, "请先在设置中开启 LSPosed 模块模式", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (!ModuleConfig.isModuleLoaded(this)) {
+            ModuleConfig.showLsposedInactiveFallbackDialog(
+                    this, () -> chooseNormalMode(this::StartForeGroundDaemon));
+            return;
+        }
+        if (resume) {
+            ModuleConfig.triggerOneKeyResume(this);
+        } else {
+            ModuleConfig.triggerOneKeyPause(this);
+        }
+        QuickToggleTileService.requestSync(this);
+    }
+
+    private void refreshOneKeyPauseUi() {
+        boolean lsposedMode = sp != null && sp.getBoolean("lsposed_mode", false);
+        int pausedCount = lsposedMode ? ModuleConfig.getOneKeyPausedCount(this) : 0;
+        boolean paused = pausedCount > 0;
+
+        if (oneKeyPauseBanner != null) {
+            if (paused) {
+                oneKeyPauseBanner.setVisibility(View.VISIBLE);
+                if (oneKeyPauseText != null) {
+                    oneKeyPauseText.setText("已一键暂停 " + pausedCount + " 个无障碍服务");
+                }
+            } else {
+                oneKeyPauseBanner.setVisibility(View.GONE);
+            }
+        }
+
+        if (mMenu != null) {
+            MenuItem toggleItem = mMenu.findItem(R.id.one_key_toggle);
+            if (toggleItem != null) {
+                if (!lsposedMode || mIsSearching) {
+                    toggleItem.setVisible(false);
+                } else {
+                    toggleItem.setVisible(true);
+                    toggleItem.setIcon(paused ? R.drawable.ic_play_restore : R.drawable.ic_power_toggle);
+                    toggleItem.setTitle(paused ? "一键恢复" : "一键关闭");
+                }
+            }
+        }
+    }
+
+    private void showOneKeySnapshotDialog() {
+        List<String> components = ModuleConfig.parseSnapshotList(ModuleConfig.getOneKeySnapshot(this));
+        if (components.isEmpty()) {
+            refreshOneKeyPauseUi();
+            return;
+        }
+        StringBuilder body = new StringBuilder();
+        for (int i = 0; i < components.size(); i++) {
+            if (i > 0) {
+                body.append('\n');
+            }
+            body.append("• ").append(resolveComponentDisplayLabel(components.get(i)));
+        }
+        new com.google.android.material.dialog.MaterialAlertDialogBuilder(this)
+                .setTitle("已暂停的无障碍服务 (" + components.size() + ")")
+                .setMessage(body.toString())
+                .setNegativeButton("关闭", null)
+                .setPositiveButton("一键恢复", (d, w) -> performOneKeyToggle(true))
+                .show();
+    }
+
+    private String resolveComponentDisplayLabel(String componentStr) {
+        ComponentName cn = ComponentName.unflattenFromString(componentStr);
+        if (cn == null) {
+            return componentStr;
+        }
+        String pkg = cn.getPackageName();
+        try {
+            ApplicationInfo ai = pm.getApplicationInfo(pkg, 0);
+            CharSequence label = ai.loadLabel(pm);
+            if (label != null && label.length() > 0) {
+                return label + " (" + cn.getShortClassName() + ")";
+            }
+        } catch (Throwable ignored) {
+        }
+        return cn.flattenToShortString();
     }
 
     //==================== 搜索功能 ====================

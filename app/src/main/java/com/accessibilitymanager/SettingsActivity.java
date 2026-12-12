@@ -53,10 +53,10 @@ public class SettingsActivity extends AppCompatActivity {
     private MaterialSwitch switchCrashFix, switchUnlockCrashCheck, switchNotifyCrashCheck, switchFixMode;
     private MaterialSwitch switchPeriodicCheck, switchWakeIdle, switchIgnoreSystemCrash;
     private MaterialSwitch switchAutoUpdate;
-    private MaterialSwitch switchLsposedMode;
-    private View lsposedModeRow, crashFixRow, crashFixFixmodeDivider, fixmodeRow, crashFixSectionContainer;
+    private MaterialSwitch switchLsposedMode, switchPauseInPowerSave;
+    private View lsposedModeRow, pauseInPowerSaveRow, crashFixRow, crashFixFixmodeDivider, fixmodeRow, crashFixSectionContainer;
     private LinearLayout workModeFixmodeSlot, normalModeFixmodeSlot;
-    private LinearLayout workModeIgnoreSystemSlot, normalModeIgnoreSystemSlot;
+    private LinearLayout workModeIgnoreSystemSlot, normalModeIgnoreSystemSlot, workModePowerSaveSlot;
     private View ignoreSystemWrapper;
     private TextView ignoreSystemTitle, ignoreSystemDesc;
     private TextView lsposedModuleStatus, fixmodeDesc;
@@ -281,6 +281,9 @@ public class SettingsActivity extends AppCompatActivity {
         normalModeFixmodeSlot = findViewById(R.id.normal_mode_fixmode_slot);
         workModeIgnoreSystemSlot = findViewById(R.id.work_mode_ignore_system_slot);
         normalModeIgnoreSystemSlot = findViewById(R.id.normal_mode_ignore_system_slot);
+        workModePowerSaveSlot = findViewById(R.id.work_mode_power_save_slot);
+        pauseInPowerSaveRow = findViewById(R.id.pause_in_power_save_row);
+        switchPauseInPowerSave = findViewById(R.id.pause_in_power_save);
         ignoreSystemWrapper = findViewById(R.id.ignore_system_wrapper);
         ignoreSystemTitle = findViewById(R.id.ignore_system_title);
         ignoreSystemDesc = findViewById(R.id.ignore_system_desc);
@@ -343,6 +346,13 @@ public class SettingsActivity extends AppCompatActivity {
             // 设置页每次 onCreate 都会走到这里；仅在模块当前值确实不同时才下发，
             // 避免重复出现“模块已生效忽略系统应用配置”日志与无意义的回执广播。
             ModuleConfig.setIgnoreSystem(this, ignoreSystem);
+        }
+        boolean pauseInPowerSave = sp.getBoolean("pause_in_power_save", false);
+        if (switchPauseInPowerSave != null) {
+            switchPauseInPowerSave.setChecked(pauseInPowerSave);
+        }
+        if (lsposedMode && ModuleConfig.isPauseInPowerSave(this) != pauseInPowerSave) {
+            ModuleConfig.setPauseInPowerSave(this, pauseInPowerSave);
         }
         intervalLabel.setText(sp.getInt("periodic_check_interval", 10) + "分钟");
 
@@ -443,6 +453,15 @@ public class SettingsActivity extends AppCompatActivity {
         mModuleModeListener = (btn, checked) -> handleLsposedModeChanged(checked);
         switchLsposedMode.setOnCheckedChangeListener(mModuleModeListener);
         lsposedModeRow.setOnClickListener(v -> switchLsposedMode.toggle());
+        if (switchPauseInPowerSave != null) {
+            switchPauseInPowerSave.setOnCheckedChangeListener((btn, checked) -> {
+                sp.edit().putBoolean("pause_in_power_save", checked).apply();
+                ModuleConfig.setPauseInPowerSave(SettingsActivity.this, checked);
+            });
+        }
+        if (pauseInPowerSaveRow != null && switchPauseInPowerSave != null) {
+            pauseInPowerSaveRow.setOnClickListener(v -> switchPauseInPowerSave.toggle());
+        }
         debugToolsRow.setOnClickListener(v -> showDebugToolsDialog());
 
         // 解锁检测
@@ -1012,6 +1031,9 @@ public class SettingsActivity extends AppCompatActivity {
         if (workModeIgnoreSystemSlot != null) {
             workModeIgnoreSystemSlot.setVisibility(lsposedMode ? View.VISIBLE : View.GONE);
         }
+        if (workModePowerSaveSlot != null) {
+            workModePowerSaveSlot.setVisibility(lsposedMode ? View.VISIBLE : View.GONE);
+        }
         if (normalModeIgnoreSystemSlot != null) {
             normalModeIgnoreSystemSlot.setVisibility(!lsposedMode ? View.VISIBLE : View.GONE);
         }
@@ -1098,6 +1120,7 @@ public class SettingsActivity extends AppCompatActivity {
                     sp.getString("fixmode_disabled_services", ""));
             ModuleConfig.setToastEnabled(this, sp.getBoolean("toast", true));
             ModuleConfig.setIgnoreSystem(this, sp.getBoolean("ignore_system_crash_trigger", true));
+            ModuleConfig.setPauseInPowerSave(this, sp.getBoolean("pause_in_power_save", false));
             ModuleConfig.triggerScan(this);
             ModuleConfig.startLogSync(this);
             ModuleConfig.drainLogs(this);

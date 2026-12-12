@@ -13,6 +13,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.PowerManager;
 import android.os.ResultReceiver;
 import android.os.SystemClock;
 import android.provider.Settings;
@@ -96,6 +97,8 @@ public class AutoRepairEntry extends XposedModule {
     static final String KEY_FIX_MODE = "a11y_module_fix_mode";
     static final String KEY_FIX_DISABLED = "a11y_module_fix_disabled";
     static final String KEY_IGNORE_SYSTEM = "a11y_module_ignore_system";
+    static final String KEY_PAUSE_IN_POWER_SAVE = "a11y_module_pause_power_save";
+    static final String KEY_ONE_KEY_SNAPSHOT = "a11y_module_one_key_snapshot";
     static final String KEY_CMD_ACK = "a11y_module_cmd_ack";
     static final String KEY_TOAST = "a11y_module_toast";
     static final String KEY_LOADED = "a11y_module_loaded";
@@ -110,6 +113,7 @@ public class AutoRepairEntry extends XposedModule {
     static final String SETTING_ENABLED = Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES;
     static final String SETTING_ACCESSIBILITY_ENABLED = Settings.Secure.ACCESSIBILITY_ENABLED;
     static final String SETTING_BOOT_COUNT = "boot_count";
+    static final String SETTING_LOW_POWER = "low_power";
 
     // 方案 A：系统广播通信管道（直达 system_server，免 Root/免 Shizuku、零延迟）
     public static final String ACTION_SERVICE_CMD =
@@ -157,6 +161,8 @@ public class AutoRepairEntry extends XposedModule {
     private static boolean sScanPending;
     private static boolean sHeartbeatRetryPending;
     private static volatile BroadcastReceiver sCommandReceiver;
+    private static volatile BroadcastReceiver sPowerSaveReceiver;
+    private static boolean sPowerSaveInitialized;
     private static int sContextRetryCount;
     private static final HeartbeatTracker sHeartbeatTracker =
             new HeartbeatTracker(MAX_HEARTBEAT_ATTEMPTS);
@@ -435,12 +441,22 @@ public class AutoRepairEntry extends XposedModule {
                 EventLogBuffer.log("unregister receiver on hot reload failed: " + t);
             }
         }
+        BroadcastReceiver powerReceiver = sPowerSaveReceiver;
+        sPowerSaveReceiver = null;
+        if (powerReceiver != null && ctx != null) {
+            try {
+                ctx.unregisterReceiver(powerReceiver);
+            } catch (Throwable t) {
+                EventLogBuffer.log("unregister power receiver on hot reload failed: " + t);
+            }
+        }
     }
 
     private static void clearInMemoryStateForHotReload() {
         sInstalled = false;
         sScanPending = false;
         sHeartbeatRetryPending = false;
+        sPowerSaveInitialized = false;
         sLastDebugKillPkg = null;
         sLastDebugKillAt = 0L;
         sMountedHookIds.clear();
@@ -1142,7 +1158,7 @@ public class AutoRepairEntry extends XposedModule {
                             return;
                         }
                         boolean allowDedupe = RepairPolicy.shouldAttemptConnectionDedupe(
-                                ModuleConfigStore.isModuleEnabled(),
+                                ModuleConfigStore.isKeepAliveEffective(),
                                 ModuleConfigStore.isDryRun(),
                                 ignoreSystem,
                                 ModuleConfigStore.isManaged(component));
@@ -1238,6 +1254,7 @@ public class AutoRepairEntry extends XposedModule {
                         + " crashed=" + crashed
                         + " iface=" + hasInterface
                         + " enabled=" + ModuleConfigStore.isModuleEnabled()
+                        + " pause=" + ModuleConfigStore.getKeepAlivePauseReasonLabel()
                         + " dryRun=" + ModuleConfigStore.isDryRun()
                         + " " + processSummary
                         + " " + ModuleConfigStore.getPowerStateSummary());
@@ -1345,6 +1362,7 @@ public class AutoRepairEntry extends XposedModule {
         writeHeartbeatOnce("observer_check");
         EventLogBuffer.flushEventsNow();
         ensureCommandReceiver();
+        ensurePowerSaveReceiver();
         if (sObserver != null) {
             return;
         }
@@ -1407,6 +1425,29 @@ public class AutoRepairEntry extends XposedModule {
                         ModuleConfigStore.refreshIgnoreSystemCache();
                         return;
                     }
+                    if (KEY_PAUSE_IN_POWER_SAVE.equals(key)) {
+                        String prev = ModuleConfigStore.getPauseInPowerSaveCache();
+                        String next = ModuleConfigStore.readSecure(KEY_PAUSE_IN_POWER_SAVE);
+                        ModuleConfigStore.setPauseInPowerSaveCache(next);
+                        if (prev == null || !prev.equals(next)) {
+                            reevaluatePowerSavePause("setting_pause_power_save");
+                        }
+                        return;
+                    }
+                    if (KEY_ONE_KEY_SNAPSHOT.equals(key)) {
+                        String prev = ModuleConfigStore.getOneKeySnapshotCache();
+                        String next = ModuleConfigStore.readSecure(KEY_ONE_KEY_SNAPSHOT);
+                        String normNext = next == null ? "" : next;
+                        ModuleConfigStore.setOneKeySnapshotCache(normNext);
+                        if (prev != null && !prev.equals(normNext)) {
+                            PackageRepairCoordinator.syncMachines("one_key_snapshot_setting");
+                        }
+                        return;
+                    }
+                    if (SETTING_LOW_POWER.equals(key) || RepairPolicy.isSuperPowerSaveKey(key)) {
+                        reevaluatePowerSavePause("setting:" + key);
+                        return;
+                    }
                     if (KEY_DEBUG_PAUSE_UNBIND.equals(key)) {
                         ModuleConfigStore.refreshDebugPauseUnbindCache();
                         return;
@@ -1436,6 +1477,7 @@ public class AutoRepairEntry extends XposedModule {
             sObserverAttempts = 0;
             EventLogBuffer.log("[配置] 配置监听已注册 (含 boot_count 实时同步)");
             ModuleConfigStore.warmupCaches();
+            reevaluatePowerSavePause("observer_ready");
             writeHeartbeatOnce("observer_ready");
 
             long sinceBoot = SystemClock.elapsedRealtime();
@@ -1468,6 +1510,7 @@ public class AutoRepairEntry extends XposedModule {
         }
         if (ModuleConfigStore.getContext() != null) {
             ensureCommandReceiver();
+            ensurePowerSaveReceiver();
             ensureObserver();
         }
         if ((sCommandReceiver == null || sObserver == null)
@@ -1558,6 +1601,171 @@ public class AutoRepairEntry extends XposedModule {
         }
     }
 
+    /**
+     * 动态监听系统普通省电模式广播 {@link PowerManager#ACTION_POWER_SAVE_MODE_CHANGED}（零轮询）。
+     *
+     * <p>1. 解决场景：各 ROM 普通省电最终都会同步切换 {@code PowerManager.isPowerSaveMode()} 并发送
+     *    该标准系统广播，避免在热路径中轮询。
+     * <p>2. 前置边界：与 {@code Global.low_power} 的 ContentObserver 共用同一个单线程状态迁移入口
+     *    {@link #reevaluatePowerSavePause(String)}，内部做前后态去重，双重触发只生效一次。
+     */
+    private static synchronized void ensurePowerSaveReceiver() {
+        if (sPowerSaveReceiver != null) {
+            return;
+        }
+        Context ctx = ModuleConfigStore.getContextOrSystem();
+        if (ctx == null) {
+            return;
+        }
+        try {
+            BroadcastReceiver receiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    if (intent == null
+                            || !PowerManager.ACTION_POWER_SAVE_MODE_CHANGED.equals(intent.getAction())) {
+                        return;
+                    }
+                    Handler handler = sHandler;
+                    if (handler != null) {
+                        handler.post(() -> reevaluatePowerSavePause("broadcast_power_save"));
+                    } else {
+                        reevaluatePowerSavePause("broadcast_power_save");
+                    }
+                }
+            };
+            IntentFilter filter = new IntentFilter(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED);
+            if (Build.VERSION.SDK_INT >= 33) {
+                ctx.registerReceiver(receiver, filter, null, sHandler, Context.RECEIVER_EXPORTED);
+            } else {
+                ctx.registerReceiver(receiver, filter, null, sHandler);
+            }
+            sPowerSaveReceiver = receiver;
+            EventLogBuffer.log("[配置] 系统省电广播监听已就绪");
+        } catch (Throwable t) {
+            EventLogBuffer.log("register power save receiver failed: " + t);
+        }
+    }
+
+    /**
+     * 评估并同步省电 / 超级省电运行期暂停状态（仅在 A11yAutoRepair 单线程 Handler 上调用）。
+     *
+     * <p>1. 解决的真实场景与 OEM 行为：
+     *    ColorOS/HyperOS/OriginOS/EMUI 等进入超级省电时会自动限制第三方应用与无障碍服务；
+     *    若继续按普通崩溃不断强杀或写 {@code ENABLED_ACCESSIBILITY_SERVICES}，不仅会与系统省电策略对抗
+     *    造成无效唤醒耗电，还可能把退避计数刷满。进入普通省电且用户开启对应开关时同理需要退让。
+     * <p>2. 前置假设与判断边界：
+     *    - 首次初始化采样（{@code !sPowerSaveInitialized}）只静默对齐内存暂停态与日志，绝不在开机或热重载时弹 Toast；
+     *    - 超级省电优先级高于普通省电：当系统同时置位超级省电与 {@code low_power=1} 时，以超级省电为准；
+     *      从超级省电退回普通省电时，若普通省电暂停开关开启则无缝维持暂停，不中途抢跑巡检；
+     *    - 模块总开关未开启时，只刷新电源采样缓存，不触发状态机或弹提示。
+     * <p>3. 兜底补偿策略：
+     *    - 退出省电暂停回到 {@code POWER_PAUSE_NONE} 时，若未处于「一键暂停」状态，自动安排 2s 延迟巡检
+     *      {@code scheduleResumeCheck(POWER_SAVE_RESUME_DELAY_MS, "power_save_exit")}，自动补回被系统清空的
+     *      锁定服务并重启省电期间崩溃的实例；
+     *    - 超级省电切换默认强制弹 Toast 告知用户；普通省电切换遵循「修复提示 Toast」开关。
+     */
+    private static void reevaluatePowerSavePause(String trigger) {
+        String activeSuperKey = ModuleConfigStore.findActiveSuperPowerSaveKey();
+        boolean superActive = activeSuperKey != null;
+        boolean normalActive = ModuleConfigStore.sampleNormalPowerSaveActive();
+        boolean pauseInNormal = ModuleConfigStore.isPauseInPowerSaveEnabled();
+
+        int prevReason = ModuleConfigStore.getPowerPauseReason();
+        int nextReason = RepairPolicy.resolvePowerPauseState(
+                superActive, normalActive, pauseInNormal);
+        ModuleConfigStore.updateCachedPowerState(superActive, normalActive, nextReason);
+
+        if (!sPowerSaveInitialized) {
+            sPowerSaveInitialized = true;
+            if (nextReason != RepairPolicy.POWER_PAUSE_NONE && ModuleConfigStore.isModuleEnabled()) {
+                EventLogBuffer.event("省电",
+                        "初始化检测到" + (nextReason == RepairPolicy.POWER_PAUSE_SUPER
+                                ? "超级省电模式" : "省电模式") + "开启，保活保持暂停",
+                        "action=power_pause_init trigger=" + trigger
+                                + " pause=" + RepairPolicy.powerPauseLabel(nextReason)
+                                + (activeSuperKey != null ? " key=" + activeSuperKey : "")
+                                + " lowPower=" + normalActive);
+            }
+            return;
+        }
+
+        if (prevReason == nextReason) {
+            return;
+        }
+
+        if (!ModuleConfigStore.isModuleEnabled()) {
+            EventLogBuffer.log("power state changed while module disabled: "
+                    + RepairPolicy.powerPauseLabel(prevReason)
+                    + " -> " + RepairPolicy.powerPauseLabel(nextReason)
+                    + " (" + trigger + ")");
+            return;
+        }
+
+        boolean allowToast = RepairPolicy.shouldShowPowerPauseToast(
+                prevReason, nextReason, ModuleConfigStore.isToastEnabled());
+        boolean forceToast = prevReason == RepairPolicy.POWER_PAUSE_SUPER
+                || nextReason == RepairPolicy.POWER_PAUSE_SUPER;
+
+        if (nextReason != RepairPolicy.POWER_PAUSE_NONE) {
+            PackageRepairCoordinator.suspendAllMachines(
+                    "power_pause:" + RepairPolicy.powerPauseLabel(nextReason));
+            String msg;
+            String toastText;
+            if (nextReason == RepairPolicy.POWER_PAUSE_SUPER) {
+                msg = "已进入超级省电模式，自动暂停无障碍保活";
+                toastText = "超级省电已开启，已自动暂停无障碍保活";
+            } else if (prevReason == RepairPolicy.POWER_PAUSE_SUPER) {
+                msg = "已退出超级省电模式，普通省电中继续暂停保活";
+                toastText = "已退出超级省电，普通省电中继续暂停保活";
+            } else {
+                msg = "已开启省电模式，暂停无障碍保活";
+                toastText = "省电模式已开启，已暂停无障碍保活";
+            }
+            EventLogBuffer.event("省电", msg,
+                    "action=power_pause_enter trigger=" + trigger
+                            + " from=" + RepairPolicy.powerPauseLabel(prevReason)
+                            + " to=" + RepairPolicy.powerPauseLabel(nextReason)
+                            + (activeSuperKey != null ? " key=" + activeSuperKey : "")
+                            + " lowPower=" + normalActive);
+            if (allowToast) {
+                ModuleConfigStore.showSystemToast(toastText, forceToast);
+            }
+            return;
+        }
+
+        if (RepairPolicy.shouldResumeCheckAfterPowerPause(prevReason, nextReason)) {
+            boolean superExited = prevReason == RepairPolicy.POWER_PAUSE_SUPER;
+            if (ModuleConfigStore.isOneKeyPaused()) {
+                EventLogBuffer.event("省电",
+                        (superExited ? "已退出超级省电模式" : "已关闭省电模式")
+                                + "（当前仍处于一键暂停，暂不恢复保活）",
+                        "action=power_pause_exit_one_key_hold trigger=" + trigger
+                                + " from=" + RepairPolicy.powerPauseLabel(prevReason));
+                if (allowToast) {
+                    ModuleConfigStore.showSystemToast(
+                            (superExited ? "已退出超级省电" : "已关闭省电模式")
+                                    + "（当前仍处于一键暂停状态）",
+                            forceToast);
+                }
+                return;
+            }
+            EventLogBuffer.event("省电",
+                    (superExited ? "已退出超级省电模式" : "已关闭省电模式")
+                            + "，恢复无障碍保活并安排崩溃巡检",
+                    "action=power_pause_exit trigger=" + trigger
+                            + " from=" + RepairPolicy.powerPauseLabel(prevReason)
+                            + " delayMs=" + RepairPolicy.POWER_SAVE_RESUME_DELAY_MS);
+            PackageRepairCoordinator.scheduleResumeCheck(
+                    RepairPolicy.POWER_SAVE_RESUME_DELAY_MS, "power_save_exit");
+            if (allowToast) {
+                ModuleConfigStore.showSystemToast(
+                        superExited ? "已退出超级省电，无障碍保活已恢复"
+                                : "已关闭省电模式，无障碍保活已恢复",
+                        forceToast);
+            }
+        }
+    }
+
     private static void scheduleScan(long delayMs, String reason) {
         Handler handler = sHandler;
         if (sScanPending || handler == null) {
@@ -1609,6 +1817,14 @@ public class AutoRepairEntry extends XposedModule {
             scheduleScan(0L, "manual scan");
             EventLogBuffer.event("扫描", "收到手动扫描指令");
             notifyCommandAck();
+            return;
+        }
+        if ("one_key_pause".equals(body)) {
+            handleOneKeyPauseCommand();
+            return;
+        }
+        if ("one_key_resume".equals(body)) {
+            handleOneKeyResumeCommand();
             return;
         }
 
@@ -1773,6 +1989,27 @@ public class AutoRepairEntry extends XposedModule {
             return;
         }
 
+        if ("sync_pause_power_save".equals(action)) {
+            String newVal = "1".equals(component) ? "1" : "0";
+            String prev = ModuleConfigStore.getPauseInPowerSaveCache() != null
+                    ? ModuleConfigStore.getPauseInPowerSaveCache()
+                    : ModuleConfigStore.readConfig(KEY_PAUSE_IN_POWER_SAVE);
+            boolean changed = !newVal.equals(prev);
+            ModuleConfigStore.setPauseInPowerSaveCache(newVal);
+            if (ctx != null && !newVal.equals(ModuleConfigStore.readSecure(KEY_PAUSE_IN_POWER_SAVE))) {
+                ModuleConfigStore.writeSecureSetting(KEY_PAUSE_IN_POWER_SAVE, newVal);
+            }
+            if (changed) {
+                EventLogBuffer.event("配置",
+                        "模块已生效省电暂停配置: pauseInPowerSave=" + ("1".equals(newVal)));
+                reevaluatePowerSavePause("sync_pause_power_save_cmd");
+            } else {
+                EventLogBuffer.log("sync_pause_power_save unchanged: " + newVal);
+            }
+            notifyCommandAck();
+            return;
+        }
+
         if ("debug_kill".equals(action)) {
             int slash = component.indexOf('/');
             String pkg = slash > 0 ? component.substring(0, slash) : component;
@@ -1836,6 +2073,164 @@ public class AutoRepairEntry extends XposedModule {
                     ServiceRepairStateMachine.Event.userEnable());
         }
         EventLogBuffer.event("保活", "手动" + (enable ? "开启" : "关闭") + ": " + component);
+        notifyCommandAck();
+    }
+
+    /**
+     * 处理「一键暂停」广播指令：原子保存当前已开启服务快照、挂起状态机并批量移出启用列表。
+     *
+     * <p>1. 解决的真实场景与竞争问题：
+     *    若先关闭服务再挂起状态机，{@code onEnabledListChanged} 或正在等待 500ms 的
+     *    {@code finishPackageRepairReAdd} 会把关闭动作当成崩溃/外力移除立刻补回或重启进程；
+     *    另外若只读当前启用列表而忽略进行中的 500ms 修复批次，该批次成员会丢失在快照之外。
+     * <p>2. 前置假设与判断边界：
+     *    - 仅在 LSPosed 模块启用时执行；遵循“忽略系统应用”设置保护系统核心服务；
+     *    - 严格按照「中止进行中修复并并入候选 → 持久化快照缓存与 Settings → 挂起状态机 →
+     *      {@link SettingsWriter#applyDelta} 一次性批量移除」的顺序执行。
+     * <p>3. 兜底补偿策略：若读取或写入 {@code ENABLED_ACCESSIBILITY_SERVICES} 失败，立即回滚
+     *    新建快照（若原本为空），恢复状态机并弹出失败 Toast，绝不留下空跑的假暂停状态。
+     */
+    private static void handleOneKeyPauseCommand() {
+        if (!ModuleConfigStore.isModuleEnabled()) {
+            EventLogBuffer.log("one_key_pause skipped: module disabled");
+            notifyCommandAck();
+            return;
+        }
+        String enabled = ModuleConfigStore.readEnabled();
+        if (enabled == null) {
+            EventLogBuffer.event("失败", "一键暂停失败：" + ModuleConfigStore.enabledReadSkipReason());
+            ModuleConfigStore.showSystemToast("一键暂停失败，无法读取启用列表", true);
+            notifyCommandAck();
+            return;
+        }
+
+        List<ComponentKey> inFlightBatch = PackageRepairCoordinator.abortActiveRepairAndCollectBatch();
+        List<ComponentKey> targets = RepairPolicy.selectOneKeyPauseTargets(
+                enabled,
+                inFlightBatch,
+                ModuleConfigStore.isIgnoreSystemEnabled(),
+                ModuleConfigStore::isSystemPackage);
+        String prevSnapshot = ModuleConfigStore.getOneKeySnapshot();
+        if (targets.isEmpty()) {
+            String msg = (prevSnapshot != null && !prevSnapshot.isEmpty())
+                    ? "已处于一键暂停状态"
+                    : "当前没有可关闭的已开启无障碍服务";
+            EventLogBuffer.log("one_key_pause no targets: " + msg);
+            ModuleConfigStore.showSystemToast(msg, true);
+            notifyCommandAck();
+            return;
+        }
+
+        String nextSnapshot = RepairPolicy.mergeOneKeySnapshot(prevSnapshot, targets);
+        ModuleConfigStore.setOneKeySnapshotCache(nextSnapshot);
+        ModuleConfigStore.writeSecureSetting(KEY_ONE_KEY_SNAPSHOT, nextSnapshot);
+        PackageRepairCoordinator.suspendAllMachines("one_key_pause");
+
+        SettingsWriter.WriteResult writeResult = ModuleConfigStore.settingsWriter().applyDelta(
+                Collections.<ComponentKey>emptyList(), targets);
+        if (writeResult.isFailure()) {
+            String rollback = prevSnapshot == null ? "" : prevSnapshot;
+            ModuleConfigStore.setOneKeySnapshotCache(rollback);
+            ModuleConfigStore.writeSecureSetting(KEY_ONE_KEY_SNAPSHOT, rollback);
+            PackageRepairCoordinator.syncMachines("one_key_pause_rollback");
+            EventLogBuffer.event("失败", "一键暂停写入失败: status=" + writeResult.getStatus());
+            ModuleConfigStore.showSystemToast("一键暂停失败，请重试", true);
+            notifyCommandAck();
+            return;
+        }
+
+        StringBuilder summary = new StringBuilder();
+        for (ComponentKey key : targets) {
+            if (summary.length() > 0) {
+                summary.append(',');
+            }
+            summary.append(key.flattenShort());
+        }
+        EventLogBuffer.event("保活",
+                "一键暂停已关闭 " + targets.size() + " 个无障碍服务: " + summary,
+                "action=one_key_pause count=" + targets.size()
+                        + " inFlight=" + inFlightBatch.size());
+        ModuleConfigStore.showSystemToast("已一键暂停 " + targets.size() + " 个无障碍服务", true);
+        notifyCommandAck();
+    }
+
+    /**
+     * 处理「一键恢复」广播指令：以 delta 并集方式还原快照服务，并在 1.5s 后巡检绑定状态。
+     *
+     * <p>1. 解决的真实场景与竞争问题：
+     *    暂停期间用户可能手动开启了其它服务，或卸载/冻结了快照里的某个应用；若整串覆盖会丢掉用户
+     *    中途新开的服务，若直接写回已卸载组件会留下无效条目。
+     * <p>2. 前置假设与判断边界：
+     *    - 过滤掉已卸载或被冻结（{@code !isPackageUsable}）的组件；
+     *    - 使用 {@link SettingsWriter#applyDelta} 追加写回，严格保留暂停期间新增的服务；
+     *    - 若当前同时处于省电/超级省电暂停态，只写回恢复列表与清空一键快照，不抢先恢复保活守护，
+     *      等待退出省电后再自动恢复保活。
+     * <p>3. 兜底补偿策略：若 {@code applyDelta} 写入失败，保留原快照不清空并提示用户重试，
+     *    防止恢复记录丢失。
+     */
+    private static void handleOneKeyResumeCommand() {
+        String snapshot = ModuleConfigStore.getOneKeySnapshot();
+        if (snapshot == null || snapshot.isEmpty()) {
+            EventLogBuffer.log("one_key_resume skipped: snapshot empty");
+            notifyCommandAck();
+            return;
+        }
+
+        List<ComponentKey> allSaved = EnabledListDelta.parse(snapshot);
+        List<ComponentKey> usableKeys = new ArrayList<>();
+        int skippedUnavailable = 0;
+        for (ComponentKey key : allSaved) {
+            if (key == null) {
+                continue;
+            }
+            if (ModuleConfigStore.isPackageUsable(key.getPackageName())) {
+                usableKeys.add(key);
+            } else {
+                skippedUnavailable++;
+            }
+        }
+
+        PackageRepairCoordinator.clearUserDisabledKeys(usableKeys);
+
+        if (!usableKeys.isEmpty()) {
+            SettingsWriter.WriteResult writeResult = ModuleConfigStore.settingsWriter().applyDelta(
+                    usableKeys, Collections.<ComponentKey>emptyList());
+            if (writeResult.isFailure()) {
+                EventLogBuffer.event("失败", "一键恢复写入失败: status=" + writeResult.getStatus());
+                ModuleConfigStore.showSystemToast("一键恢复失败，请重试", true);
+                notifyCommandAck();
+                return;
+            }
+            ModuleConfigStore.ensureAccessibilitySwitchOn();
+        }
+
+        ModuleConfigStore.setOneKeySnapshotCache("");
+        ModuleConfigStore.writeSecureSetting(KEY_ONE_KEY_SNAPSHOT, "");
+
+        boolean keepAliveEffective = ModuleConfigStore.isKeepAliveEffective();
+        if (keepAliveEffective) {
+            PackageRepairCoordinator.scheduleResumeCheck(
+                    RepairPolicy.ONE_KEY_RESUME_SYNC_DELAY_MS, "one_key_resume");
+        }
+
+        StringBuilder summary = new StringBuilder();
+        for (ComponentKey key : usableKeys) {
+            if (summary.length() > 0) {
+                summary.append(',');
+            }
+            summary.append(key.flattenShort());
+        }
+        EventLogBuffer.event("保活",
+                "一键恢复已开启 " + usableKeys.size() + " 个无障碍服务"
+                        + (skippedUnavailable > 0 ? "（跳过不可用 " + skippedUnavailable + " 个）" : "")
+                        + (summary.length() > 0 ? ": " + summary : ""),
+                "action=one_key_resume restored=" + usableKeys.size()
+                        + " skipped=" + skippedUnavailable
+                        + " keepAliveEffective=" + keepAliveEffective);
+
+        String toastText = "已一键恢复 " + usableKeys.size() + " 个无障碍服务"
+                + (skippedUnavailable > 0 ? "（跳过不可用 " + skippedUnavailable + " 个）" : "");
+        ModuleConfigStore.showSystemToast(toastText, true);
         notifyCommandAck();
     }
 

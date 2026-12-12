@@ -126,6 +126,7 @@ final class PackageRepairCoordinator {
     private static long sModuleStartAt = SystemClock.elapsedRealtime();
     private static long sFirstServiceConnectAt;
     private static Runnable sPostBootCheckRunnable;
+    private static Runnable sResumeCheckRunnable;
 
     private static final Map<String, ServiceRepairStateMachine> sMachines = new HashMap<>();
     private static final Map<String, Runnable> sMachineTimers = new HashMap<>();
@@ -213,14 +214,111 @@ final class PackageRepairCoordinator {
     }
 
     /**
+     * 安排退出省电或一键恢复后的延迟全量巡检（可被新状态覆盖取消）。
+     *
+     * <p>1. 解决的真实场景与 OEM 行为：ColorOS 退出超级省电桌面或一次性写回多个无障碍服务后，
+     *    系统需要 1~2s 完成服务进程拉起与 {@code bindLocked}；若立刻同步判定未绑定会触发
+     *    多余的关开甚至强杀。
+     * <p>2. 前置假设与判断边界：若延迟期间用户再次进入省电或一键暂停，{@link #cancelResumeCheck()}
+     *    会撤回旧任务；回调执行前仍二次校验 {@link ModuleConfigStore#isKeepAliveEffective()}。
+     * <p>3. 兜底补偿策略：对账时已正常绑定的服务直接切回 {@code BOUND}，期间崩溃或未自启的服务
+     *    则由状态机立即进入修复/补回流程。
+     */
+    static void scheduleResumeCheck(long delayMs, String reason) {
+        Handler handler = sHandler;
+        if (handler == null) {
+            return;
+        }
+        cancelResumeCheck();
+        sResumeCheckRunnable = () -> {
+            sResumeCheckRunnable = null;
+            if (!ModuleConfigStore.isKeepAliveEffective()) {
+                EventLogBuffer.log("resume check skipped (" + reason + "): pause="
+                        + ModuleConfigStore.getKeepAlivePauseReasonLabel());
+                return;
+            }
+            try {
+                syncMachines(reason);
+            } catch (Throwable t) {
+                EventLogBuffer.event("失败", "恢复后巡检异常 (" + reason + "): " + t);
+            }
+        };
+        handler.postDelayed(sResumeCheckRunnable, Math.max(0L, delayMs));
+        EventLogBuffer.log("resume check scheduled in " + delayMs + "ms (" + reason + ")");
+    }
+
+    static void cancelResumeCheck() {
+        Handler handler = sHandler;
+        if (sResumeCheckRunnable != null && handler != null) {
+            handler.removeCallbacks(sResumeCheckRunnable);
+        }
+        sResumeCheckRunnable = null;
+    }
+
+    /**
+     * 运行期暂停所有状态机并清空待执行修复/补回队列（用于进入省电、超级省电或一键暂停）。
+     */
+    static void suspendAllMachines(String reason) {
+        cancelResumeCheck();
+        sPendingRestoreKeys.clear();
+        sPendingRestoreReason = "";
+        sPackageRepairRequests.clear();
+        sPackageRepairQueue.clear();
+        syncMachines(reason);
+    }
+
+    /**
+     * 在执行一键暂停前，原子中止正在进行中的 500ms 关开修复事务并返还其成员集合。
+     *
+     * <p>1. 解决场景：若用户在某个包恰好刚走完“临时移出启用列表、等待 500ms re-add”的瞬间点击
+     *    一键暂停，旧事务的 {@code finishPackageRepairReAdd} 必须被 {@code generation} 失效，
+     *    同时把该批成员并入暂停快照，否则这批服务会既未留在启用列表、又未记录进快照。
+     * <p>2. 兜底策略：无论当前是否有进行中事务，均清空待补回和排队修复队列，保证暂停态干净。
+     */
+    static List<ComponentKey> abortActiveRepairAndCollectBatch() {
+        cancelResumeCheck();
+        List<ComponentKey> inFlight = new ArrayList<>();
+        if (sRepairTransactionActive) {
+            for (String flat : sActiveRepairBatch) {
+                ComponentKey key = ComponentKey.parse(flat);
+                if (key != null) {
+                    inFlight.add(key);
+                }
+            }
+            sRepairTransactionGeneration++;
+            sRepairTransactionActive = false;
+            sRepairTransactionPackage = null;
+            sActiveRepairBatch.clear();
+        }
+        sPendingRestoreKeys.clear();
+        sPendingRestoreReason = "";
+        sPackageRepairRequests.clear();
+        sPackageRepairQueue.clear();
+        return inFlight;
+    }
+
+    static void clearUserDisabledKeys(Collection<ComponentKey> keys) {
+        if (keys == null || keys.isEmpty()) {
+            return;
+        }
+        for (ComponentKey key : keys) {
+            if (key != null) {
+                sUserDisabledKeys.remove(key.flatten());
+            }
+        }
+    }
+
+    /**
      * 手动扫描入口：一次采样当前启用列表与去重 AMS 快照，为未绑定服务输出诊断并投递 SYNC。
      */
     static void runManualScan(String reason) {
         if (ModuleConfigStore.getContext() == null) {
             return;
         }
-        if (!ModuleConfigStore.isModuleEnabled()) {
-            EventLogBuffer.eventSkip("scan:disabled", "扫描", "跳过 (" + reason + ")：模块已停用");
+        if (!ModuleConfigStore.isKeepAliveEffective()) {
+            EventLogBuffer.eventSkip("scan:disabled", "扫描",
+                    "跳过 (" + reason + ")：保活已暂停 ("
+                            + ModuleConfigStore.getKeepAlivePauseReasonLabel() + ")");
             return;
         }
         String managed = ModuleConfigStore.readConfig(AutoRepairEntry.KEY_SERVICES);
@@ -313,9 +411,10 @@ final class PackageRepairCoordinator {
             ModuleConfigStore.setLastObservedEnabled(current);
         }
 
-        if (!ModuleConfigStore.isModuleEnabled()) {
+        if (!ModuleConfigStore.isKeepAliveEffective()) {
             if (ModuleConfigStore.isDebugCacheEnabled()) {
-                EventLogBuffer.log("enabled change ignored (module disabled)");
+                EventLogBuffer.log("enabled change ignored (paused="
+                        + ModuleConfigStore.getKeepAlivePauseReasonLabel() + ")");
             }
             return;
         }
@@ -355,7 +454,7 @@ final class PackageRepairCoordinator {
             ModuleConfigStore.setLastAccessibilityEnabled(enabled);
             EventLogBuffer.event("监听", "无障碍总开关变更: accessibility_enabled=" + enabled,
                     ModuleConfigStore.getPowerStateSummary());
-            if (enabled != 1 && ModuleConfigStore.isModuleEnabled()) {
+            if (enabled != 1 && ModuleConfigStore.isKeepAliveEffective()) {
                 String managed = ModuleConfigStore.readConfig(AutoRepairEntry.KEY_SERVICES);
                 if (managed != null && !managed.isEmpty()) {
                     ModuleConfigStore.ensureAccessibilitySwitchOn();
@@ -418,7 +517,7 @@ final class PackageRepairCoordinator {
         long remainingBoot = getRemainingBootGraceMs(now, sFirstServiceConnectAt);
         return new BatchEnv(
                 now,
-                ModuleConfigStore.isModuleEnabled(),
+                ModuleConfigStore.isKeepAliveEffective(),
                 ModuleConfigStore.isDryRun(),
                 ModuleConfigStore.isIgnoreSystemEnabled(),
                 managedRaw,
@@ -457,7 +556,7 @@ final class PackageRepairCoordinator {
 
         long now = SystemClock.elapsedRealtime();
         snapshot.now = now;
-        snapshot.moduleEnabled = ModuleConfigStore.isModuleEnabled();
+        snapshot.moduleEnabled = ModuleConfigStore.isKeepAliveEffective();
         snapshot.dryRun = ModuleConfigStore.isDryRun();
         snapshot.managed = ModuleConfigStore.isManaged(component)
                 && !ModuleConfigStore.shouldIgnoreSystemApp(component.getPackageName())
@@ -695,9 +794,10 @@ final class PackageRepairCoordinator {
             return;
         }
         String reason = sPendingRestoreReason.isEmpty() ? "fsm_restore" : sPendingRestoreReason;
-        if (!ModuleConfigStore.isModuleEnabled()) {
+        if (!ModuleConfigStore.isKeepAliveEffective()) {
             EventLogBuffer.eventSkip("restore:disabled", "保活",
-                    "跳过补回 (" + reason + ")：模块已停用");
+                    "跳过补回 (" + reason + ")：保活已暂停 ("
+                            + ModuleConfigStore.getKeepAlivePauseReasonLabel() + ")");
             sPendingRestoreKeys.clear();
             return;
         }
@@ -848,7 +948,7 @@ final class PackageRepairCoordinator {
     /** 单服务状态机只提出“需要修复”，包级协调器负责合并同包成员、一次关开/强杀。 */
     private static void requestPackageRepair(ComponentName component, boolean allowKill,
             String reason) {
-        if (component == null || !ModuleConfigStore.isModuleEnabled()) {
+        if (component == null || !ModuleConfigStore.isKeepAliveEffective()) {
             return;
         }
         String key = component.flattenToString();
@@ -888,8 +988,9 @@ final class PackageRepairCoordinator {
             if (request == null || request.triggers.isEmpty()) {
                 continue;
             }
-            if (!ModuleConfigStore.isModuleEnabled()) {
-                EventLogBuffer.log("package repair skipped (module disabled): " + pkg);
+            if (!ModuleConfigStore.isKeepAliveEffective()) {
+                EventLogBuffer.log("package repair skipped (paused="
+                        + ModuleConfigStore.getKeepAlivePauseReasonLabel() + "): " + pkg);
                 syncTriggerMachines(request.triggers);
                 continue;
             }
@@ -1062,18 +1163,26 @@ final class PackageRepairCoordinator {
             EventLogBuffer.log("stale package repair completion ignored: gen=" + generation);
             return;
         }
-        if (!ModuleConfigStore.isModuleEnabled()) {
-            // 1. 解决场景：用户在 500ms 关开窗口期间停用模块，若直接 abort 会把 500ms 前自己临时移除的
-            //    服务遗留在关闭状态。
-            // 2. 兜底策略：先把未用户关闭且包仍可用的成员写回启用列表，再中止事务。
-            List<ComponentKey> rollbackAdd = collectEligibleReAdd(batch);
-            if (!rollbackAdd.isEmpty()) {
-                ModuleConfigStore.settingsWriter().applyDelta(
-                        rollbackAdd, Collections.<ComponentKey>emptyList());
+        if (!ModuleConfigStore.isKeepAliveEffective()) {
+            String pauseLabel = ModuleConfigStore.getKeepAlivePauseReasonLabel();
+            // 1. 解决场景与边界：若 500ms 关开窗口期间触发了“一键暂停”或“进入超级省电”，
+            //    目标服务本身应当保持关闭，此时若执行 rollback-add 会把用户/超级省电刚要关闭的服务重新拉起；
+            //    而如果是普通停用或普通省电暂停，则回滚写回，避免自己 500ms 前移除的服务遗留关闭。
+            // 2. 兜底策略：超级省电退出或一键恢复时会触发全量对账/补回，确保服务不会永久丢失。
+            boolean intentionalShutdownPause = ModuleConfigStore.isOneKeyPaused()
+                    || ModuleConfigStore.getPowerPauseReason() == RepairPolicy.POWER_PAUSE_SUPER;
+            if (!intentionalShutdownPause) {
+                List<ComponentKey> rollbackAdd = collectEligibleReAdd(batch);
+                if (!rollbackAdd.isEmpty()) {
+                    ModuleConfigStore.settingsWriter().applyDelta(
+                            rollbackAdd, Collections.<ComponentKey>emptyList());
+                }
             }
-            EventLogBuffer.event("失败", "包级修复中止：模块已停用（已回滚移除）: "
-                    + sRepairTransactionPackage);
-            failActivePackageRepair("module_disabled");
+            EventLogBuffer.event("失败",
+                    "包级修复中止：保活已暂停 (" + pauseLabel + ")"
+                            + (intentionalShutdownPause ? "" : "（已回滚移除）") + ": "
+                            + sRepairTransactionPackage);
+            failActivePackageRepair("paused_" + pauseLabel);
             return;
         }
         if (sRepairTransactionPackage == null
@@ -1337,8 +1446,12 @@ final class PackageRepairCoordinator {
             if (sPostBootCheckRunnable != null) {
                 handler.removeCallbacks(sPostBootCheckRunnable);
             }
+            if (sResumeCheckRunnable != null) {
+                handler.removeCallbacks(sResumeCheckRunnable);
+            }
         }
         sPostBootCheckRunnable = null;
+        sResumeCheckRunnable = null;
         sLastPackageKillAt.clear();
         sLastFastFailToastAt.clear();
         sMachines.clear();

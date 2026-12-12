@@ -33,6 +33,62 @@ public final class RepairPolicy {
     static final long BOOT_WAVE_GRACE_MS = 30_000L;
     static final long PACKAGE_KILL_COOLDOWN_MS = 10_000L;
 
+    // ── 省电 / 超级省电与一键暂停策略 ─────────────────────────────────
+    public static final int POWER_PAUSE_NONE = 0;
+    public static final int POWER_PAUSE_NORMAL = 1;
+    public static final int POWER_PAUSE_SUPER = 2;
+
+    /**
+     * 退出省电/超级省电后延迟巡检时间（2s）：
+     * 超级省电退出瞬间系统刚切回主桌面，部分后台服务正在由系统/ROM 重建拉起，
+     * 延后 2s 再做全量对账，避免在冷启动半途中误判未绑定并重复关开。
+     */
+    static final long POWER_SAVE_RESUME_DELAY_MS = 2_000L;
+
+    /**
+     * 一键恢复写入 ENABLED_ACCESSIBILITY_SERVICES 后的延迟绑定巡检时间（1.5s）：
+     * 让 AMS 完成批处理 bindLocked/initializeService，再由状态机自动补拉仍未绑定成功的服务。
+     */
+    static final long ONE_KEY_RESUME_SYNC_DELAY_MS = 1_500L;
+
+    static final int SETTINGS_TABLE_SYSTEM = 0;
+    static final int SETTINGS_TABLE_SECURE = 1;
+    static final int SETTINGS_TABLE_GLOBAL = 2;
+
+    /** 跨 ROM 超级省电 Settings 键规格：包含所在表与键名，用于零轮询精确 URI 监听与按需读取。 */
+    static final class SuperPowerKeySpec {
+        final int table;
+        final String key;
+
+        SuperPowerKeySpec(int table, String key) {
+            this.table = table;
+            this.key = key;
+        }
+    }
+
+    /**
+     * 主流 OEM 超级省电模式 Settings 键列表（Android 原生无公开超级省电 API，故按厂商规范表覆盖）：
+     * - ColorOS / RealmeUI / OxygenOS: System.super_powersave_mode_state / super_powersave_launcher_enter
+     * - MIUI / HyperOS: System/Secure.power_supersave_mode_open
+     * - OriginOS / FuntouchOS: System.bbk_super_save_power_mode
+     * - EMUI / HarmonyOS: System.SmartModeStatus（仅 "3" 为超级省电）、super_power_save_mode
+     * - OneUI: System.ultra_powersaving_mode / minimal_battery_use
+     * - 通用/类原生定制: Global/System.EXTREME_POWER_MODE
+     */
+    static final SuperPowerKeySpec[] SUPER_POWER_KEY_SPECS = {
+            new SuperPowerKeySpec(SETTINGS_TABLE_SYSTEM, "super_powersave_mode_state"),
+            new SuperPowerKeySpec(SETTINGS_TABLE_SYSTEM, "super_powersave_launcher_enter"),
+            new SuperPowerKeySpec(SETTINGS_TABLE_SYSTEM, "power_supersave_mode_open"),
+            new SuperPowerKeySpec(SETTINGS_TABLE_SECURE, "power_supersave_mode_open"),
+            new SuperPowerKeySpec(SETTINGS_TABLE_SYSTEM, "bbk_super_save_power_mode"),
+            new SuperPowerKeySpec(SETTINGS_TABLE_SYSTEM, "SmartModeStatus"),
+            new SuperPowerKeySpec(SETTINGS_TABLE_SYSTEM, "super_power_save_mode"),
+            new SuperPowerKeySpec(SETTINGS_TABLE_SYSTEM, "ultra_powersaving_mode"),
+            new SuperPowerKeySpec(SETTINGS_TABLE_SYSTEM, "minimal_battery_use"),
+            new SuperPowerKeySpec(SETTINGS_TABLE_GLOBAL, "EXTREME_POWER_MODE"),
+            new SuperPowerKeySpec(SETTINGS_TABLE_SYSTEM, "EXTREME_POWER_MODE")
+    };
+
     // ── 普通模式解冻保护 ──────────────────────────────────────────────
     /** 普通模式解冻后保守期：禁止强杀，避免把"刚解冻尚未绑定"误判为崩溃；模块模式不再使用 */
     static final long UNFROZEN_GUARD_MS = 60_000L;
@@ -617,6 +673,176 @@ public final class RepairPolicy {
             sb.append(rawMeta).append(' ');
         }
         sb.append("up=").append(formatUptimeSeconds(elapsedRealtimeMs));
+        return sb.toString();
+    }
+
+    /**
+     * 判断 Settings 变更回调的 URI 尾段是否属于候选超级省电键。
+     *
+     * <p>1. 解决场景：Android 原生 {@code PowerManager.isPowerSaveMode()} 无法区分普通省电与各 OEM
+     *    超级省电，需要在 ContentObserver 中精准识别超级省电开关变更事件。
+     * <p>2. 前置条件与边界：仅匹配 {@link #SUPER_POWER_KEY_SPECS} 中的已知键名，大小写精确匹配。
+     * <p>3. 兜底策略：返回 false 时不会触发超级省电状态重算，避免无关系统设置写入引发高频 IPC。
+     */
+    static boolean isSuperPowerSaveKey(String key) {
+        if (key == null || key.isEmpty()) {
+            return false;
+        }
+        for (SuperPowerKeySpec spec : SUPER_POWER_KEY_SPECS) {
+            if (key.equals(spec.key)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 根据各 OEM 键值语义判断指定超级省电键当前是否处于开启状态。
+     *
+     * <p>1. 解决的真实场景与 OEM 行为：
+     *    华为 EMUI/HarmonyOS 的 {@code SmartModeStatus} 正常模式为 {@code "1"}、普通省电为 {@code "4"}、
+     *    超级省电才为 {@code "3"}；而 ColorOS/MIUI/vivo/三星均以 {@code "1"}（或 {@code "true"}）
+     *    表示超级省电开启，若直接统一判断 {@code "1"} 会把华为正常态误判为超级省电。
+     * <p>2. 前置假设与判断边界：{@code rawValue} 允许前后空白；null 或空串视为未开启。
+     * <p>3. 兜底补偿策略：未识别的取值一律保守返回 false，绝不因异常取值误停保活。
+     */
+    static boolean isSuperPowerSaveKeyActive(String key, String rawValue) {
+        if (key == null || key.isEmpty() || rawValue == null) {
+            return false;
+        }
+        String val = rawValue.trim();
+        if (val.isEmpty()) {
+            return false;
+        }
+        if ("SmartModeStatus".equals(key)) {
+            return "3".equals(val);
+        }
+        return "1".equals(val) || "true".equalsIgnoreCase(val);
+    }
+
+    /**
+     * 归并计算当前的省电暂停状态：优先级 超级省电（默认开启） > 普通省电（受用户开关控制） > 不暂停。
+     *
+     * <p>1. 解决的真实场景与 OEM 行为：
+     *    ColorOS/HyperOS 等系统进入超级省电时往往会同时把系统 {@code low_power} 置为 {@code 1}；
+     *    若先判普通省电再判超级省电，或两套开关各自独立覆盖暂停标记，会出现退出超级省电回到普通省电时
+     *    状态丢失或默认策略失效的问题。
+     * <p>2. 前置假设与判断边界：超级省电无需额外开关，默认始终自动暂停保活；普通省电仅当
+     *    {@code pauseInNormalPowerSave == true} 时才暂停保活。
+     * <p>3. 兜底补偿策略：当从超级省电切回普通省电且用户开启了普通省电暂停时，直接无缝保持
+     *    {@link #POWER_PAUSE_NORMAL} 暂停态而不中断，直到普通省电也关闭再触发恢复巡检。
+     */
+    static int resolvePowerPauseState(boolean superPowerSaveActive, boolean normalPowerSaveActive,
+            boolean pauseInNormalPowerSave) {
+        if (superPowerSaveActive) {
+            return POWER_PAUSE_SUPER;
+        }
+        if (normalPowerSaveActive && pauseInNormalPowerSave) {
+            return POWER_PAUSE_NORMAL;
+        }
+        return POWER_PAUSE_NONE;
+    }
+
+    /**
+     * 判断省电暂停状态切换后是否应当触发“恢复保活 + 延迟崩溃巡检”。
+     *
+     * <p>只有从任一省电暂停态（{@code POWER_PAUSE_NORMAL}/{@code POWER_PAUSE_SUPER}）完整回到
+     * {@link #POWER_PAUSE_NONE} 时才触发巡检；从 {@code SUPER} 切到 {@code NORMAL} 仍在暂停中，不恢复。
+     */
+    static boolean shouldResumeCheckAfterPowerPause(int prevReason, int nextReason) {
+        return prevReason != POWER_PAUSE_NONE && nextReason == POWER_PAUSE_NONE;
+    }
+
+    static String powerPauseLabel(int reason) {
+        switch (reason) {
+            case POWER_PAUSE_SUPER:
+                return "super_power_save";
+            case POWER_PAUSE_NORMAL:
+                return "power_save";
+            case POWER_PAUSE_NONE:
+            default:
+                return "none";
+        }
+    }
+
+    /**
+     * 判断省电暂停状态变化时是否弹出 Toast 提示。
+     *
+     * <p>1. 解决的真实场景：超级省电关闭后台与无障碍服务影响较大，默认始终用 Toast 告知用户已暂停/已恢复；
+     *    普通省电模式切换则尊重用户的「修复提示 Toast」设置，避免打扰关闭了 Toast 的用户。
+     * <p>2. 前置假设与判断边界：仅当 {@code prevReason != nextReason} 且未处于开机初始化静默采样时调用；
+     *    只要本次迁移涉及超级省电（进入、退出或切换进出超级省电），一律弹 Toast。
+     * <p>3. 兜底补偿策略：即使 Toast 被关闭（普通省电场景），{@code [省电]} 持久化事件仍写入模块日志。
+     */
+    static boolean shouldShowPowerPauseToast(int prevReason, int nextReason,
+            boolean userToastEnabled) {
+        if (prevReason == nextReason) {
+            return false;
+        }
+        if (prevReason == POWER_PAUSE_SUPER || nextReason == POWER_PAUSE_SUPER) {
+            return true;
+        }
+        return userToastEnabled;
+    }
+
+    /**
+     * 筛选「一键暂停」应当关闭并写入暂存快照的目标服务列表。
+     *
+     * <p>1. 解决的真实场景：执行一键暂停时，不仅要关闭当前 {@code ENABLED_ACCESSIBILITY_SERVICES}
+     *    中处于开启状态的服务，还可能恰好命中某个正在执行 500ms 关开修复事务（刚被临时移出启用列表、
+     *    即将被 re-add）的包级批次成员；若漏掉该成员，暂停后旧事务被中止就再也恢复不回来了。
+     * <p>2. 前置假设与判断边界：按 {@link ComponentKey} 规范形式去重并保留顺序；当 {@code ignoreSystem}
+     *    为 true 时自动排除自身以外的系统无障碍服务（遵循“忽略系统应用”偏好，避免误关系统核心功能）。
+     * <p>3. 兜底补偿策略：无法解析的脏 token 自动跳过，不会因为历史残留脏数据阻塞一键关闭。
+     */
+    static List<ComponentKey> selectOneKeyPauseTargets(String enabledRaw,
+            Collection<ComponentKey> extraCandidates, boolean ignoreSystem,
+            PackageSystemChecker checker) {
+        List<ComponentKey> result = new ArrayList<>();
+        Set<ComponentKey> seen = new LinkedHashSet<>();
+        List<ComponentKey> allCandidates = new ArrayList<>(EnabledListDelta.parse(enabledRaw));
+        if (extraCandidates != null) {
+            allCandidates.addAll(extraCandidates);
+        }
+        for (ComponentKey key : allCandidates) {
+            if (key == null) {
+                continue;
+            }
+            if (shouldIgnoreApp(ignoreSystem, key.getPackageName(), checker)) {
+                continue;
+            }
+            if (seen.add(key)) {
+                result.add(key);
+            }
+        }
+        return result;
+    }
+
+    /**
+     * 把新暂停的服务与既有暂存快照合并去重，生成冒号分隔的持久化快照字符串。
+     *
+     * <p>1. 解决的真实场景：用户在已一键暂停期间若又手动开启某服务 B 并再次点击一键暂停，
+     *    应当把 B 追加进既有快照而不是覆盖丢失原先暂停的服务 A。
+     * <p>2. 前置假设与判断边界：按规范形式 {@link ComponentKey#flatten()} 序列化去重。
+     * <p>3. 兜底补偿策略：两边均为空时返回空串 {@code ""}。
+     */
+    static String mergeOneKeySnapshot(String existingSnapshot,
+            Collection<ComponentKey> newlyPaused) {
+        Set<ComponentKey> merged = new LinkedHashSet<>(EnabledListDelta.parse(existingSnapshot));
+        if (newlyPaused != null) {
+            for (ComponentKey key : newlyPaused) {
+                if (key != null) {
+                    merged.add(key);
+                }
+            }
+        }
+        StringBuilder sb = new StringBuilder();
+        for (ComponentKey key : merged) {
+            if (sb.length() > 0) {
+                sb.append(':');
+            }
+            sb.append(key.flatten());
+        }
         return sb.toString();
     }
 }
