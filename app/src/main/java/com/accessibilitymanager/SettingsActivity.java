@@ -1415,7 +1415,7 @@ public class SettingsActivity extends AppCompatActivity {
 
         final AlertDialog loadingDialog = new MaterialAlertDialogBuilder(this)
                 .setTitle("防无障碍检测自检")
-                .setMessage("正在冷启动隔离进程 (:hide_probe) 逐项检测 4 个系统接口...")
+                .setMessage("正在模拟目标应用检测防隐藏效果...")
                 .setCancelable(false)
                 .show();
 
@@ -1431,7 +1431,7 @@ public class SettingsActivity extends AppCompatActivity {
             }
             new MaterialAlertDialogBuilder(SettingsActivity.this)
                     .setTitle("自检超时")
-                    .setMessage("未在 4 秒内收到隔离进程回报，请确认 LSPosed 模块已激活且未限制本应用后台子进程。")
+                    .setMessage("未在 4 秒内收到自检结果，请确认 LSPosed 模块已激活且未限制本应用后台运行。")
                     .setPositiveButton("知道了", null)
                     .show();
         };
@@ -1503,54 +1503,87 @@ public class SettingsActivity extends AppCompatActivity {
         boolean okSecureList = (secureStr == null || secureStr.isEmpty()) && hitSecureList > 0;
         boolean allPass = okAddClient && okEnabledList && okSecureFlag && okSecureList;
 
-        StringBuilder report = new StringBuilder();
-        report.append(allPass ? "✅ 全部防无障碍检测钩子验证通过！" : "⚠️ 部分检测项未通过，请查看详情：")
+        // 面向用户的清晰中文结论（隐藏内部方法名与底层计数，避免阅读混乱）
+        StringBuilder userReport = new StringBuilder();
+        userReport.append(allPass
+                        ? "✅ 防无障碍检测工作正常！"
+                        : "⚠️ 部分检测项未通过，建议点击「复制诊断」排查")
                 .append("\n\n");
-        report.append("【隔离冷进程实测结果 (PID=").append(probePid).append(")】\n");
-        report.append(okAddClient ? "✅ " : "❌ ")
-                .append("isEnabled() = ").append(amEnabled)
-                .append("（addClient 拦截 ").append(hitAddClient).append(" 次）\n");
-        report.append(okEnabledList ? "✅ " : "❌ ")
-                .append("已开启列表 = ").append(enabledCount).append(" 个")
-                .append("（getEnabledList 拦截 ").append(hitEnabledList).append(" 次）\n");
-        report.append(okSecureFlag ? "✅ " : "❌ ")
-                .append("Settings accessibility_enabled = ").append(secureInt)
-                .append("（GET_secure 拦截 ").append(hitSecureFlag).append(" 次）\n");
-        report.append(okSecureList ? "✅ " : "❌ ")
-                .append("Settings enabled_services = ")
-                .append((secureStr == null || secureStr.isEmpty()) ? "空" : secureStr)
-                .append("（GET_secure 拦截 ").append(hitSecureList).append(" 次）\n");
+        userReport.append("模拟目标应用检测结果：\n");
+        userReport.append(okAddClient
+                ? "✅ 无障碍总状态：未开启\n"
+                : "❌ 无障碍总状态：" + (amEnabled ? "仍显示已开启" : "未触发底层拦截") + "\n");
+        userReport.append(okEnabledList
+                ? "✅ 已开启无障碍列表：0 个\n"
+                : "❌ 已开启无障碍列表：" + (enabledCount > 0 ? "仍可见 " + enabledCount + " 个" : "未触发底层拦截") + "\n");
+        userReport.append(okSecureFlag
+                ? "✅ 系统无障碍开关：已关闭\n"
+                : "❌ 系统无障碍开关：" + (secureInt != 0 ? "未隐藏（值为 " + secureInt + "）" : "未触发底层拦截") + "\n");
+        userReport.append(okSecureList
+                ? "✅ 系统启用服务记录：空\n"
+                : "❌ 系统启用服务记录：" + (secureStr != null && !secureStr.isEmpty() ? "未隐藏" : "未触发底层拦截") + "\n");
 
-        report.append("\n【主进程真实对照】\n");
-        report.append("真实系统状态：isEnabled=").append(baselineEnabled)
-                .append("，已开启 ").append(baselineEnabledCount).append(" 个\n");
-
-        report.append("\n【system_server 钩子与运行统计】\n");
-        report.append("已挂载钩子：").append(hooks).append('\n');
-        report.append("当前配置：总开关=").append(hideEnabled ? "开启" : "关闭")
-                .append("，目标应用=").append(blockedCount).append(" 个\n");
-        report.append("业务累计拦截：queries=").append(queries).append("，hits=").append(hits);
-        if (lastHit != null && !lastHit.isEmpty()) {
-            report.append("\n最近命中：").append(lastHit);
+        userReport.append("\n");
+        if (baselineEnabledCount > 0 || baselineEnabled) {
+            userReport.append("系统对照：本机实际已开启 ")
+                    .append(baselineEnabledCount)
+                    .append(" 个无障碍服务")
+                    .append(allPass ? "，自检已全部隐藏。\n" : "。\n");
+        } else {
+            userReport.append("系统对照：当前本机未开启无障碍服务")
+                    .append(allPass ? "，底层拦截均已确认触发。\n" : "。\n");
         }
 
-        final String finalReport = report.toString();
+        if (!hideEnabled) {
+            userReport.append("当前保护：防检测总开关未开启（本次仅验证底层能力）");
+        } else if (blockedCount == 0) {
+            userReport.append("当前保护：已开启，但尚未选择目标应用");
+        } else {
+            userReport.append("当前保护：已开启 · 保护 ")
+                    .append(blockedCount)
+                    .append(" 个应用 · 累计拦截 ")
+                    .append(hits)
+                    .append(" 次");
+        }
+
+        // 完整技术诊断文本仅放进「复制诊断」，方便排障反馈
+        StringBuilder diagReport = new StringBuilder(userReport);
+        diagReport.append("\n\n--- 底层诊断信息 ---\n");
+        diagReport.append("probePid=").append(probePid).append('\n');
+        diagReport.append("amEnabled=").append(amEnabled).append(" (addClient=").append(hitAddClient).append(")\n");
+        diagReport.append("enabledListCount=").append(enabledCount).append(" (getEnabledList=").append(hitEnabledList).append(")\n");
+        diagReport.append("secureEnabledInt=").append(secureInt).append(" (GET_secure_flag=").append(hitSecureFlag).append(")\n");
+        diagReport.append("secureServices=").append((secureStr == null || secureStr.isEmpty()) ? "<empty>" : secureStr)
+                .append(" (GET_secure_list=").append(hitSecureList).append(")\n");
+        diagReport.append("baseline: isEnabled=").append(baselineEnabled)
+                .append(", enabledCount=").append(baselineEnabledCount).append('\n');
+        diagReport.append("hooks=").append(hooks).append('\n');
+        diagReport.append("config: hideEnabled=").append(hideEnabled)
+                .append(", blockedCount=").append(blockedCount)
+                .append(", queries=").append(queries)
+                .append(", hits=").append(hits);
+        if (lastHit != null && !lastHit.isEmpty()) {
+            diagReport.append("\nlastHit=").append(lastHit);
+        }
+
+        final String finalUserReport = userReport.toString();
+        final String finalDiagReport = diagReport.toString();
         if (hideA11ySelfTestDesc != null) {
             hideA11ySelfTestDesc.setText(allPass
-                    ? "上次自检通过 · 已拦截业务查询 " + hits + " 次（点击重新自检）"
-                    : "上次自检存在异常项（点击查看或重新自检）");
+                    ? "上次自检通过 · 已累计拦截 " + hits + " 次（点击重新自检）"
+                    : "上次自检存在异常项（点击重新自检）");
         }
 
         new MaterialAlertDialogBuilder(this)
-                .setTitle(allPass ? "防检测自检通过" : "防检测自检报告")
-                .setMessage(finalReport)
+                .setTitle(allPass ? "防检测自检通过" : "防检测自检异常")
+                .setMessage(finalUserReport)
                 .setPositiveButton("知道了", null)
-                .setNeutralButton("复制报告", (d, w) -> {
+                .setNeutralButton("复制诊断", (d, w) -> {
                     android.content.ClipboardManager cm =
                             (android.content.ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
                     if (cm != null) {
-                        cm.setPrimaryClip(android.content.ClipData.newPlainText("hide_self_test", finalReport));
-                        Toast.makeText(SettingsActivity.this, "自检报告已复制", Toast.LENGTH_SHORT).show();
+                        cm.setPrimaryClip(android.content.ClipData.newPlainText("hide_self_test", finalDiagReport));
+                        Toast.makeText(SettingsActivity.this, "详细诊断报告已复制", Toast.LENGTH_SHORT).show();
                     }
                 })
                 .setNegativeButton("重新自检", (d, w) -> runHideAccessibilitySelfTest())

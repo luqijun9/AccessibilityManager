@@ -429,7 +429,7 @@
                                         android:id="@+id/hide_a11y_self_test_desc"
                                         android:layout_width="wrap_content"
                                         android:layout_height="wrap_content"
-                                        android:text="拉起隔离冷进程实测 4 项检测 API，并查看系统钩子挂载与拦截统计"
+                                        android:text="模拟目标应用检测无障碍状态，一键验证防检测是否生效"
                                         android:textColor="@color/text_secondary"
                                         android:textSize="12sp"
                                         android:layout_marginTop="2dp" />
