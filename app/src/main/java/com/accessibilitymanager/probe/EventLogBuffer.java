@@ -232,7 +232,8 @@ final class EventLogBuffer {
         if (context == null || sEventLines.isEmpty()) {
             return;
         }
-        long t0 = System.nanoTime();
+        boolean perf = HookPerfStats.isEnabled();
+        long t0 = perf ? System.nanoTime() : 0L;
         String payload = buildTailWithinCharLimit(sEventLines, SECURE_MAX_CHARS);
         boolean ok = false;
         try {
@@ -242,7 +243,9 @@ final class EventLogBuffer {
         } catch (Throwable t) {
             log("event write failed: " + t);
         } finally {
-            HookPerfStats.EVENT_FLUSH_SECURE.record(System.nanoTime() - t0, ok);
+            if (perf) {
+                HookPerfStats.EVENT_FLUSH_SECURE.record(System.nanoTime() - t0, ok);
+            }
         }
     }
 
@@ -573,7 +576,7 @@ final class EventLogBuffer {
                             .append('\n');
                 }
             }
-            sb.append("\n--- Hook 性能开销观测 (临时) ---\n");
+            sb.append("\n--- Hook 性能开销观测 (受调试开关控制) ---\n");
             sb.append(HookPerfStats.formatReport());
             sb.append("\n--- AMS mBoundServices 实时明细 ---\n");
             sb.append(AmsInspector.dumpBoundServicesDetail());

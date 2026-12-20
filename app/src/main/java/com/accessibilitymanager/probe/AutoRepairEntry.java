@@ -632,9 +632,12 @@ public class AutoRepairEntry extends XposedModule {
                         .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                         .intercept(chain -> {
                             Object result = chain.proceed();
-                            long t0 = System.nanoTime();
+                            boolean perf = HookPerfStats.isEnabled();
+                            long t0 = perf ? System.nanoTime() : 0L;
                             postEvent(true, chain.getThisObject());
-                            HookPerfStats.CONN_BINDER_DIED.record(System.nanoTime() - t0, true);
+                            if (perf) {
+                                HookPerfStats.CONN_BINDER_DIED.record(System.nanoTime() - t0, true);
+                            }
                             return result;
                         });
                 sMountedHookIds.add(HOOK_ID_BINDER_DIED);
@@ -649,9 +652,12 @@ public class AutoRepairEntry extends XposedModule {
                         .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                         .intercept(chain -> {
                             Object result = chain.proceed();
-                            long t0 = System.nanoTime();
+                            boolean perf = HookPerfStats.isEnabled();
+                            long t0 = perf ? System.nanoTime() : 0L;
                             postEvent(false, chain.getThisObject());
-                            HookPerfStats.CONN_INIT_SERVICE.record(System.nanoTime() - t0, true);
+                            if (perf) {
+                                HookPerfStats.CONN_INIT_SERVICE.record(System.nanoTime() - t0, true);
+                            }
                             return result;
                         });
                 sMountedHookIds.add(HOOK_ID_INIT_SERVICE);
@@ -666,12 +672,13 @@ public class AutoRepairEntry extends XposedModule {
                         .setId(HOOK_ID_BIND_LOCKED)
                         .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                         .intercept(chain -> {
-                            long t0 = System.nanoTime();
+                            boolean perf = HookPerfStats.isEnabled();
+                            long t0 = perf ? System.nanoTime() : 0L;
                             Object conn = chain.getThisObject();
                             AmsInspector.recordUserStatePassive(conn);
                             AmsInspector.markConnectionBinding(conn);
                             boolean logged = false;
-                            if (ModuleConfigStore.isDebugCacheEnabled()) {
+                            if (perf) {
                                 ComponentName cn = AmsInspector.getComponentName(conn);
                                 if (cn != null && ModuleConfigStore.isManagedCached(cn)) {
                                     logged = true;
@@ -679,8 +686,8 @@ public class AutoRepairEntry extends XposedModule {
                                             + cn.flattenToShortString()
                                             + " conn=" + AmsInspector.connId(conn));
                                 }
+                                HookPerfStats.CONN_BIND_LOCKED.record(System.nanoTime() - t0, logged);
                             }
-                            HookPerfStats.CONN_BIND_LOCKED.record(System.nanoTime() - t0, logged);
                             return chain.proceed();
                         });
                 sMountedHookIds.add(HOOK_ID_BIND_LOCKED);
@@ -692,12 +699,13 @@ public class AutoRepairEntry extends XposedModule {
                         .setId(HOOK_ID_UNBIND_LOCKED)
                         .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                         .intercept(chain -> {
-                            long t0 = System.nanoTime();
+                            boolean perf = HookPerfStats.isEnabled();
+                            long t0 = perf ? System.nanoTime() : 0L;
                             Object conn = chain.getThisObject();
                             AmsInspector.recordUserStatePassive(conn);
                             AmsInspector.markConnectionUnbound(conn);
                             boolean logged = false;
-                            if (ModuleConfigStore.isDebugCacheEnabled()) {
+                            if (perf) {
                                 ComponentName cn = AmsInspector.getComponentName(conn);
                                 if (cn != null && ModuleConfigStore.isManagedCached(cn)) {
                                     logged = true;
@@ -705,8 +713,8 @@ public class AutoRepairEntry extends XposedModule {
                                             + cn.flattenToShortString()
                                             + " conn=" + AmsInspector.connId(conn));
                                 }
+                                HookPerfStats.CONN_UNBIND_LOCKED.record(System.nanoTime() - t0, logged);
                             }
-                            HookPerfStats.CONN_UNBIND_LOCKED.record(System.nanoTime() - t0, logged);
                             return chain.proceed();
                         });
                 sMountedHookIds.add(HOOK_ID_UNBIND_LOCKED);
@@ -754,11 +762,10 @@ public class AutoRepairEntry extends XposedModule {
                         .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                         .intercept(chain -> {
                             Object res = chain.proceed();
-                            long t0 = System.nanoTime();
                             if (!ModuleConfigStore.isDebugCacheEnabled()) {
-                                HookPerfStats.KEY_ON_KEY_EVENT.record(System.nanoTime() - t0, false);
                                 return res;
                             }
+                            long t0 = System.nanoTime();
                             boolean worked = false;
                             try {
                                 if (Boolean.TRUE.equals(res)) {
@@ -802,10 +809,8 @@ public class AutoRepairEntry extends XposedModule {
                         .setId(HOOK_ID_KEY_RESULT)
                         .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                         .intercept(chain -> {
-                            long t0 = System.nanoTime();
-                            boolean worked = false;
                             if (ModuleConfigStore.isDebugCacheEnabled()) {
-                                worked = true;
+                                long t0 = System.nanoTime();
                                 try {
                                     Object conn = chain.getThisObject();
                                     List<Object> args = chain.getArgs();
@@ -822,8 +827,8 @@ public class AutoRepairEntry extends XposedModule {
                                             + " seq=" + seq);
                                 } catch (Throwable ignored) {
                                 }
+                                HookPerfStats.KEY_SET_RESULT.record(System.nanoTime() - t0, true);
                             }
-                            HookPerfStats.KEY_SET_RESULT.record(System.nanoTime() - t0, worked);
                             return chain.proceed();
                         });
                 sMountedHookIds.add(HOOK_ID_KEY_RESULT);
@@ -842,9 +847,9 @@ public class AutoRepairEntry extends XposedModule {
                         .setId(HOOK_ID_KEY_TIMEOUT)
                         .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                         .intercept(chain -> {
-                            long t0 = System.nanoTime();
-                            boolean worked = false;
                             if (ModuleConfigStore.isDebugCacheEnabled()) {
+                                long t0 = System.nanoTime();
+                                boolean worked = false;
                                 try {
                                     List<Object> args = chain.getArgs();
                                     Object msgObj = args != null && !args.isEmpty()
@@ -879,8 +884,8 @@ public class AutoRepairEntry extends XposedModule {
                                     }
                                 } catch (Throwable ignored) {
                                 }
+                                HookPerfStats.KEY_TIMEOUT.record(System.nanoTime() - t0, worked);
                             }
-                            HookPerfStats.KEY_TIMEOUT.record(System.nanoTime() - t0, worked);
                             return chain.proceed();
                         });
                 sMountedHookIds.add(HOOK_ID_KEY_TIMEOUT);
@@ -998,7 +1003,8 @@ public class AutoRepairEntry extends XposedModule {
                     .setId(HOOK_ID_REDIRECT_SETTINGS + "_execute")
                     .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                     .intercept(chain -> {
-                        long t0 = System.nanoTime();
+                        boolean perf = HookPerfStats.isEnabled();
+                        long t0 = perf ? System.nanoTime() : 0L;
                         boolean intercepted = false;
                         try {
                             Object starterObj = chain.getThisObject();
@@ -1012,8 +1018,10 @@ public class AutoRepairEntry extends XposedModule {
                         } catch (Throwable ignored) {
                             // 读取失败时保持原始跳转，绝不影响正常 Activity 启动
                         }
-                        HookPerfStats.ACTIVITY_STARTER_EXECUTE.record(
-                                System.nanoTime() - t0, intercepted);
+                        if (perf) {
+                            HookPerfStats.ACTIVITY_STARTER_EXECUTE.record(
+                                    System.nanoTime() - t0, intercepted);
+                        }
                         if (intercepted) {
                             // 吞掉原始跳转：返回成功码，由 system_server 异步启动管理器
                             return ACTIVITY_START_SUCCESS;
@@ -1677,7 +1685,11 @@ public class AutoRepairEntry extends XposedModule {
                         return;
                     }
                     if (KEY_DEBUG.equals(key)) {
+                        boolean wasDebug = ModuleConfigStore.isDebugCacheEnabled();
                         ModuleConfigStore.refreshDebugCache();
+                        if (!wasDebug && ModuleConfigStore.isDebugCacheEnabled()) {
+                            HookPerfStats.resetAll();
+                        }
                         return;
                     }
                     if (KEY_TOAST.equals(key)) {
@@ -2185,8 +2197,12 @@ public class AutoRepairEntry extends XposedModule {
         }
 
         if ("debug".equals(action)) {
+            boolean wasDebug = ModuleConfigStore.isDebugCacheEnabled();
             String newVal = "1".equals(component) ? "1" : "0";
             ModuleConfigStore.setDebugCache(newVal);
+            if (!wasDebug && "1".equals(newVal)) {
+                HookPerfStats.resetAll();
+            }
             if (ctx != null && !newVal.equals(ModuleConfigStore.readSecure(KEY_DEBUG))) {
                 try {
                     Settings.Secure.putString(ctx.getContentResolver(), KEY_DEBUG, newVal);

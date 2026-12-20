@@ -469,11 +469,14 @@ final class AccessibilityHideGuard {
                         .setId(HOOK_ID_ADD_CLIENT)
                         .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                         .intercept(chain -> {
-                            long t0 = System.nanoTime();
+                            boolean perf = HookPerfStats.isEnabled();
+                            long t0 = perf ? System.nanoTime() : 0L;
                             boolean selfTest = isCurrentCallerInSelfTest();
                             if (selfTest) {
                                 recordHit(SELF_TEST_CALLER_TAG, "addClient", true);
-                                HookPerfStats.AMS_ADD_CLIENT.record(System.nanoTime() - t0, true);
+                                if (perf) {
+                                    HookPerfStats.AMS_ADD_CLIENT.record(System.nanoTime() - t0, true);
+                                }
                                 return 0L;
                             }
                             Set<String> blocked = getActiveBlockedPackages();
@@ -483,14 +486,18 @@ final class AccessibilityHideGuard {
                                             AccessibilityHideGuard::resolveCallingPackages);
                                     if (caller != null) {
                                         recordHit(caller, "addClient", false);
-                                        HookPerfStats.AMS_ADD_CLIENT.record(System.nanoTime() - t0, true);
+                                        if (perf) {
+                                            HookPerfStats.AMS_ADD_CLIENT.record(System.nanoTime() - t0, true);
+                                        }
                                         return 0L;
                                     }
                                 } catch (Throwable t) {
                                     logHookGuardFailure("addClient", t);
                                 }
                             }
-                            HookPerfStats.AMS_ADD_CLIENT.record(System.nanoTime() - t0, blocked != null);
+                            if (perf) {
+                                HookPerfStats.AMS_ADD_CLIENT.record(System.nanoTime() - t0, blocked != null);
+                            }
                             return chain.proceed();
                         });
                 mountedHookIds.add(HOOK_ID_ADD_CLIENT);
@@ -510,11 +517,14 @@ final class AccessibilityHideGuard {
                         .setId(HOOK_ID_ENABLED_LIST)
                         .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                         .intercept(chain -> {
-                            long t0 = System.nanoTime();
+                            boolean perf = HookPerfStats.isEnabled();
+                            long t0 = perf ? System.nanoTime() : 0L;
                             boolean selfTest = isCurrentCallerInSelfTest();
                             if (selfTest) {
                                 recordHit(SELF_TEST_CALLER_TAG, "getEnabledList", true);
-                                HookPerfStats.AMS_GET_ENABLED_LIST.record(System.nanoTime() - t0, true);
+                                if (perf) {
+                                    HookPerfStats.AMS_GET_ENABLED_LIST.record(System.nanoTime() - t0, true);
+                                }
                                 return Collections.emptyList();
                             }
                             Set<String> blocked = getActiveBlockedPackages();
@@ -524,14 +534,18 @@ final class AccessibilityHideGuard {
                                             AccessibilityHideGuard::resolveCallingPackages);
                                     if (caller != null) {
                                         recordHit(caller, "getEnabledList", false);
-                                        HookPerfStats.AMS_GET_ENABLED_LIST.record(System.nanoTime() - t0, true);
+                                        if (perf) {
+                                            HookPerfStats.AMS_GET_ENABLED_LIST.record(System.nanoTime() - t0, true);
+                                        }
                                         return Collections.emptyList();
                                     }
                                 } catch (Throwable t) {
                                     logHookGuardFailure("getEnabledList", t);
                                 }
                             }
-                            HookPerfStats.AMS_GET_ENABLED_LIST.record(System.nanoTime() - t0, blocked != null);
+                            if (perf) {
+                                HookPerfStats.AMS_GET_ENABLED_LIST.record(System.nanoTime() - t0, blocked != null);
+                            }
                             return chain.proceed();
                         });
                 mountedHookIds.add(HOOK_ID_ENABLED_LIST);
@@ -580,16 +594,21 @@ final class AccessibilityHideGuard {
                             // 系统 SettingsProvider.call 因权限不足抛出的 SecurityException 等异常
                             // 必须原样透传给调用方，绝不能误判为 Hook 失败，更严禁二次调用 chain.proceed()。
                             Object result = chain.proceed();
-                            long t0 = System.nanoTime();
+                            boolean perf = HookPerfStats.isEnabled();
+                            long t0 = perf ? System.nanoTime() : 0L;
                             // 热路径快判优先于 ThreadLocal.get()：未开启防检测且不在自检窗口时零锁/零查表直接放行
                             boolean selfTest = isCurrentCallerInSelfTest();
                             Set<String> blocked = selfTest ? null : getActiveBlockedPackages();
                             if ((!selfTest && blocked == null) || !(result instanceof Bundle)) {
-                                HookPerfStats.TRANSPORT_CALL.record(System.nanoTime() - t0, false);
+                                if (perf) {
+                                    HookPerfStats.TRANSPORT_CALL.record(System.nanoTime() - t0, false);
+                                }
                                 return result;
                             }
                             if (Boolean.TRUE.equals(sTransportReentryGuard.get())) {
-                                HookPerfStats.TRANSPORT_CALL.record(System.nanoTime() - t0, false);
+                                if (perf) {
+                                    HookPerfStats.TRANSPORT_CALL.record(System.nanoTime() - t0, false);
+                                }
                                 return result;
                             }
                             boolean matched = false;
@@ -608,7 +627,9 @@ final class AccessibilityHideGuard {
                             } finally {
                                 sTransportReentryGuard.remove();
                             }
-                            HookPerfStats.TRANSPORT_CALL.record(System.nanoTime() - t0, matched);
+                            if (perf) {
+                                HookPerfStats.TRANSPORT_CALL.record(System.nanoTime() - t0, matched);
+                            }
                             return result;
                         });
                 mountedHookIds.add(hookId);

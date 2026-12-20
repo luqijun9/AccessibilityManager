@@ -1456,6 +1456,13 @@ public class AutoRepairEntryTest {
     @Test
     public void hookPerfStats_tracksCallsWorkMaxAndFormatsReport() {
         HookPerfStats.resetAll();
+        ModuleConfigStore.setDebugCache("0");
+        assertFalse(HookPerfStats.isEnabled());
+        assertTrue(HookPerfStats.formatReport().contains("已关闭"));
+
+        ModuleConfigStore.setDebugCache("1");
+        assertTrue(HookPerfStats.isEnabled());
+
         HookPerfStats.TRANSPORT_CALL.record(1_500L, false);
         HookPerfStats.TRANSPORT_CALL.record(8_500L, true);
         HookPerfStats.TRANSPORT_CALL.record(-100L, false);
@@ -1469,6 +1476,9 @@ public class AutoRepairEntryTest {
         assertTrue(report.contains("Transport.call"));
         assertTrue(report.contains("总Hook调用=3"));
         assertTrue(report.contains("纯Hook总耗时=0.010ms"));
+
+        ModuleConfigStore.setDebugCache("0");
+        assertTrue(HookPerfStats.formatReport().contains("已暂停"));
 
         HookPerfStats.resetAll();
         assertEquals(0L, HookPerfStats.TRANSPORT_CALL.getCalls());
