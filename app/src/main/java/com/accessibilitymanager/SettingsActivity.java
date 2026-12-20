@@ -268,6 +268,16 @@ public class SettingsActivity extends AppCompatActivity {
                                 | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
             }
         }
+
+        // 与主界面保持一致的透明状态栏/导航栏配置，消除系统栏遮罩及底部对比度色带
+        android.view.Window window = getWindow();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.setNavigationBarContrastEnforced(false);
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            window.setStatusBarColor(Color.TRANSPARENT);
+            window.setNavigationBarColor(Color.TRANSPARENT);
+        }
     }
 
     private void initViews() {

@@ -438,6 +438,74 @@ public final class AppDisablePolicy {
         return false;
     }
 
+    /** 非 LSPosed 模式下「按应用关闭」缺少前置条件时的告警类型。 */
+    public enum ShizukuAlertType {
+        /** 前置条件满足，或当前无需监测（LSPosed 模式 / 开关关闭 / 未配置应用）。 */
+        NONE,
+        /** 系统低于 Android 10，不支持 IActivityTaskManager。 */
+        UNSUPPORTED_API,
+        /** 设备未安装 Shizuku。 */
+        NOT_INSTALLED,
+        /** 已安装 Shizuku 但服务未运行。 */
+        NOT_RUNNING,
+        /** Shizuku 运行中但尚未对本应用授权。 */
+        NOT_GRANTED,
+        /** Shizuku 已就绪但缺少 WRITE_SECURE_SETTINGS 写权限。 */
+        NO_WRITE_SECURE
+    }
+
+    /**
+     * 解析「按应用关闭」当前的 Shizuku / 权限告警状态（供首页顶栏红字与修复弹窗复用）。
+     *
+     * <p>1. 场景：用户已开启按应用关闭并配置了目标应用，但手机重启后未启动 Shizuku、Shizuku 被杀、
+     *    或授权被撤销；
+     * 2. 边界：仅在普通模式且开关开启且规则非空时触发告警（绝不自动关掉用户开关，保留配置意图）；
+     * 3. 兜底：按“系统版本 → 是否安装 → 是否运行 → 是否授权 → 写权限”依次精确分流，方便 UI 给出一步修复按钮。
+     */
+    public static ShizukuAlertType resolveShizukuAlert(boolean lsposedMode,
+            boolean appDisableEnabled,
+            int ruleCount,
+            boolean apiSupported,
+            boolean shizukuInstalled,
+            boolean shizukuRunning,
+            boolean shizukuGranted,
+            boolean hasWriteSecure) {
+        if (lsposedMode || !appDisableEnabled || ruleCount <= 0) {
+            return ShizukuAlertType.NONE;
+        }
+        if (!apiSupported) {
+            return ShizukuAlertType.UNSUPPORTED_API;
+        }
+        if (!shizukuRunning) {
+            return shizukuInstalled ? ShizukuAlertType.NOT_RUNNING : ShizukuAlertType.NOT_INSTALLED;
+        }
+        if (!shizukuGranted) {
+            return ShizukuAlertType.NOT_GRANTED;
+        }
+        if (!hasWriteSecure) {
+            return ShizukuAlertType.NO_WRITE_SECURE;
+        }
+        return ShizukuAlertType.NONE;
+    }
+
+    /**
+     * 判断后台 Shizuku 断开时是否需要发送低打扰异常通知。
+     *
+     * <p>1. 场景：运行中途 Shizuku 进程被系统杀掉或无线调试失效；
+     * 2. 边界：仅当此前监听器已处于活跃状态（{@code wasMonitorRunning == true}）才发通知——
+     *    刚开机 Shizuku 尚未启动时 {@code wasMonitorRunning} 为 false，天然避免开机误报骚扰；
+     * 3. 兜底：同一断线周期最多发 1 次（{@code !alreadyNotifiedForCurrentDrop}），重连恢复后自动撤销通知并复位。
+     */
+    public static boolean shouldNotifyBackgroundShizukuLost(boolean wasMonitorRunning,
+            boolean appDisableEnabled,
+            int ruleCount,
+            boolean alreadyNotifiedForCurrentDrop) {
+        return wasMonitorRunning
+                && appDisableEnabled
+                && ruleCount > 0
+                && !alreadyNotifiedForCurrentDrop;
+    }
+
     /**
      * 判断普通模式前台守护服务（{@code daemonService}）是否需要保持运行。
      *

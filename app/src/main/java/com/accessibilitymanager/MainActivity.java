@@ -255,6 +255,7 @@ public class MainActivity extends Activity {
 
     private String mCurrentTheme;
     private int mColorPrimary;
+    private static final int REQ_CODE_APP_DISABLE_SHIZUKU = 2001;
     private boolean mLsposedInactiveWarned;
     private final java.util.Set<String> mLockedDisableToastShown = new java.util.HashSet<>();
     // LSPosed 模式下开关服务待确认的目标状态与 3 秒超时兜底任务
@@ -328,6 +329,11 @@ public class MainActivity extends Activity {
                         sp.getBoolean(NotificationMonitorService.KEY_NOTIFY_CRASH_CHECK, false),
                         NotificationMonitorService.isNotificationListenerEnabled(this))) {
                     showNotificationListenerPermissionDialog();
+                    return true;
+                }
+                AppDisablePolicy.ShizukuAlertType appDisableAlert = getAppDisableShizukuAlert();
+                if (appDisableAlert != AppDisablePolicy.ShizukuAlertType.NONE) {
+                    showAppDisableShizukuFixDialog(appDisableAlert);
                     return true;
                 }
                 boolean hasDump = ShellUtil.hasDumpPermission(this);
@@ -1415,6 +1421,23 @@ public class MainActivity extends Activity {
                 + ", pendingCrashFix=" + mPendingCrashFixRequest + ", pendingFixMode=" + mPendingFixModeRequest);
         ShellUtil.logShizukuState(MainActivity.this, "授权回调");
         ShellUtil.reset();
+        if (requestCode == REQ_CODE_APP_DISABLE_SHIZUKU) {
+            if (grantResult == PackageManager.PERMISSION_GRANTED) {
+                LogUtil.log(MainActivity.this, "[按应用关闭] 首页一键授权 Shizuku 成功，恢复前台监测");
+                daemonService.notifyShizukuReconnected(MainActivity.this);
+                runOnUiThread(() -> {
+                    updateToolbarMenu();
+                    Toast.makeText(MainActivity.this, "Shizuku 已授权，按应用关闭已恢复运行", Toast.LENGTH_SHORT).show();
+                });
+            } else {
+                LogUtil.log(MainActivity.this, "[按应用关闭] 首页 Shizuku 授权被拒绝");
+                runOnUiThread(() -> {
+                    updateToolbarMenu();
+                    Toast.makeText(MainActivity.this, "未授予 Shizuku 权限，按应用关闭仍处于暂停状态", Toast.LENGTH_SHORT).show();
+                });
+            }
+            return;
+        }
         if (mPendingCrashFixRequest) {
             mPendingCrashFixRequest = false;
             if (grantResult == PackageManager.PERMISSION_GRANTED) {
@@ -1932,6 +1955,10 @@ public class MainActivity extends Activity {
                 // 监听通知检测需要通知使用权
                 text = "通知监听失效ⓘ";
                 color = Color.rgb(0xFF, 0x00, 0x00);
+            } else if (getAppDisableShizukuAlert() != AppDisablePolicy.ShizukuAlertType.NONE) {
+                // 普通模式已开启按应用关闭但 Shizuku/写权限不可用：保留用户开关意图并醒目提醒修复
+                text = "按应用关闭失效ⓘ";
+                color = Color.rgb(0xFF, 0x00, 0x00);
             } else {
                 text = null;
             }
@@ -1946,6 +1973,145 @@ public class MainActivity extends Activity {
             }
         }
         refreshOneKeyPauseUi();
+    }
+
+    private AppDisablePolicy.ShizukuAlertType getAppDisableShizukuAlert() {
+        if (sp == null) {
+            return AppDisablePolicy.ShizukuAlertType.NONE;
+        }
+        boolean lsposedMode = sp.getBoolean("lsposed_mode", false);
+        boolean enabled = AppDisableRuleStore.isEnabled(sp);
+        int ruleCount = (!lsposedMode && enabled) ? AppDisableRuleStore.loadRules(sp).size() : 0;
+        return AppDisablePolicy.resolveShizukuAlert(
+                lsposedMode,
+                enabled,
+                ruleCount,
+                TaskStackMonitor.isApiSupported(),
+                TaskStackMonitor.isShizukuInstalled(this),
+                TaskStackMonitor.isShizukuRunning(),
+                TaskStackMonitor.isShizukuReady(),
+                ShellUtil.hasWriteSecurePermission(this));
+    }
+
+    /** 首页顶栏「按应用关闭失效ⓘ」点击后的分场景一键修复弹窗（不自动清掉用户开关）。 */
+    private void showAppDisableShizukuFixDialog(AppDisablePolicy.ShizukuAlertType alert) {
+        com.google.android.material.dialog.MaterialAlertDialogBuilder builder =
+                new com.google.android.material.dialog.MaterialAlertDialogBuilder(this);
+
+        Runnable disableFeatureAction = () -> {
+            AppDisableRuleStore.setEnabled(sp, false);
+            if (!AppDisableRuleStore.shouldDaemonStayAlive(sp)
+                    && AppDisableRuleStore.loadPausedSnapshot(sp) == null) {
+                stopService(new Intent(MainActivity.this, daemonService.class));
+            } else if (ShellUtil.hasWriteSecurePermission(MainActivity.this)) {
+                Intent intent = new Intent(MainActivity.this, daemonService.class);
+                intent.putExtra("source", "AppDisableConfigChanged");
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        startForegroundService(intent);
+                    } else {
+                        startService(intent);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            updateToolbarMenu();
+            Toast.makeText(MainActivity.this, "已关闭按应用关闭功能", Toast.LENGTH_SHORT).show();
+        };
+
+        switch (alert) {
+            case UNSUPPORTED_API:
+                builder.setTitle("按应用关闭不受支持")
+                        .setMessage("Shizuku 前台应用监测需要 Android 10 及以上系统，当前设备无法运行此功能。")
+                        .setPositiveButton("关闭此功能", (d, w) -> disableFeatureAction.run())
+                        .setNegativeButton("取消", null);
+                break;
+            case NOT_INSTALLED:
+                builder.setTitle("按应用关闭已暂停")
+                        .setMessage("当前设备未安装 Shizuku。本功能已脱离管理器自身无障碍，必须依赖 Shizuku 监听前台应用。\n\n原有无障碍服务已安全保留，不会停留在关闭状态。")
+                        .setNeutralButton("暂时关闭此功能", (d, w) -> disableFeatureAction.run())
+                        .setPositiveButton("知道了", null);
+                break;
+            case NOT_RUNNING:
+                builder.setTitle("按应用关闭已暂停")
+                        .setMessage("Shizuku 服务当前未运行，前台应用监测已自动暂停（如有被暂停的无障碍服务已安全恢复）。\n\n启动 Shizuku 后将自动恢复监测，无需重新配置。")
+                        .setPositiveButton("打开 Shizuku", (d, w) -> {
+                            Intent launch = getPackageManager().getLaunchIntentForPackage("moe.shizuku.manager");
+                            if (launch != null) {
+                                startActivity(launch);
+                            } else {
+                                Toast.makeText(MainActivity.this, "未找到 Shizuku 应用", Toast.LENGTH_SHORT).show();
+                            }
+                        })
+                        .setNeutralButton("暂时关闭此功能", (d, w) -> disableFeatureAction.run())
+                        .setNegativeButton("取消", null);
+                break;
+            case NOT_GRANTED:
+                builder.setTitle("按应用关闭需要 Shizuku 授权")
+                        .setMessage("检测到 Shizuku 正在运行，但尚未授予本应用权限。授权后将立即恢复按应用关闭监测。")
+                        .setPositiveButton("立即授权", (d, w) -> {
+                            try {
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && Shizuku.pingBinder()) {
+                                    Shizuku.requestPermission(REQ_CODE_APP_DISABLE_SHIZUKU);
+                                } else {
+                                    Toast.makeText(MainActivity.this, "Shizuku 未运行，请先启动 Shizuku", Toast.LENGTH_SHORT).show();
+                                }
+                            } catch (Throwable t) {
+                                Toast.makeText(MainActivity.this, "发起 Shizuku 授权失败: " + t.getMessage(), Toast.LENGTH_SHORT).show();
+                            }
+                        })
+                        .setNeutralButton("暂时关闭此功能", (d, w) -> disableFeatureAction.run())
+                        .setNegativeButton("取消", null);
+                break;
+            case NO_WRITE_SECURE:
+                builder.setTitle("按应用关闭缺少写权限")
+                        .setMessage("Shizuku 已就绪，但还缺少安全设置写入权限（WRITE_SECURE_SETTINGS），无法自动关闭与恢复无障碍服务。")
+                        .setPositiveButton("通过 Shizuku 一键授予", (d, w) -> grantWriteSecureForAppDisableViaShizuku())
+                        .setNeutralButton("暂时关闭此功能", (d, w) -> disableFeatureAction.run())
+                        .setNegativeButton("取消", null);
+                break;
+            default:
+                return;
+        }
+        builder.show();
+    }
+
+    private void grantWriteSecureForAppDisableViaShizuku() {
+        if (!TaskStackMonitor.isShizukuReady()) {
+            Toast.makeText(this, "请先完成 Shizuku 授权", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        new Thread(() -> {
+            boolean ok = false;
+            String err = "";
+            try {
+                Process p = Shizuku.newProcess(new String[]{"sh"}, null, null);
+                java.io.DataOutputStream os = new java.io.DataOutputStream(p.getOutputStream());
+                os.writeBytes("pm grant " + getPackageName() + " android.permission.WRITE_SECURE_SETTINGS\nexit\n");
+                os.flush();
+                os.close();
+                err = ShellUtil.readProcessError(p);
+                p.waitFor();
+                ok = ShellUtil.hasWriteSecurePermission(MainActivity.this);
+            } catch (Throwable t) {
+                err = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
+            }
+            final boolean granted = ok;
+            final String finalErr = err;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) {
+                    return;
+                }
+                if (granted) {
+                    daemonService.notifyShizukuReconnected(MainActivity.this);
+                    Toast.makeText(MainActivity.this, "已授予写权限，按应用关闭已恢复运行", Toast.LENGTH_SHORT).show();
+                } else {
+                    Toast.makeText(MainActivity.this,
+                            "授予失败" + (finalErr.isEmpty() ? "" : "：" + finalErr), Toast.LENGTH_LONG).show();
+                }
+                updateToolbarMenu();
+            });
+        }).start();
     }
 
     private void performOneKeyToggle(boolean resume) {

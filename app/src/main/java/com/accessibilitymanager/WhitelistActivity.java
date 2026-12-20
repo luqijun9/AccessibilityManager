@@ -330,7 +330,7 @@ public class WhitelistActivity extends AppCompatActivity {
         layout.setGravity(Gravity.CENTER_VERTICAL);
 
         TextView titleText = new TextView(this);
-        titleText.setText("局部关闭");
+        titleText.setText("按应用关闭");
         titleText.setTextColor(textColor);
         titleText.setTextSize(20);
         titleText.setTypeface(null, android.graphics.Typeface.BOLD);
@@ -404,7 +404,7 @@ public class WhitelistActivity extends AppCompatActivity {
         notifyDaemonConfigChanged();
         refreshStatusUi();
         mAdapter.notifyDataSetChanged();
-        Toast.makeText(this, "已开启按应用局部关闭（Shizuku 前台监测）", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, "已开启按应用关闭（Shizuku 前台监测）", Toast.LENGTH_SHORT).show();
     }
 
     private void refreshStatusUi() {
@@ -417,7 +417,7 @@ public class WhitelistActivity extends AppCompatActivity {
             mFabAddApps.setVisibility(View.GONE);
             mStatusBannerCard.setVisibility(View.VISIBLE);
             mStatusBannerTitle.setText("当前为 LSPosed 模块模式");
-            mStatusBannerDesc.setText("局部关闭基于 Shizuku，仅适用于普通模式。LSPosed 模式下请使用「设置 → 防无障碍检测」，无需开关服务即可直接隐藏无障碍状态。");
+            mStatusBannerDesc.setText("按应用关闭基于 Shizuku，仅适用于普通模式。LSPosed 模式下请使用「设置 → 防无障碍检测」，无需开关服务即可直接隐藏无障碍状态。");
             mStatusBannerAction.setVisibility(View.VISIBLE);
             mStatusBannerAction.setText("前往设置");
             mStatusBannerAction.setOnClickListener(v -> {
@@ -437,16 +437,21 @@ public class WhitelistActivity extends AppCompatActivity {
             mStatusBannerTitle.setText("系统版本不支持");
             mStatusBannerDesc.setText("Shizuku 前台任务栈监测需要 Android 10 及以上系统，当前设备无法使用此功能。");
             mStatusBannerAction.setVisibility(View.GONE);
+        } else if (!TaskStackMonitor.isShizukuRunning() && !TaskStackMonitor.isShizukuInstalled(this)) {
+            mStatusBannerCard.setVisibility(View.VISIBLE);
+            mStatusBannerTitle.setText(enabled ? "未安装 Shizuku，按应用关闭已暂停" : "本功能强依赖 Shizuku");
+            mStatusBannerDesc.setText("当前设备未检测到 Shizuku。此功能已脱离自身无障碍服务，请先安装并激活 Shizuku 后再使用。");
+            mStatusBannerAction.setVisibility(View.GONE);
         } else if (!TaskStackMonitor.isShizukuRunning()) {
             mStatusBannerCard.setVisibility(View.VISIBLE);
-            mStatusBannerTitle.setText(enabled ? "Shizuku 未运行，前台监测已暂停" : "本功能强依赖 Shizuku");
+            mStatusBannerTitle.setText(enabled ? "Shizuku 未运行，按应用关闭已暂停" : "本功能强依赖 Shizuku");
             mStatusBannerDesc.setText("已放弃对自身无障碍服务的依赖，进入目标应用时可彻底清空系统全部无障碍。请先启动 Shizuku 服务。");
             mStatusBannerAction.setVisibility(View.VISIBLE);
             mStatusBannerAction.setText("打开 Shizuku");
             mStatusBannerAction.setOnClickListener(v -> openShizukuApp());
         } else if (!TaskStackMonitor.isShizukuReady()) {
             mStatusBannerCard.setVisibility(View.VISIBLE);
-            mStatusBannerTitle.setText(enabled ? "Shizuku 未授权，前台监测已暂停" : "需要授予 Shizuku 权限");
+            mStatusBannerTitle.setText(enabled ? "Shizuku 未授权，按应用关闭已暂停" : "需要授予 Shizuku 权限");
             mStatusBannerDesc.setText("Shizuku 正在运行，授权后即可无感监听前台应用切换，无需开启管理器自身无障碍。");
             mStatusBannerAction.setVisibility(View.VISIBLE);
             mStatusBannerAction.setText("立即授权");
@@ -511,6 +516,10 @@ public class WhitelistActivity extends AppCompatActivity {
                 btnGrantShizuku.setVisibility(View.VISIBLE);
                 btnGrantShizuku.setText("立即授权");
                 btnGrantShizuku.setOnClickListener(v -> requestShizukuPermission());
+            } else if (!TaskStackMonitor.isShizukuInstalled(this)) {
+                tvShizukuStatus.setText("未安装 Shizuku ✗");
+                tvShizukuStatus.setTextColor(Color.parseColor("#F44336"));
+                btnGrantShizuku.setVisibility(View.GONE);
             } else {
                 tvShizukuStatus.setText("Shizuku 未运行 ✗");
                 tvShizukuStatus.setTextColor(Color.parseColor("#F44336"));

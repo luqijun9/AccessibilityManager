@@ -170,9 +170,13 @@ public class daemonService extends Service {
     // LSPosed 模式下主动停止普通模式前台服务时，避免再弹“停止保活”提示
     private boolean mStoppedForLsposed = false;
 
-    // ── 按应用局部关闭状态（显式快照 + 离开防抖代数，仅在 daemonExecutor 串行修改，volatile 供跨线程安全读） ──
+    // ── 按应用关闭状态（显式快照 + 离开防抖代数，仅在 daemonExecutor 串行修改，volatile 供跨线程安全读） ──
+    private static final int NOTIFY_ID_SHIZUKU_LOST = 2;
+    private static final String CHANNEL_APP_DISABLE_ALERT = "app_disable_alert";
     private volatile AppDisablePolicy.PauseSnapshot mActivePause;
     private volatile Map<String, AppDisablePolicy.Rule> mAppDisableRules = java.util.Collections.emptyMap();
+    private volatile boolean mWasTaskStackActive = false;
+    private volatile boolean mShizukuLostNotified = false;
     private Runnable mPendingExitRestoreRunnable;
     private long mExitRestoreGen = 0L;
 
@@ -189,9 +193,21 @@ public class daemonService extends Service {
         public void onMonitorLost(String reason) {
             daemonExecutor.submit(() -> {
                 cancelPendingExitRestoreLocked();
+                boolean wasActive = mWasTaskStackActive;
+                mWasTaskStackActive = false;
                 if (mActivePause != null) {
-                    LogUtil.log(daemonService.this, "[局部关闭] 监测通道失效(" + reason + ")，立即执行安全恢复");
+                    LogUtil.log(daemonService.this, "[按应用关闭] 监测通道失效(" + reason + ")，立即执行安全恢复");
                     executeExitRestoreLocked("监测失效兜底(" + reason + ")", true);
+                }
+                // 仅在运行中途发生 Shizuku 断线时发一次低打扰可划掉通知（开机未启动 Shizuku 时不误报），
+                // 待 Shizuku 重连恢复监听后自动撤销。
+                if (AppDisablePolicy.shouldNotifyBackgroundShizukuLost(
+                        wasActive,
+                        AppDisableRuleStore.isEnabled(sp),
+                        mAppDisableRules.size(),
+                        mShizukuLostNotified)) {
+                    mShizukuLostNotified = true;
+                    postShizukuLostNotification();
                 }
             });
         }
@@ -459,6 +475,9 @@ public class daemonService extends Service {
         if (sp.getBoolean("lsposed_mode", false)) {
             cancelPendingExitRestoreLocked();
             TaskStackMonitor.getInstance().stop();
+            mWasTaskStackActive = false;
+            mShizukuLostNotified = false;
+            cancelShizukuLostNotification();
             if (mActivePause != null) {
                 executeExitRestoreLocked("切换LSPosed模式恢复", true);
             }
@@ -471,6 +490,9 @@ public class daemonService extends Service {
         if (!shouldMonitor) {
             cancelPendingExitRestoreLocked();
             TaskStackMonitor.getInstance().stop();
+            mWasTaskStackActive = false;
+            mShizukuLostNotified = false;
+            cancelShizukuLostNotification();
             if (mActivePause != null) {
                 executeExitRestoreLocked(reason, true);
             }
@@ -481,10 +503,17 @@ public class daemonService extends Service {
         if (!started) {
             // Shizuku 未就绪：若上次进程被杀前有残留暂停快照，立刻恢复以免服务一直关着
             if (mActivePause != null) {
-                LogUtil.log(daemonService.this, "[局部关闭] Shizuku 不可用(" + reason + ")，先恢复上次暂停的无障碍服务");
+                LogUtil.log(daemonService.this, "[按应用关闭] Shizuku 不可用(" + reason + ")，先恢复上次暂停的无障碍服务");
                 executeExitRestoreLocked("Shizuku未就绪兜底", true);
             }
             return;
+        }
+
+        mWasTaskStackActive = true;
+        if (mShizukuLostNotified) {
+            mShizukuLostNotified = false;
+            cancelShizukuLostNotification();
+            LogUtil.log(daemonService.this, "[按应用关闭] Shizuku 已重连，自动恢复前台监测并撤销断线提醒");
         }
 
         // 规则变更或重连后主动拉取一次当前前台包名立即对账（如刚删掉当前应用的规则则立刻恢复）
@@ -538,10 +567,10 @@ public class daemonService extends Service {
                 String appLabel = resolveAppLabel(pkg);
                 AppDisablePolicy.Rule rule = mAppDisableRules.get(pkg);
                 if (rule != null && rule.mode == AppDisablePolicy.Mode.ALL) {
-                    LogUtil.log(daemonService.this, "[局部关闭] 进入 " + appLabel
+                    LogUtil.log(daemonService.this, "[按应用关闭] 进入 " + appLabel
                             + "：已关闭全部无障碍（共 " + t.nextPause.pausedServices.size() + " 项）");
                 } else {
-                    StringBuilder msg = new StringBuilder("[局部关闭] 进入 ").append(appLabel).append("：");
+                    StringBuilder msg = new StringBuilder("[按应用关闭] 进入 ").append(appLabel).append("：");
                     if (!t.disabledNow.isEmpty()) {
                         msg.append("关闭 ").append(formatServiceLabels(t.disabledNow));
                     }
@@ -610,10 +639,10 @@ public class daemonService extends Service {
 
         if (t.hasSettingChange(currentEnabled, readAccessibilityEnabledFlag())) {
             applyEnabledServicesWriteLocked(t.nextEnabled, t.targetAccessibilityEnabled);
-            LogUtil.log(daemonService.this, "[局部关闭] 离开 " + pausedAppLabel + "（" + reason
+            LogUtil.log(daemonService.this, "[按应用关闭] 离开 " + pausedAppLabel + "（" + reason
                     + "）：已恢复无障碍 " + formatServiceLabels(t.restoredNow));
         } else if (!snapshot.pausedServices.isEmpty()) {
-            LogUtil.log(daemonService.this, "[局部关闭] 离开 " + pausedAppLabel + "（" + reason + "）：状态已一致");
+            LogUtil.log(daemonService.this, "[按应用关闭] 离开 " + pausedAppLabel + "（" + reason + "）：状态已一致");
         }
     }
 
@@ -649,7 +678,7 @@ public class daemonService extends Service {
                     Settings.Secure.putInt(getContentResolver(),
                             Settings.Secure.ACCESSIBILITY_ENABLED, t.targetAccessibilityEnabled);
                 }
-                LogUtil.log(daemonService.this, "[局部关闭] 服务停止兜底(" + reason
+                LogUtil.log(daemonService.this, "[按应用关闭] 服务停止兜底(" + reason
                         + ")：已恢复无障碍 " + formatServiceLabels(t.restoredNow));
             }
         } catch (Throwable t) {
@@ -714,6 +743,60 @@ public class daemonService extends Service {
             }
         }
         return hasAnyDiff;
+    }
+
+    /** 发送单次低打扰可划掉通知：提示用户运行中途 Shizuku 断开，原无障碍已安全恢复。 */
+    private void postShizukuLostNotification() {
+        try {
+            NotificationManager nm = systemService != null
+                    ? systemService
+                    : (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            if (nm == null) {
+                return;
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                NotificationChannel ch = new NotificationChannel(
+                        CHANNEL_APP_DISABLE_ALERT,
+                        "按应用关闭状态提醒",
+                        NotificationManager.IMPORTANCE_LOW);
+                ch.enableLights(false);
+                ch.enableVibration(false);
+                ch.setSound(null, null);
+                ch.setShowBadge(false);
+                nm.createNotificationChannel(ch);
+            }
+            Intent clickIntent = new Intent(this, WhitelistActivity.class);
+            clickIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            PendingIntent pi = PendingIntent.getActivity(this, NOTIFY_ID_SHIZUKU_LOST,
+                    clickIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
+            Notification.Builder b = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                    ? new Notification.Builder(this, CHANNEL_APP_DISABLE_ALERT)
+                    : new Notification.Builder(this);
+            b.setAutoCancel(true)
+                    .setContentTitle("按应用关闭已暂停")
+                    .setContentText("Shizuku 已断开，原无障碍已恢复；点击查看或重启 Shizuku")
+                    .setContentIntent(pi);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                b.setColor(getColor(R.color.bg))
+                        .setSmallIcon(Icon.createWithResource(this, R.drawable.tile));
+            }
+            nm.notify(NOTIFY_ID_SHIZUKU_LOST, b.build());
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** Shizuku 重连恢复或停用按应用关闭时，自动撤销断线提醒通知。 */
+    private void cancelShizukuLostNotification() {
+        try {
+            NotificationManager nm = systemService != null
+                    ? systemService
+                    : (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            if (nm != null) {
+                nm.cancel(NOTIFY_ID_SHIZUKU_LOST);
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     private String resolveAppLabel(String pkg) {
@@ -1713,6 +1796,9 @@ public class daemonService extends Service {
         cancelPostFixCheck();
         cancelPendingExitRestoreLocked();
         TaskStackMonitor.getInstance().stop();
+        mWasTaskStackActive = false;
+        mShizukuLostNotified = false;
+        cancelShizukuLostNotification();
         forceRestorePausedSnapshotSync("服务销毁");
         TimerReceiver.cancel(this, "服务销毁");
         try { unregisterReceiver(myReceiver); } catch (Exception ignored) { }

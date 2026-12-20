@@ -75,7 +75,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="7dp"
                 android:lineSpacingExtra="3dp"
-                android:text="• 无需 Xposed 框架，通过 Shizuku / Root / ADB 授权即可使用\n• 支持 Shizuku 按应用局部关闭全部无障碍与 DUMP 崩溃检测"
+                android:text="• 无需 Xposed 框架，通过 Shizuku / Root / ADB 授权即可使用\n• 支持 Shizuku 按应用关闭全部无障碍与 DUMP 崩溃检测"
                 android:textColor="@color/text_secondary"
                 android:textSize="12sp" />
         </LinearLayout>

@@ -98,6 +98,19 @@ public final class TaskStackMonitor {
         }
     }
 
+    /** 检查设备上是否已安装 Shizuku 管理器应用。 */
+    public static boolean isShizukuInstalled(Context context) {
+        if (context == null) {
+            return false;
+        }
+        try {
+            context.getPackageManager().getPackageInfo("moe.shizuku.manager", 0);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     /** Shizuku 服务端在线且已授予本应用权限（启动前台监听的唯一硬性前置条件）。 */
     public static boolean isShizukuReady() {
         if (!isShizukuRunning()) {
@@ -136,24 +149,24 @@ public final class TaskStackMonitor {
         cleanupInternal(false);
 
         if (!isApiSupported()) {
-            LogUtil.log(mContext, "[局部关闭] 当前系统低于 Android 10，不支持 Shizuku 任务栈监听");
+            LogUtil.log(mContext, "[按应用关闭] 当前系统低于 Android 10，不支持 Shizuku 任务栈监听");
             return false;
         }
         if (!isShizukuReady()) {
-            LogUtil.log(mContext, "[局部关闭] Shizuku 未运行或未授权，前台监听未启动");
+            LogUtil.log(mContext, "[按应用关闭] Shizuku 未运行或未授权，前台监听未启动");
             return false;
         }
 
         try {
             IBinder rawBinder = SystemServiceHelper.getSystemService(ACTIVITY_TASK_SERVICE);
             if (rawBinder == null) {
-                LogUtil.log(mContext, "[局部关闭] 获取 activity_task 系统服务失败（binder 为 null）");
+                LogUtil.log(mContext, "[按应用关闭] 获取 activity_task 系统服务失败（binder 为 null）");
                 return false;
             }
             IActivityTaskManager atm = IActivityTaskManager.Stub.asInterface(
                     new ShizukuBinderWrapper(rawBinder));
             if (atm == null) {
-                LogUtil.log(mContext, "[局部关闭] IActivityTaskManager 代理创建失败");
+                LogUtil.log(mContext, "[按应用关闭] IActivityTaskManager 代理创建失败");
                 return false;
             }
 
@@ -165,7 +178,7 @@ public final class TaskStackMonitor {
             mRunning = true;
             mGetTasksMode = GET_TASKS_UNKNOWN;
 
-            LogUtil.log(mContext, "[局部关闭] Shizuku 前台监听启动成功");
+            LogUtil.log(mContext, "[按应用关闭] Shizuku 前台监听启动成功");
 
             // 启动后立刻查询一次当前前台应用，确保用户在目标应用内重启守护服务或修改规则后能及时对齐
             String initialPkg = queryCurrentForegroundPackage();
@@ -175,7 +188,7 @@ public final class TaskStackMonitor {
             return true;
         } catch (Throwable t) {
             Log.e(TAG, "start failed", t);
-            LogUtil.log(mContext, "[局部关闭] Shizuku 前台监听启动失败: "
+            LogUtil.log(mContext, "[按应用关闭] Shizuku 前台监听启动失败: "
                     + t.getClass().getSimpleName() + ": " + t.getMessage());
             cleanupInternal(false);
             return false;
@@ -189,7 +202,7 @@ public final class TaskStackMonitor {
         cleanupInternal(true);
         mCallback = null;
         if (wasRunning && ctx != null) {
-            LogUtil.log(ctx, "[局部关闭] 已停止 Shizuku 前台监听");
+            LogUtil.log(ctx, "[按应用关闭] 已停止 Shizuku 前台监听");
         }
     }
 
@@ -212,7 +225,7 @@ public final class TaskStackMonitor {
             cleanupInternal(false);
         }
         if (wasRunning && ctx != null) {
-            LogUtil.log(ctx, "[局部关闭] Shizuku 连接已断开，暂停前台监听并触发安全恢复");
+            LogUtil.log(ctx, "[按应用关闭] Shizuku 连接已断开，暂停前台监听并触发安全恢复");
         }
         if (cb != null) {
             try {

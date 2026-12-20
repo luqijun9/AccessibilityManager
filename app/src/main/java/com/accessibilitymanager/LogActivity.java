@@ -682,9 +682,9 @@ public class LogActivity extends AppCompatActivity {
         descMap.put("ignore_system_crash_trigger", "忽略系统级崩溃触发");
         descMap.put("notify_title", "保活通知的标题");
         descMap.put("notify_text", "保活通知的内容");
-        descMap.put("app_disable_enable", "按应用局部关闭总开关");
-        descMap.put("app_disable_rules", "按应用局部关闭规则");
-        descMap.put("app_disable_paused_snapshot", "局部关闭暂停快照");
+        descMap.put("app_disable_enable", "按应用关闭总开关");
+        descMap.put("app_disable_rules", "按应用关闭规则");
+        descMap.put("app_disable_paused_snapshot", "按应用关闭暂停快照");
         descMap.put("whitelist_global_enable", "旧版白名单启用状态");
         descMap.put("whitelist_services", "旧版白名单服务列表");
         descMap.put("global_cooldown_enable", "全局冷却时间启用");

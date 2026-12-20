@@ -16,7 +16,7 @@
         android:id="@+id/whitelist_mode"
         android:icon="@drawable/ic_block"
         app:showAsAction="always"
-        android:title="局部关闭" />
+        android:title="按应用关闭" />
 
     <item
         android:id="@+id/search"

@@ -231,4 +231,42 @@ public class AppDisablePolicyTest {
         assertEquals(setOf(SVC_GKD, SVC_MACRO), migrated.get("com.bank.app").specificServices);
         assertEquals(setOf(SVC_GKD), migrated.get("com.tencent.mm").specificServices);
     }
+
+    @Test
+    public void resolveShizukuAlert_classifiesMissingPreconditionsInPriorityOrder() {
+        // LSPosed 模式 / 开关未开 / 无规则 -> 不告警
+        assertEquals(AppDisablePolicy.ShizukuAlertType.NONE,
+                AppDisablePolicy.resolveShizukuAlert(true, true, 2, false, false, false, false, false));
+        assertEquals(AppDisablePolicy.ShizukuAlertType.NONE,
+                AppDisablePolicy.resolveShizukuAlert(false, false, 2, false, false, false, false, false));
+        assertEquals(AppDisablePolicy.ShizukuAlertType.NONE,
+                AppDisablePolicy.resolveShizukuAlert(false, true, 0, false, false, false, false, false));
+
+        // 依次按系统版本 -> 安装 -> 运行 -> 授权 -> 写权限分流
+        assertEquals(AppDisablePolicy.ShizukuAlertType.UNSUPPORTED_API,
+                AppDisablePolicy.resolveShizukuAlert(false, true, 1, false, false, false, false, false));
+        assertEquals(AppDisablePolicy.ShizukuAlertType.NOT_INSTALLED,
+                AppDisablePolicy.resolveShizukuAlert(false, true, 1, true, false, false, false, false));
+        assertEquals(AppDisablePolicy.ShizukuAlertType.NOT_RUNNING,
+                AppDisablePolicy.resolveShizukuAlert(false, true, 1, true, true, false, false, false));
+        assertEquals(AppDisablePolicy.ShizukuAlertType.NOT_GRANTED,
+                AppDisablePolicy.resolveShizukuAlert(false, true, 1, true, true, true, false, false));
+        assertEquals(AppDisablePolicy.ShizukuAlertType.NO_WRITE_SECURE,
+                AppDisablePolicy.resolveShizukuAlert(false, true, 1, true, true, true, true, false));
+        assertEquals(AppDisablePolicy.ShizukuAlertType.NONE,
+                AppDisablePolicy.resolveShizukuAlert(false, true, 1, true, true, true, true, true));
+    }
+
+    @Test
+    public void shouldNotifyBackgroundShizukuLost_onlyFiresOnceAfterActiveMonitorDrops() {
+        // 刚开机从未成功连接过监听 -> 不发通知防误报
+        assertFalse(AppDisablePolicy.shouldNotifyBackgroundShizukuLost(false, true, 2, false));
+        // 活跃监测中途断线 -> 发一次通知
+        assertTrue(AppDisablePolicy.shouldNotifyBackgroundShizukuLost(true, true, 2, false));
+        // 同一断线周期已提醒过 -> 不重复刷屏
+        assertFalse(AppDisablePolicy.shouldNotifyBackgroundShizukuLost(true, true, 2, true));
+        // 开关已关或无规则 -> 不发通知
+        assertFalse(AppDisablePolicy.shouldNotifyBackgroundShizukuLost(true, false, 2, false));
+        assertFalse(AppDisablePolicy.shouldNotifyBackgroundShizukuLost(true, true, 0, false));
+    }
 }
