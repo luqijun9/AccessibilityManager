@@ -12,7 +12,7 @@
         android:layout_marginStart="20dp"
         android:layout_marginEnd="20dp"
         android:layout_marginBottom="8dp"
-        android:text="勾选后，这些应用将无法检测到已开启的无障碍服务，保存后立即生效。"
+        android:text="勾选后，这些应用将无法检测到已开启的无障碍服务（已在后台运行的应用重新打开即可生效）。"
         android:textColor="@color/text_secondary"
         android:textSize="12sp" />
 

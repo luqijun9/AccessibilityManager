@@ -1380,9 +1380,9 @@ public class SettingsActivity extends AppCompatActivity {
         }
         if (hideA11yAppsDesc != null) {
             if (count > 0) {
-                hideA11yAppsDesc.setText("已选择 " + count + " 个应用，修改后实时生效（无需重启）");
+                hideA11yAppsDesc.setText("已选择 " + count + " 个应用");
             } else {
-                hideA11yAppsDesc.setText("未选择应用，点击选择需要隐藏无障碍的目标应用");
+                hideA11yAppsDesc.setText("点击选择需要隐藏无障碍的应用");
             }
         }
     }
@@ -1538,12 +1538,16 @@ public class SettingsActivity extends AppCompatActivity {
             userReport.append("当前保护：防检测总开关未开启（本次仅验证底层能力）");
         } else if (blockedCount == 0) {
             userReport.append("当前保护：已开启，但尚未选择目标应用");
+        } else if (hits > 0) {
+            userReport.append("当前保护：已开启 · 保护 ")
+                    .append(blockedCount)
+                    .append(" 个应用（本次开机已真实拦截目标应用检测 ")
+                    .append(hits)
+                    .append(" 次）");
         } else {
             userReport.append("当前保护：已开启 · 保护 ")
                     .append(blockedCount)
-                    .append(" 个应用 · 累计拦截 ")
-                    .append(hits)
-                    .append(" 次");
+                    .append(" 个应用（暂未收到目标应用检测请求）");
         }
 
         // 完整技术诊断文本仅放进「复制诊断」，方便排障反馈
@@ -1570,7 +1574,7 @@ public class SettingsActivity extends AppCompatActivity {
         final String finalDiagReport = diagReport.toString();
         if (hideA11ySelfTestDesc != null) {
             hideA11ySelfTestDesc.setText(allPass
-                    ? "上次自检通过 · 已累计拦截 " + hits + " 次（点击重新自检）"
+                    ? "上次自检通过（点击重新自检）"
                     : "上次自检存在异常项（点击重新自检）");
         }
 
@@ -1763,7 +1767,7 @@ public class SettingsActivity extends AppCompatActivity {
                     Toast.makeText(SettingsActivity.this,
                             selectedSet.isEmpty()
                                     ? "已清空防检测名单"
-                                    : "已保存 " + selectedSet.size() + " 个应用并实时生效",
+                                    : "已保存 " + selectedSet.size() + " 个应用",
                             Toast.LENGTH_SHORT).show();
                 })
                 .setNegativeButton("取消", null)
