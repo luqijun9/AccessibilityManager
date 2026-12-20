@@ -58,6 +58,10 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Keep accessibility services active and monitor crash state" />
         </service>
+        <service
+            android:name=".HideSelfTestService"
+            android:exported="false"
+            android:process=":hide_probe" />
         <provider
             android:name="rikka.shizuku.ShizukuProvider"
             android:authorities="${applicationId}.shizuku"

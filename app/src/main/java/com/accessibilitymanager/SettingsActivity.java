@@ -56,13 +56,15 @@ public class SettingsActivity extends AppCompatActivity {
     private MaterialSwitch switchPauseInPowerSave, switchHideA11y, switchHideA11yInstalled;
     private View modeCardLsposed, modeCardNormal, lsposedFeaturesSectionContainer;
     private View pauseInPowerSaveRow, crashFixRow, crashFixFixmodeDivider, fixmodeRow, crashFixSectionContainer;
-    private View hideA11yRow, hideA11yAppsLayout, hideA11yAppsBtn, hideA11yInstalledLayout;
+    private View hideA11yRow, hideA11yAppsLayout, hideA11yAppsBtn, hideA11yInstalledLayout,
+            hideA11ySelfTestLayout, hideA11ySelfTestBtn;
     private LinearLayout workModeFixmodeSlot, normalModeFixmodeSlot;
     private LinearLayout workModeIgnoreSystemSlot, normalModeIgnoreSystemSlot, workModePowerSaveSlot;
     private View ignoreSystemWrapper;
     private TextView ignoreSystemTitle, ignoreSystemDesc;
     private TextView lsposedModuleBadge, lsposedModuleStatus, lsposedSwitchHint,
-            modeLsposedSelected, modeNormalSelected, fixmodeDesc, hideA11yDesc, hideA11yAppsDesc;
+            modeLsposedSelected, modeNormalSelected, fixmodeDesc, hideA11yDesc, hideA11yAppsDesc,
+            hideA11ySelfTestDesc;
     private View debugToolsRow;
     private TextView debugToolsStatus;
     private android.widget.CompoundButton.OnCheckedChangeListener mCrashFixListener;
@@ -307,6 +309,9 @@ public class SettingsActivity extends AppCompatActivity {
         hideA11yAppsBtn = findViewById(R.id.hide_a11y_apps_btn);
         hideA11yInstalledLayout = findViewById(R.id.hide_a11y_installed_layout);
         switchHideA11yInstalled = findViewById(R.id.hide_a11y_installed_switch);
+        hideA11ySelfTestLayout = findViewById(R.id.hide_a11y_self_test_layout);
+        hideA11ySelfTestDesc = findViewById(R.id.hide_a11y_self_test_desc);
+        hideA11ySelfTestBtn = findViewById(R.id.hide_a11y_self_test_btn);
         debugToolsRow = findViewById(R.id.debug_tools_row);
         debugToolsStatus = findViewById(R.id.debug_tools_status);
         switchUnlockCrashCheck = findViewById(R.id.unlock_crash_check);
@@ -552,6 +557,12 @@ public class SettingsActivity extends AppCompatActivity {
         }
         if (hideA11yInstalledLayout != null && switchHideA11yInstalled != null) {
             hideA11yInstalledLayout.setOnClickListener(v -> switchHideA11yInstalled.toggle());
+        }
+        if (hideA11ySelfTestLayout != null) {
+            hideA11ySelfTestLayout.setOnClickListener(v -> runHideAccessibilitySelfTest());
+        }
+        if (hideA11ySelfTestBtn != null) {
+            hideA11ySelfTestBtn.setOnClickListener(v -> runHideAccessibilitySelfTest());
         }
 
         if (switchPauseInPowerSave != null) {
@@ -1357,6 +1368,215 @@ public class SettingsActivity extends AppCompatActivity {
                 hideA11yAppsDesc.setText("未选择应用，点击选择需要隐藏无障碍的目标应用");
             }
         }
+    }
+
+    /**
+     * 拉起阅后即焚的 {@code :hide_probe} 隔离冷进程，端到端验证全部 5 项防无障碍检测 API
+     * 及 {@code system_server} 钩子命中证明（不污染主进程与用户黑名单）。
+     */
+    private void runHideAccessibilitySelfTest() {
+        if (!ModuleConfig.isModuleLoaded(this)) {
+            Toast.makeText(this, "模块本次开机未加载，无法执行防检测自检", Toast.LENGTH_LONG).show();
+            return;
+        }
+        final boolean testHideInstalled = sp.getBoolean(ModuleConfig.PREF_HIDE_INSTALLED, false);
+
+        // 读取主进程看到的真实系统状态作为对照基线（主进程 PID 不在自检范围内）
+        int realEnabledCount = 0;
+        int realInstalledCount = 0;
+        boolean realAmEnabled = false;
+        try {
+            AccessibilityManager am = (AccessibilityManager) getSystemService(Context.ACCESSIBILITY_SERVICE);
+            if (am != null) {
+                realAmEnabled = am.isEnabled();
+                List<AccessibilityServiceInfo> en = am.getEnabledAccessibilityServiceList(
+                        AccessibilityServiceInfo.FEEDBACK_ALL_MASK);
+                realEnabledCount = en == null ? 0 : en.size();
+                List<AccessibilityServiceInfo> ins = am.getInstalledAccessibilityServiceList();
+                realInstalledCount = ins == null ? 0 : ins.size();
+            }
+        } catch (Throwable ignored) {
+        }
+        final boolean baselineEnabled = realAmEnabled;
+        final int baselineEnabledCount = realEnabledCount;
+        final int baselineInstalledCount = realInstalledCount;
+
+        final AlertDialog loadingDialog = new MaterialAlertDialogBuilder(this)
+                .setTitle("防无障碍检测自检")
+                .setMessage("正在冷启动隔离进程 (:hide_probe) 逐项检测 5 个系统接口...")
+                .setCancelable(false)
+                .show();
+
+        final Handler mainHandler = new Handler(Looper.getMainLooper());
+        final boolean[] completed = { false };
+        final Runnable timeoutTask = () -> {
+            if (completed[0]) {
+                return;
+            }
+            completed[0] = true;
+            if (loadingDialog.isShowing()) {
+                loadingDialog.dismiss();
+            }
+            new MaterialAlertDialogBuilder(SettingsActivity.this)
+                    .setTitle("自检超时")
+                    .setMessage("未在 4 秒内收到隔离进程回报，请确认 LSPosed 模块已激活且未限制本应用后台子进程。")
+                    .setPositiveButton("知道了", null)
+                    .show();
+        };
+        mainHandler.postDelayed(timeoutTask, 4000L);
+
+        android.os.ResultReceiver receiver = new android.os.ResultReceiver(mainHandler) {
+            @Override
+            protected void onReceiveResult(int resultCode, Bundle resultData) {
+                if (completed[0]) {
+                    return;
+                }
+                completed[0] = true;
+                mainHandler.removeCallbacks(timeoutTask);
+                if (loadingDialog.isShowing()) {
+                    loadingDialog.dismiss();
+                }
+                showHideSelfTestReportDialog(resultData, baselineEnabled,
+                        baselineEnabledCount, baselineInstalledCount);
+            }
+        };
+
+        try {
+            Intent intent = new Intent(this, HideSelfTestService.class);
+            intent.putExtra(HideSelfTestService.EXTRA_RECEIVER, receiver);
+            intent.putExtra(HideSelfTestService.EXTRA_TEST_HIDE_INSTALLED, testHideInstalled);
+            startService(intent);
+        } catch (Throwable t) {
+            completed[0] = true;
+            mainHandler.removeCallbacks(timeoutTask);
+            if (loadingDialog.isShowing()) {
+                loadingDialog.dismiss();
+            }
+            Toast.makeText(this, "启动自检子进程失败: " + t.getMessage(), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void showHideSelfTestReportDialog(Bundle data, boolean baselineEnabled,
+            int baselineEnabledCount, int baselineInstalledCount) {
+        if (data == null || !data.getBoolean(HideSelfTestService.RES_ARMED, false)) {
+            String err = data == null ? "未返回有效数据"
+                    : data.getString(HideSelfTestService.RES_ERROR, "模块未响应自检指令");
+            new MaterialAlertDialogBuilder(this)
+                    .setTitle("防检测自检失败")
+                    .setMessage(err)
+                    .setPositiveButton("知道了", null)
+                    .show();
+            return;
+        }
+
+        boolean amEnabled = data.getBoolean(HideSelfTestService.RES_AM_ENABLED, true);
+        int enabledCount = data.getInt(HideSelfTestService.RES_ENABLED_LIST_COUNT, -1);
+        int installedCount = data.getInt(HideSelfTestService.RES_INSTALLED_LIST_COUNT, -1);
+        boolean testHideInstalled = data.getBoolean(HideSelfTestService.RES_TEST_HIDE_INSTALLED, false);
+        int secureInt = data.getInt(HideSelfTestService.RES_SECURE_ENABLED_INT, -1);
+        String secureStr = data.getString(HideSelfTestService.RES_SECURE_SERVICES_STR, "");
+        String hooks = data.getString(HideSelfTestService.RES_HOOKS, "未挂载");
+        String pointHitsRaw = data.getString(HideSelfTestService.RES_SELF_TEST_HITS, "");
+        boolean hideEnabled = data.getBoolean(HideSelfTestService.RES_HIDE_ENABLED, false);
+        boolean hideInstalled = data.getBoolean(HideSelfTestService.RES_HIDE_INSTALLED, false);
+        int blockedCount = data.getInt(HideSelfTestService.RES_BLOCKED_COUNT, 0);
+        long queries = data.getLong(HideSelfTestService.RES_QUERIES, 0L);
+        long hits = data.getLong(HideSelfTestService.RES_HITS, 0L);
+        String lastHit = data.getString(HideSelfTestService.RES_LAST_HIT, "");
+        int probePid = data.getInt(HideSelfTestService.RES_PROBE_PID, -1);
+
+        long hitAddClient = parseSelfTestPointHit(pointHitsRaw, "addClient");
+        long hitEnabledList = parseSelfTestPointHit(pointHitsRaw, "getEnabledList");
+        long hitInstalledList = parseSelfTestPointHit(pointHitsRaw, "getInstalledList");
+        long hitSecureFlag = parseSelfTestPointHit(pointHitsRaw, "GET_secure(accessibility_enabled)");
+        long hitSecureList = parseSelfTestPointHit(pointHitsRaw, "GET_secure(enabled_accessibility_services)");
+
+        boolean okAddClient = !amEnabled && hitAddClient > 0;
+        boolean okEnabledList = enabledCount == 0 && hitEnabledList > 0;
+        boolean okSecureFlag = secureInt == 0 && hitSecureFlag > 0;
+        boolean okSecureList = (secureStr == null || secureStr.isEmpty()) && hitSecureList > 0;
+        boolean okInstalledList = !testHideInstalled || (installedCount == 0 && hitInstalledList > 0);
+        boolean allPass = okAddClient && okEnabledList && okSecureFlag && okSecureList && okInstalledList;
+
+        StringBuilder report = new StringBuilder();
+        report.append(allPass ? "✅ 全部防无障碍检测钩子验证通过！" : "⚠️ 部分检测项未通过，请查看详情：")
+                .append("\n\n");
+        report.append("【隔离冷进程实测结果 (PID=").append(probePid).append(")】\n");
+        report.append(okAddClient ? "✅ " : "❌ ")
+                .append("isEnabled() = ").append(amEnabled)
+                .append("（addClient 拦截 ").append(hitAddClient).append(" 次）\n");
+        report.append(okEnabledList ? "✅ " : "❌ ")
+                .append("已开启列表 = ").append(enabledCount).append(" 个")
+                .append("（getEnabledList 拦截 ").append(hitEnabledList).append(" 次）\n");
+        report.append(okSecureFlag ? "✅ " : "❌ ")
+                .append("Settings accessibility_enabled = ").append(secureInt)
+                .append("（GET_secure 拦截 ").append(hitSecureFlag).append(" 次）\n");
+        report.append(okSecureList ? "✅ " : "❌ ")
+                .append("Settings enabled_services = ")
+                .append((secureStr == null || secureStr.isEmpty()) ? "空" : secureStr)
+                .append("（GET_secure 拦截 ").append(hitSecureList).append(" 次）\n");
+        if (testHideInstalled) {
+            report.append(okInstalledList ? "✅ " : "❌ ")
+                    .append("已安装列表 = ").append(installedCount).append(" 个")
+                    .append("（getInstalledList 拦截 ").append(hitInstalledList).append(" 次）\n");
+        } else {
+            report.append("ℹ️ 已安装列表 = ").append(installedCount)
+                    .append(" 个（未开启“同时隐藏已安装列表”）\n");
+        }
+
+        report.append("\n【主进程真实对照】\n");
+        report.append("真实系统状态：isEnabled=").append(baselineEnabled)
+                .append("，已开启 ").append(baselineEnabledCount)
+                .append(" 个，已安装 ").append(baselineInstalledCount).append(" 个\n");
+
+        report.append("\n【system_server 钩子与运行统计】\n");
+        report.append("已挂载钩子：").append(hooks).append('\n');
+        report.append("当前配置：总开关=").append(hideEnabled ? "开启" : "关闭")
+                .append("，深度隐藏=").append(hideInstalled ? "开启" : "关闭")
+                .append("，目标应用=").append(blockedCount).append(" 个\n");
+        report.append("业务累计拦截：queries=").append(queries).append("，hits=").append(hits);
+        if (lastHit != null && !lastHit.isEmpty()) {
+            report.append("\n最近命中：").append(lastHit);
+        }
+
+        final String finalReport = report.toString();
+        if (hideA11ySelfTestDesc != null) {
+            hideA11ySelfTestDesc.setText(allPass
+                    ? "上次自检通过 · 已拦截业务查询 " + hits + " 次（点击重新自检）"
+                    : "上次自检存在异常项（点击查看或重新自检）");
+        }
+
+        new MaterialAlertDialogBuilder(this)
+                .setTitle(allPass ? "防检测自检通过" : "防检测自检报告")
+                .setMessage(finalReport)
+                .setPositiveButton("知道了", null)
+                .setNeutralButton("复制报告", (d, w) -> {
+                    android.content.ClipboardManager cm =
+                            (android.content.ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                    if (cm != null) {
+                        cm.setPrimaryClip(android.content.ClipData.newPlainText("hide_self_test", finalReport));
+                        Toast.makeText(SettingsActivity.this, "自检报告已复制", Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .setNegativeButton("重新自检", (d, w) -> runHideAccessibilitySelfTest())
+                .show();
+    }
+
+    private static long parseSelfTestPointHit(String raw, String pointName) {
+        if (raw == null || raw.isEmpty() || pointName == null || pointName.isEmpty()) {
+            return 0L;
+        }
+        String prefix = pointName + "=";
+        for (String item : raw.split(",")) {
+            if (item != null && item.startsWith(prefix)) {
+                try {
+                    return Long.parseLong(item.substring(prefix.length()).trim());
+                } catch (Throwable ignored) {
+                    return 0L;
+                }
+            }
+        }
+        return 0L;
     }
 
     private void showHideAccessibilityAppsDialog() {

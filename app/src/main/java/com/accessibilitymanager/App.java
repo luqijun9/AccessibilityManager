@@ -12,6 +12,11 @@ public class App extends Application {
     @Override
     public void onCreate() {
         super.onCreate();
+        // :hide_probe 是阅后即焚的防无障碍检测自检子进程，必须跳过全部主进程初始化，
+        // 避免提前触碰 AccessibilityManager / Settings / ProcessExitMonitor / Shizuku 污染自检环境。
+        if (isHideProbeProcess()) {
+            return;
+        }
         DynamicColors.applyToActivitiesIfAvailable(this);
         registerActivityLifecycleCallbacks(new ForegroundLifecycleCallback());
 
@@ -41,6 +46,35 @@ public class App extends Application {
                 defaultHandler.uncaughtException(t, e);
             }
         });
+    }
+
+    private boolean isHideProbeProcess() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                String proc = Application.getProcessName();
+                return proc != null && proc.endsWith(":hide_probe");
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            int myPid = android.os.Process.myPid();
+            android.app.ActivityManager am =
+                    (android.app.ActivityManager) getSystemService(ACTIVITY_SERVICE);
+            if (am != null) {
+                java.util.List<android.app.ActivityManager.RunningAppProcessInfo> procs =
+                        am.getRunningAppProcesses();
+                if (procs != null) {
+                    for (android.app.ActivityManager.RunningAppProcessInfo info : procs) {
+                        if (info != null && info.pid == myPid) {
+                            return info.processName != null
+                                    && info.processName.endsWith(":hide_probe");
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
     }
 
     private static class ForegroundLifecycleCallback implements ActivityLifecycleCallbacks {

@@ -2224,9 +2224,9 @@ public class AutoRepairEntry extends XposedModule {
         }
 
         if ("sync_hide".equals(action)) {
-            // 协议格式：<enable>#<hideInstalled>#<packages>（单条广播原子更新防检测三项配置）
-            int sep1 = component.indexOf('#');
-            int sep2 = sep1 >= 0 ? component.indexOf('#', sep1 + 1) : -1;
+            // 协议格式：<enable>|<hideInstalled>|<packages>（使用 '|' 分隔，避开 applyServiceCommand 预留的 '#' 去重后缀）
+            int sep1 = component.indexOf('|');
+            int sep2 = sep1 >= 0 ? component.indexOf('|', sep1 + 1) : -1;
             String enableStr = sep1 >= 0 ? component.substring(0, sep1) : component;
             String hideInstalledStr = (sep1 >= 0 && sep2 > sep1)
                     ? component.substring(sep1 + 1, sep2) : "0";
@@ -2266,6 +2266,47 @@ public class AutoRepairEntry extends XposedModule {
                         + " hideInstalled=" + normInstalled + " apps=" + pkgCount);
             }
             notifyCommandAck();
+            return;
+        }
+
+        if ("hide_self_test_start".equals(action)) {
+            // 协议格式：<pid>|<hideInstalled>（使用 '|' 分隔，仅作用于自检子进程 PID，5 秒自动过期）
+            int sep = component.indexOf('|');
+            String pidStr = sep >= 0 ? component.substring(0, sep) : component;
+            boolean hideInstalled = sep >= 0 && "1".equals(component.substring(sep + 1));
+            int pid = -1;
+            try {
+                pid = Integer.parseInt(pidStr);
+            } catch (Throwable ignored) {
+            }
+            if (pid > 0) {
+                AccessibilityHideGuard.startSelfTest(pid, hideInstalled);
+            }
+            if (receiver != null) {
+                Bundle b = AccessibilityHideGuard.buildSelfTestResultBundle("");
+                b.putBoolean("armed", pid > 0);
+                try {
+                    receiver.send(0, b);
+                } catch (Throwable ignored) {
+                }
+            }
+            return;
+        }
+
+        if ("hide_self_test_stop".equals(action)) {
+            int pid = -1;
+            try {
+                pid = Integer.parseInt(component);
+            } catch (Throwable ignored) {
+            }
+            String hitsSummary = AccessibilityHideGuard.stopSelfTest(pid);
+            if (receiver != null) {
+                Bundle b = AccessibilityHideGuard.buildSelfTestResultBundle(hitsSummary);
+                try {
+                    receiver.send(0, b);
+                } catch (Throwable ignored) {
+                }
+            }
             return;
         }
 

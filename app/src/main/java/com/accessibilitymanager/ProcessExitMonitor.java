@@ -36,9 +36,20 @@ public class ProcessExitMonitor {
                     ActivityManager am = (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
                     if (am != null) {
                         List<ApplicationExitInfo> exitList = am.getHistoricalProcessExitReasons(
-                                context.getPackageName(), 0, 3);
+                                context.getPackageName(), 0, 10);
                         if (exitList != null && !exitList.isEmpty()) {
-                            ApplicationExitInfo lastExit = exitList.get(0);
+                            // 仅关注主进程退出记录，过滤 :hide_probe 等自检临时子进程的预期主动退出
+                            ApplicationExitInfo lastExit = null;
+                            String mainProcessName = context.getPackageName();
+                            for (ApplicationExitInfo candidate : exitList) {
+                                if (candidate != null && mainProcessName.equals(candidate.getProcessName())) {
+                                    lastExit = candidate;
+                                    break;
+                                }
+                            }
+                            if (lastExit == null) {
+                                return;
+                            }
                             long exitTime = lastExit.getTimestamp();
                             if (exitTime > lastRecordedExit && exitTime < now) {
                                 sp.edit().putLong(PREF_LAST_RECORDED_EXIT, exitTime).apply();

@@ -68,8 +68,12 @@ final class AccessibilityHideGuard {
     static final int UID_CACHE_MAX_SIZE = 512;
     /** 同包命中日志的限频窗口（30s）：避免高频探测应用把事件缓冲与 logcat 刷满。 */
     static final long HIT_LOG_THROTTLE_MS = 30_000L;
+    /** 限时自检最大有效期（5s）：即使客户端异常退出未发 stop，到时也会自动失效不留残留状态。 */
+    static final long SELF_TEST_TTL_MS = 5_000L;
     /** Android 标准单用户 UID 段跨度（UserHandle.PER_USER_RANGE）。 */
     private static final int DEFAULT_PER_USER_RANGE = 100_000;
+
+    static final String SELF_TEST_CALLER_TAG = "<self-test>";
 
     private static final String STATE_HIDE_QUERIES = "hide_queries";
     private static final String STATE_HIDE_HITS = "hide_hits";
@@ -91,6 +95,19 @@ final class AccessibilityHideGuard {
     private static final AtomicLong sHits = new AtomicLong();
     private static volatile String sLastHitSummary = "";
     private static volatile String sMountedSummary = "";
+    /**
+     * 临时自检隔离状态（仅按 callingPid 精准匹配，绝不影响管理器主进程或其他任何应用）。
+     *
+     * <p>1. 解决的真实场景：管理器主进程与 {@code :hide_probe} 子进程共享同一 UID/包名，
+     *    若按包名临时拉黑会导致主进程短暂看不到无障碍列表；改为仅匹配自检子进程的 PID，
+     *    既能冷启动真实穿透 {@code addClient} 等全部 4 个系统 Hook，又完全隔离主进程。
+     * <p>2. 兜底边界：强制 5 秒 TTL，且在 {@code stopSelfTest} 或热重载时立即清零。
+     */
+    private static volatile int sSelfTestPid = -1;
+    private static volatile long sSelfTestExpireAtMs = 0L;
+    private static volatile boolean sSelfTestHideInstalled = false;
+    private static final ConcurrentHashMap<String, AtomicLong> sSelfTestPointHits =
+            new ConcurrentHashMap<>();
     private static volatile Object sPackageManager;
     private static volatile Method sGetPackagesForUidMethod;
     private static volatile boolean sPackageManagerChecked;
@@ -253,6 +270,96 @@ final class AccessibilityHideGuard {
         return moduleEnabled && hideEnabled && blockedPackages != null && !blockedPackages.isEmpty();
     }
 
+    /** 开启针对指定自检子进程 PID 的限时防检测模式（有效期 {@link #SELF_TEST_TTL_MS}）。 */
+    static void startSelfTest(int pid, boolean hideInstalled) {
+        startSelfTestAt(pid, hideInstalled, safeElapsedRealtime());
+    }
+
+    static void startSelfTestAt(int pid, boolean hideInstalled, long nowElapsedMs) {
+        if (pid <= 0) {
+            return;
+        }
+        sSelfTestPointHits.clear();
+        sSelfTestHideInstalled = hideInstalled;
+        sSelfTestExpireAtMs = nowElapsedMs + SELF_TEST_TTL_MS;
+        sSelfTestPid = pid;
+        EventLogBuffer.log("[防检测] 已启动临时自检 pid=" + pid + " hideInstalled=" + hideInstalled);
+    }
+
+    /** 结束指定 PID 的限时自检并返回本次服务端各 Hook 点的命中摘要。 */
+    static String stopSelfTest(int pid) {
+        StringBuilder sb = new StringBuilder();
+        appendSelfTestHit(sb, "addClient");
+        appendSelfTestHit(sb, "getEnabledList");
+        appendSelfTestHit(sb, "getInstalledList");
+        appendSelfTestHit(sb, "GET_secure(" + KEY_ACCESSIBILITY_ENABLED + ")");
+        appendSelfTestHit(sb, "GET_secure(" + KEY_ENABLED_SERVICES + ")");
+        if (pid <= 0 || sSelfTestPid == pid) {
+            sSelfTestPid = -1;
+            sSelfTestExpireAtMs = 0L;
+            sSelfTestHideInstalled = false;
+        }
+        sSelfTestPointHits.clear();
+        String summary = sb.toString();
+        EventLogBuffer.log("[防检测] 临时自检结束 pid=" + pid + " hits={" + summary + "}");
+        return summary;
+    }
+
+    private static void appendSelfTestHit(StringBuilder sb, String point) {
+        AtomicLong counter = sSelfTestPointHits.get(point);
+        long count = counter == null ? 0L : counter.get();
+        if (sb.length() > 0) {
+            sb.append(',');
+        }
+        sb.append(point).append('=').append(count);
+    }
+
+    /** 判断给定 callingPid 当前是否命中限时自检窗口（纯内存零分配，超时自动失效）。 */
+    static boolean isSelfTestPidActive(int callingPid, long nowElapsedMs) {
+        int targetPid = sSelfTestPid;
+        if (targetPid <= 0 || callingPid != targetPid) {
+            return false;
+        }
+        if (nowElapsedMs >= sSelfTestExpireAtMs) {
+            sSelfTestPid = -1;
+            sSelfTestExpireAtMs = 0L;
+            sSelfTestHideInstalled = false;
+            return false;
+        }
+        return true;
+    }
+
+    private static boolean isCurrentCallerInSelfTest() {
+        int targetPid = sSelfTestPid;
+        if (targetPid <= 0) {
+            return false;
+        }
+        try {
+            return isSelfTestPidActive(Binder.getCallingPid(), safeElapsedRealtime());
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static boolean shouldHideInstalledForCurrentCaller(boolean selfTestActive) {
+        return selfTestActive ? sSelfTestHideInstalled : ModuleConfigStore.isHideInstalledEnabled();
+    }
+
+    /** 构造防检测自检状态诊断 Bundle（用于广播 ResultReceiver 毫秒级回传给设置页）。 */
+    static Bundle buildSelfTestResultBundle(String pointHitsSummary) {
+        Bundle b = new Bundle();
+        b.putString("hooks", sMountedSummary.isEmpty() ? "未挂载" : sMountedSummary);
+        b.putBoolean("hide_enabled", ModuleConfigStore.isHideEnabled());
+        b.putBoolean("hide_installed", ModuleConfigStore.isHideInstalledEnabled());
+        Set<String> blocked = ModuleConfigStore.getHidePackagesSet();
+        b.putInt("blocked_count", blocked == null ? 0 : blocked.size());
+        b.putLong("queries", sQueries.get());
+        b.putLong("hits", sHits.get());
+        b.putString("last_hit", sLastHitSummary);
+        b.putString("self_test_hits", pointHitsSummary == null ? "" : pointHitsSummary);
+        return b;
+    }
+
     /**
      * 判断是否命中隐藏拦截并执行 {@code Bundle} 伪装（提取为纯方法便于单元测试直接校验）。
      *
@@ -265,8 +372,23 @@ final class AccessibilityHideGuard {
             Object proceedResult,
             Set<String> blockedPackages,
             java.util.function.Supplier<String[]> callerPackagesSupplier) {
-        if (layout == null || args == null || !(proceedResult instanceof Bundle)
-                || blockedPackages == null || blockedPackages.isEmpty()) {
+        return maskSettingsCallBundleIfMatched(
+                layout, args, transportObj, proceedResult,
+                blockedPackages, false, callerPackagesSupplier);
+    }
+
+    static boolean maskSettingsCallBundleIfMatched(
+            TransportCallLayout layout,
+            List<?> args,
+            Object transportObj,
+            Object proceedResult,
+            Set<String> blockedPackages,
+            boolean forceSelfTestMatch,
+            java.util.function.Supplier<String[]> callerPackagesSupplier) {
+        if (layout == null || args == null || !(proceedResult instanceof Bundle)) {
+            return false;
+        }
+        if (!forceSelfTestMatch && (blockedPackages == null || blockedPackages.isEmpty())) {
             return false;
         }
         int neededSize = layout.argIndex + 1;
@@ -294,7 +416,9 @@ final class AccessibilityHideGuard {
         if (replacement == null) {
             return false;
         }
-        String blockedCaller = matchBlockedCaller(blockedPackages, callerPackagesSupplier);
+        String blockedCaller = forceSelfTestMatch
+                ? SELF_TEST_CALLER_TAG
+                : matchBlockedCaller(blockedPackages, callerPackagesSupplier);
         if (blockedCaller == null) {
             return false;
         }
@@ -302,7 +426,7 @@ final class AccessibilityHideGuard {
         bundle.putString(BUNDLE_VALUE_KEY, replacement);
         // 将 Settings 缓存代号置为 -1，阻止客户端进程内的 PropertyInvalidatedCache 复用旧值
         bundle.putInt(BUNDLE_GENERATION_INDEX_KEY, -1);
-        recordHit(blockedCaller, "GET_secure(" + key + ")");
+        recordHit(blockedCaller, "GET_secure(" + key + ")", forceSelfTestMatch);
         return true;
     }
 
@@ -363,13 +487,18 @@ final class AccessibilityHideGuard {
                         .setId(HOOK_ID_ADD_CLIENT)
                         .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                         .intercept(chain -> {
+                            boolean selfTest = isCurrentCallerInSelfTest();
+                            if (selfTest) {
+                                recordHit(SELF_TEST_CALLER_TAG, "addClient", true);
+                                return 0L;
+                            }
                             Set<String> blocked = getActiveBlockedPackages();
                             if (blocked != null) {
                                 try {
                                     String caller = matchBlockedCaller(blocked,
                                             AccessibilityHideGuard::resolveCallingPackages);
                                     if (caller != null) {
-                                        recordHit(caller, "addClient");
+                                        recordHit(caller, "addClient", false);
                                         return 0L;
                                     }
                                 } catch (Throwable t) {
@@ -395,13 +524,18 @@ final class AccessibilityHideGuard {
                         .setId(HOOK_ID_ENABLED_LIST)
                         .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                         .intercept(chain -> {
+                            boolean selfTest = isCurrentCallerInSelfTest();
+                            if (selfTest) {
+                                recordHit(SELF_TEST_CALLER_TAG, "getEnabledList", true);
+                                return Collections.emptyList();
+                            }
                             Set<String> blocked = getActiveBlockedPackages();
                             if (blocked != null) {
                                 try {
                                     String caller = matchBlockedCaller(blocked,
                                             AccessibilityHideGuard::resolveCallingPackages);
                                     if (caller != null) {
-                                        recordHit(caller, "getEnabledList");
+                                        recordHit(caller, "getEnabledList", false);
                                         return Collections.emptyList();
                                     }
                                 } catch (Throwable t) {
@@ -428,23 +562,34 @@ final class AccessibilityHideGuard {
                         .setId(HOOK_ID_INSTALLED_LIST)
                         .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                         .intercept(chain -> {
-                            if (ModuleConfigStore.isHideInstalledEnabled()) {
-                                Set<String> blocked = getActiveBlockedPackages();
-                                if (blocked != null) {
-                                    try {
-                                        String caller = matchBlockedCaller(blocked,
-                                                AccessibilityHideGuard::resolveCallingPackages);
-                                        if (caller != null) {
-                                            Object emptyVal = returnsSlice
-                                                    ? createEmptyParceledListSlice(classLoader)
-                                                    : Collections.emptyList();
-                                            if (emptyVal != null) {
-                                                recordHit(caller, "getInstalledList");
-                                                return emptyVal;
+                            boolean selfTest = isCurrentCallerInSelfTest();
+                            if (shouldHideInstalledForCurrentCaller(selfTest)) {
+                                if (selfTest) {
+                                    Object emptyVal = returnsSlice
+                                            ? createEmptyParceledListSlice(classLoader)
+                                            : Collections.emptyList();
+                                    if (emptyVal != null) {
+                                        recordHit(SELF_TEST_CALLER_TAG, "getInstalledList", true);
+                                        return emptyVal;
+                                    }
+                                } else {
+                                    Set<String> blocked = getActiveBlockedPackages();
+                                    if (blocked != null) {
+                                        try {
+                                            String caller = matchBlockedCaller(blocked,
+                                                    AccessibilityHideGuard::resolveCallingPackages);
+                                            if (caller != null) {
+                                                Object emptyVal = returnsSlice
+                                                        ? createEmptyParceledListSlice(classLoader)
+                                                        : Collections.emptyList();
+                                                if (emptyVal != null) {
+                                                    recordHit(caller, "getInstalledList", false);
+                                                    return emptyVal;
+                                                }
                                             }
+                                        } catch (Throwable t) {
+                                            logHookGuardFailure("getInstalledList", t);
                                         }
-                                    } catch (Throwable t) {
-                                        logHookGuardFailure("getInstalledList", t);
                                     }
                                 }
                             }
@@ -497,8 +642,9 @@ final class AccessibilityHideGuard {
                             if (Boolean.TRUE.equals(sTransportReentryGuard.get())) {
                                 return result;
                             }
-                            Set<String> blocked = getActiveBlockedPackages();
-                            if (blocked == null || !(result instanceof Bundle)) {
+                            boolean selfTest = isCurrentCallerInSelfTest();
+                            Set<String> blocked = selfTest ? null : getActiveBlockedPackages();
+                            if ((!selfTest && blocked == null) || !(result instanceof Bundle)) {
                                 return result;
                             }
                             sTransportReentryGuard.set(Boolean.TRUE);
@@ -509,6 +655,7 @@ final class AccessibilityHideGuard {
                                         chain.getThisObject(),
                                         result,
                                         blocked,
+                                        selfTest,
                                         AccessibilityHideGuard::resolveCallingPackages);
                             } catch (Throwable t) {
                                 logHookGuardFailure("Transport.call", t);
@@ -786,7 +933,17 @@ final class AccessibilityHideGuard {
         }
     }
 
-    private static void recordHit(String pkg, String hookPoint) {
+    private static void recordHit(String pkg, String hookPoint, boolean isSelfTest) {
+        if (isSelfTest) {
+            AtomicLong counter = sSelfTestPointHits.get(hookPoint);
+            if (counter == null) {
+                AtomicLong created = new AtomicLong();
+                AtomicLong existing = sSelfTestPointHits.putIfAbsent(hookPoint, created);
+                counter = existing != null ? existing : created;
+            }
+            counter.incrementAndGet();
+            return;
+        }
         long totalHits = sHits.incrementAndGet();
         sLastHitSummary = pkg + "@" + hookPoint;
         long now = safeElapsedRealtime();
@@ -888,6 +1045,10 @@ final class AccessibilityHideGuard {
     static void clearForHotReload() {
         sUidCache.clear();
         sLastHitLogAt.clear();
+        sSelfTestPid = -1;
+        sSelfTestExpireAtMs = 0L;
+        sSelfTestHideInstalled = false;
+        sSelfTestPointHits.clear();
         sMountedSummary = "";
         sPackageManager = null;
         sGetPackagesForUidMethod = null;

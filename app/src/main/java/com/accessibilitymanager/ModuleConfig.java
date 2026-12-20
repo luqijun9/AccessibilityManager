@@ -335,7 +335,7 @@ public final class ModuleConfig {
         put(context, KEY_HIDE_INSTALLED, installedVal);
         put(context, KEY_HIDE_PACKAGES, normalizedPackages);
         return sendServiceCommandPayload(context,
-                "sync_hide:" + enableVal + "#" + installedVal + "#" + normalizedPackages);
+                "sync_hide:" + enableVal + "|" + installedVal + "|" + normalizedPackages);
     }
 
     public static boolean isHideEnabled(Context context) {

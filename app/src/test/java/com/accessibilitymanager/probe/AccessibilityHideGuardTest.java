@@ -243,4 +243,41 @@ public class AccessibilityHideGuardTest {
         assertNotNull(active);
         assertTrue(active.contains("com.target.app"));
     }
+
+    @Test
+    public void selfTest_isStrictlyScopedToProbePidExpiresAutomaticallyAndTracksPointHits() {
+        long t0 = 10_000L;
+        int probePid = 42424;
+        int mainPid = 10101;
+
+        AccessibilityHideGuard.startSelfTestAt(probePid, true, t0);
+        // 仅匹配自检子进程 PID，主进程 PID 绝不受影响
+        assertTrue(AccessibilityHideGuard.isSelfTestPidActive(probePid, t0 + 100L));
+        assertFalse(AccessibilityHideGuard.isSelfTestPidActive(mainPid, t0 + 100L));
+
+        // 即使生产黑名单为空，自检模式也能独立命中并只计入自检点计数而不污染生产 hits
+        AccessibilityHideGuard.TransportCallLayout layout =
+                new AccessibilityHideGuard.TransportCallLayout(1, 2, 3);
+        assertTrue(AccessibilityHideGuard.maskSettingsCallBundleIfMatched(
+                layout,
+                Arrays.asList(new Object(), "settings", "GET_secure",
+                        AccessibilityHideGuard.KEY_ACCESSIBILITY_ENABLED, null),
+                null, new Bundle(), Collections.<String>emptySet(), true, null));
+        assertTrue(AccessibilityHideGuard.maskSettingsCallBundleIfMatched(
+                layout,
+                Arrays.asList(new Object(), "settings", "GET_secure",
+                        AccessibilityHideGuard.KEY_ENABLED_SERVICES, null),
+                null, new Bundle(), Collections.<String>emptySet(), true, null));
+        assertEquals(0L, AccessibilityHideGuard.getHitsForTesting());
+
+        String summary = AccessibilityHideGuard.stopSelfTest(probePid);
+        assertTrue(summary.contains("GET_secure(accessibility_enabled)=1"));
+        assertTrue(summary.contains("GET_secure(enabled_accessibility_services)=1"));
+        assertFalse(AccessibilityHideGuard.isSelfTestPidActive(probePid, t0 + 200L));
+
+        // 超过 SELF_TEST_TTL_MS 未调用 stop 时也必须自动过期失效
+        AccessibilityHideGuard.startSelfTestAt(probePid, false, t0);
+        assertFalse(AccessibilityHideGuard.isSelfTestPidActive(
+                probePid, t0 + AccessibilityHideGuard.SELF_TEST_TTL_MS));
+    }
 }

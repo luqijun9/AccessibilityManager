@@ -394,6 +394,57 @@
                                     android:clickable="true"
                                     android:focusable="false" />
                             </LinearLayout>
+
+                            <!-- 子设置 3：防检测一键自检（独立冷启动子进程实测 5 项检测 API + 服务端命中证明） -->
+                            <LinearLayout
+                                android:id="@+id/hide_a11y_self_test_layout"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:gravity="center_vertical"
+                                android:minHeight="64dp"
+                                android:paddingLeft="20dp"
+                                android:paddingRight="16dp"
+                                android:paddingTop="8dp"
+                                android:paddingBottom="10dp"
+                                android:background="?android:attr/selectableItemBackground"
+                                android:clickable="true"
+                                android:focusable="true">
+
+                                <LinearLayout
+                                    android:layout_width="0dp"
+                                    android:layout_height="wrap_content"
+                                    android:layout_weight="1"
+                                    android:orientation="vertical"
+                                    android:paddingRight="16dp">
+
+                                    <TextView
+                                        android:layout_width="wrap_content"
+                                        android:layout_height="wrap_content"
+                                        android:text="防检测一键自检"
+                                        android:textColor="@color/text_primary"
+                                        android:textSize="15sp" />
+
+                                    <TextView
+                                        android:id="@+id/hide_a11y_self_test_desc"
+                                        android:layout_width="wrap_content"
+                                        android:layout_height="wrap_content"
+                                        android:text="拉起隔离冷进程实测 5 项检测 API，并查看系统钩子挂载与拦截统计"
+                                        android:textColor="@color/text_secondary"
+                                        android:textSize="12sp"
+                                        android:layout_marginTop="2dp" />
+                                </LinearLayout>
+
+                                <com.google.android.material.button.MaterialButton
+                                    android:id="@+id/hide_a11y_self_test_btn"
+                                    style="@style/Widget.Material3.Button.TonalButton"
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="wrap_content"
+                                    android:minWidth="0dp"
+                                    android:paddingLeft="14dp"
+                                    android:paddingRight="14dp"
+                                    android:text="自检"
+                                    android:textSize="13sp" />
+                            </LinearLayout>
                         </LinearLayout>
 
                         <!-- LSPosed 模式下：强杀应用后重启挂载槽 -->
