@@ -2,6 +2,7 @@ package com.accessibilitymanager;
 
 import android.app.Activity;
 import android.app.Application;
+import android.content.ComponentCallbacks2;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.PowerManager;
@@ -50,6 +51,22 @@ public class App extends Application {
         });
     }
 
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        // 本应用带有常驻 daemonService，所有界面不可见（TRIM_MEMORY_UI_HIDDEN）或内存吃紧时，
+        // 立即释放前台共享的应用列表缓存，避免后台常驻期间额外占内存被系统 LMK/OEM 查杀。
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            InstalledAppCache.clear();
+        }
+    }
+
+    @Override
+    public void onLowMemory() {
+        super.onLowMemory();
+        InstalledAppCache.clear();
+    }
+
     private boolean isHideProbeProcess() {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -80,6 +97,8 @@ public class App extends Application {
     }
 
     private static class ForegroundLifecycleCallback implements ActivityLifecycleCallbacks {
+        private int startedActivityCount = 0;
+
         @Override
         public void onActivityResumed(Activity activity) {
             MainActivity.sIsForeground = true;
@@ -99,10 +118,20 @@ public class App extends Application {
         public void onActivityCreated(Activity activity, Bundle savedInstanceState) {}
 
         @Override
-        public void onActivityStarted(Activity activity) {}
+        public void onActivityStarted(Activity activity) {
+            startedActivityCount++;
+        }
 
         @Override
-        public void onActivityStopped(Activity activity) {}
+        public void onActivityStopped(Activity activity) {
+            startedActivityCount = Math.max(0, startedActivityCount - 1);
+            // 双重兜底：部分 OEM 在进程含前台服务（daemonService）时会延迟派发 onTrimMemory(TRIM_MEMORY_UI_HIDDEN)。
+            // 当应用最后一个 Activity 进入不可见状态（且非旋转/主题切换配置重建）时，立即释放共享应用列表缓存，
+            // 同时确保用户切去应用商店安装/卸载应用后返回本应用时会自动加载最新应用列表。
+            if (startedActivityCount == 0 && !activity.isChangingConfigurations()) {
+                InstalledAppCache.clear();
+            }
+        }
 
         @Override
         public void onActivitySaveInstanceState(Activity activity, Bundle outState) {}

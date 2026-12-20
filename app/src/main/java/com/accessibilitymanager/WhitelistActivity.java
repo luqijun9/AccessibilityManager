@@ -103,7 +103,6 @@ public class WhitelistActivity extends AppCompatActivity {
     // 规则与后台异步缓存（避免点击卡片时在主线程同步查询全部无障碍服务造成弹窗卡顿）
     private Map<String, AppDisablePolicy.Rule> mRules = new LinkedHashMap<>();
     private final List<ConfiguredAppItem> mAllConfiguredItems = new ArrayList<>();
-    private List<AppPickerItem> mCachedInstalledApps;
     private volatile List<ServiceChoiceItem> mCachedServiceChoices;
     private volatile boolean mLoadingServiceChoices = false;
     private final List<Runnable> mServiceChoicesReadyCallbacks = new ArrayList<>();
@@ -154,20 +153,6 @@ public class WhitelistActivity extends AppCompatActivity {
             this.label = label;
             this.labelPinyin = PinyinUtils.getPinyin(label);
             this.rule = rule;
-        }
-    }
-
-    static final class AppPickerItem {
-        final ApplicationInfo info;
-        final String label;
-        final String labelPinyin;
-        final boolean isSystem;
-
-        AppPickerItem(ApplicationInfo info, String label, boolean isSystem) {
-            this.info = info;
-            this.label = label;
-            this.labelPinyin = PinyinUtils.getPinyin(label);
-            this.isSystem = isSystem;
         }
     }
 
@@ -270,9 +255,8 @@ public class WhitelistActivity extends AppCompatActivity {
         mActiveEnableDialogRefresher = null;
         mServiceChoicesReadyCallbacks.clear();
         mIconCache.evictAll();
-        if (mCachedInstalledApps != null) {
-            mCachedInstalledApps.clear();
-        }
+        mCachedServiceChoices = null;
+        mServiceLabelCache.clear();
         super.onDestroy();
     }
 
@@ -801,6 +785,123 @@ public class WhitelistActivity extends AppCompatActivity {
         final Set<String> selectedPkgs = new LinkedHashSet<>(mRules.keySet());
         tvSelectedCount.setText("已选 " + selectedPkgs.size() + " 个");
 
+        final PackageManager pm = getPackageManager();
+        final List<InstalledAppCache.Entry> allApps = new ArrayList<>();
+
+        class PickerAdapter extends BaseAdapter {
+            private final List<InstalledAppCache.Entry> visible = new ArrayList<>();
+
+            void rebuild(String query, boolean showSystem) {
+                String q = query == null ? "" : query.trim().toLowerCase();
+                visible.clear();
+                for (InstalledAppCache.Entry item : allApps) {
+                    if (!InstalledAppCache.isEligibleForWhitelistPicker(item, selectedPkgs)) {
+                        continue;
+                    }
+                    if (!showSystem && InstalledAppCache.isSystemForWhitelistPicker(item)
+                            && !selectedPkgs.contains(item.packageName)) {
+                        continue;
+                    }
+                    if (!q.isEmpty()) {
+                        boolean match = item.label.toLowerCase().contains(q)
+                                || item.packageName.toLowerCase().contains(q)
+                                || (item.pinyin != null && item.pinyin.toLowerCase().contains(q));
+                        if (!match) {
+                            continue;
+                        }
+                    }
+                    visible.add(item);
+                }
+                Collections.sort(visible, (a, b) -> {
+                    boolean ac = selectedPkgs.contains(a.packageName);
+                    boolean bc = selectedPkgs.contains(b.packageName);
+                    if (ac != bc) {
+                        return ac ? -1 : 1;
+                    }
+                    String pa = a.pinyin != null ? a.pinyin : "";
+                    String pb = b.pinyin != null ? b.pinyin : "";
+                    return pa.compareToIgnoreCase(pb);
+                });
+                notifyDataSetChanged();
+            }
+
+            @Override
+            public int getCount() {
+                return visible.size();
+            }
+
+            @Override
+            public InstalledAppCache.Entry getItem(int position) {
+                return visible.get(position);
+            }
+
+            @Override
+            public long getItemId(int position) {
+                return position;
+            }
+
+            @Override
+            public View getView(int position, View convertView, ViewGroup parent) {
+                if (convertView == null) {
+                    convertView = LayoutInflater.from(WhitelistActivity.this)
+                            .inflate(R.layout.item_app_picker, parent, false);
+                }
+                ImageView iconView = convertView.findViewById(R.id.app_icon);
+                CheckedTextView nameView = convertView.findViewById(R.id.app_name);
+                InstalledAppCache.Entry item = getItem(position);
+
+                Drawable icon = mIconCache.get(item.packageName);
+                if (icon == null) {
+                    try {
+                        icon = pm.getApplicationIcon(item.packageName);
+                        if (icon != null) {
+                            mIconCache.put(item.packageName, icon);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+                iconView.setImageDrawable(icon);
+                nameView.setText(item.label);
+                nameView.setChecked(selectedPkgs.contains(item.packageName));
+
+                convertView.setOnClickListener(v -> {
+                    boolean checked = !nameView.isChecked();
+                    nameView.setChecked(checked);
+                    if (checked) {
+                        selectedPkgs.add(item.packageName);
+                    } else {
+                        selectedPkgs.remove(item.packageName);
+                    }
+                    tvSelectedCount.setText("已选 " + selectedPkgs.size() + " 个");
+                });
+                return convertView;
+            }
+        }
+
+        final PickerAdapter pickerAdapter = new PickerAdapter();
+        listViewDialog.setAdapter(pickerAdapter);
+
+        checkSystem.setOnCheckedChangeListener((btn, isChecked) ->
+                pickerAdapter.rebuild(searchEdit.getText().toString(), isChecked));
+
+        searchEdit.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+            @Override
+            public void afterTextChanged(Editable s) {
+                pickerAdapter.rebuild(s.toString(), checkSystem.isChecked());
+            }
+        });
+
+        // 命中前台共享缓存时在主线程直接渲染并隐藏 ProgressBar，避免二次打开闪一下转圈
+        List<InstalledAppCache.Entry> cached = InstalledAppCache.getCachedSnapshot();
+        if (cached != null) {
+            allApps.addAll(cached);
+            progressBar.setVisibility(View.GONE);
+            listViewDialog.setVisibility(View.VISIBLE);
+            pickerAdapter.rebuild("", false);
+        }
+
         AlertDialog dialog = new MaterialAlertDialogBuilder(this)
                 .setTitle("选择自动关闭无障碍的应用")
                 .setView(dialogView)
@@ -825,136 +926,18 @@ public class WhitelistActivity extends AppCompatActivity {
                 .create();
         dialog.show();
 
-        new Thread(() -> {
-            PackageManager pm = getPackageManager();
-            if (mCachedInstalledApps == null) {
-                List<ApplicationInfo> all = pm.getInstalledApplications(0);
-                List<AppPickerItem> loaded = new ArrayList<>();
-                String selfPkg = getPackageName();
-                for (ApplicationInfo info : all) {
-                    if (selfPkg.equals(info.packageName)) {
-                        continue;
-                    }
-                    boolean isSystem = (info.flags & ApplicationInfo.FLAG_SYSTEM) != 0
-                            && (info.flags & ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0;
-                    if (isSystem && pm.getLaunchIntentForPackage(info.packageName) == null
-                            && !selectedPkgs.contains(info.packageName)) {
-                        continue;
-                    }
-                    String label = info.loadLabel(pm).toString();
-                    loaded.add(new AppPickerItem(info, label, isSystem));
-                }
-                mCachedInstalledApps = loaded;
-            }
-            final List<AppPickerItem> allApps = new ArrayList<>(mCachedInstalledApps);
-
-            runOnUiThread(() -> {
+        if (cached == null) {
+            InstalledAppCache.loadAsync(this, loaded -> runOnUiThread(() -> {
                 if (isFinishing() || isDestroyed() || !dialog.isShowing()) {
                     return;
                 }
+                allApps.clear();
+                allApps.addAll(loaded);
                 progressBar.setVisibility(View.GONE);
                 listViewDialog.setVisibility(View.VISIBLE);
-
-                class PickerAdapter extends BaseAdapter {
-                    private final List<AppPickerItem> visible = new ArrayList<>();
-
-                    void rebuild(String query, boolean showSystem) {
-                        String q = query == null ? "" : query.trim().toLowerCase();
-                        visible.clear();
-                        for (AppPickerItem item : allApps) {
-                            if (!showSystem && item.isSystem && !selectedPkgs.contains(item.info.packageName)) {
-                                continue;
-                            }
-                            if (!q.isEmpty()) {
-                                boolean match = item.label.toLowerCase().contains(q)
-                                        || item.info.packageName.toLowerCase().contains(q)
-                                        || (item.labelPinyin != null && item.labelPinyin.toLowerCase().contains(q));
-                                if (!match) {
-                                    continue;
-                                }
-                            }
-                            visible.add(item);
-                        }
-                        Collections.sort(visible, (a, b) -> {
-                            boolean ac = selectedPkgs.contains(a.info.packageName);
-                            boolean bc = selectedPkgs.contains(b.info.packageName);
-                            if (ac != bc) {
-                                return ac ? -1 : 1;
-                            }
-                            String pa = a.labelPinyin != null ? a.labelPinyin : "";
-                            String pb = b.labelPinyin != null ? b.labelPinyin : "";
-                            return pa.compareToIgnoreCase(pb);
-                        });
-                        notifyDataSetChanged();
-                    }
-
-                    @Override
-                    public int getCount() {
-                        return visible.size();
-                    }
-
-                    @Override
-                    public AppPickerItem getItem(int position) {
-                        return visible.get(position);
-                    }
-
-                    @Override
-                    public long getItemId(int position) {
-                        return position;
-                    }
-
-                    @Override
-                    public View getView(int position, View convertView, ViewGroup parent) {
-                        if (convertView == null) {
-                            convertView = LayoutInflater.from(WhitelistActivity.this)
-                                    .inflate(R.layout.item_app_picker, parent, false);
-                        }
-                        ImageView iconView = convertView.findViewById(R.id.app_icon);
-                        CheckedTextView nameView = convertView.findViewById(R.id.app_name);
-                        AppPickerItem item = getItem(position);
-
-                        Drawable icon = mIconCache.get(item.info.packageName);
-                        if (icon == null) {
-                            icon = item.info.loadIcon(pm);
-                            if (icon != null) {
-                                mIconCache.put(item.info.packageName, icon);
-                            }
-                        }
-                        iconView.setImageDrawable(icon);
-                        nameView.setText(item.label);
-                        nameView.setChecked(selectedPkgs.contains(item.info.packageName));
-
-                        convertView.setOnClickListener(v -> {
-                            boolean checked = !nameView.isChecked();
-                            nameView.setChecked(checked);
-                            if (checked) {
-                                selectedPkgs.add(item.info.packageName);
-                            } else {
-                                selectedPkgs.remove(item.info.packageName);
-                            }
-                            tvSelectedCount.setText("已选 " + selectedPkgs.size() + " 个");
-                        });
-                        return convertView;
-                    }
-                }
-
-                PickerAdapter pickerAdapter = new PickerAdapter();
-                listViewDialog.setAdapter(pickerAdapter);
-                pickerAdapter.rebuild("", false);
-
-                checkSystem.setOnCheckedChangeListener((btn, isChecked) ->
-                        pickerAdapter.rebuild(searchEdit.getText().toString(), isChecked));
-
-                searchEdit.addTextChangedListener(new TextWatcher() {
-                    @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
-                    @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
-                    @Override
-                    public void afterTextChanged(Editable s) {
-                        pickerAdapter.rebuild(s.toString(), checkSystem.isChecked());
-                    }
-                });
-            });
-        }).start();
+                pickerAdapter.rebuild(searchEdit.getText().toString(), checkSystem.isChecked());
+            }));
+        }
     }
 
     // ── 单应用关闭策略弹窗：零延迟弹出 + 顶部紧凑分段切换 + 宽敞服务列表 ──

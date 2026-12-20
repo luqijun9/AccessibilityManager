@@ -1650,33 +1650,19 @@ public class SettingsActivity extends AppCompatActivity {
                 ModuleConfig.parseHidePackages(sp.getString(ModuleConfig.PREF_HIDE_PACKAGES, "")));
         tvSelectedCount.setText("已选 " + selectedSet.size() + " 个");
 
-        class HideAppItem {
-            final String packageName;
-            final String label;
-            final String pinyin;
-            final boolean isSystem;
-
-            HideAppItem(String packageName, String label, String pinyin, boolean isSystem) {
-                this.packageName = packageName;
-                this.label = label;
-                this.pinyin = pinyin;
-                this.isSystem = isSystem;
-            }
-        }
-
-        final List<HideAppItem> allApps = new ArrayList<>();
+        final List<InstalledAppCache.Entry> allApps = new ArrayList<>();
         final PackageManager pm = getPackageManager();
-        final String selfPkg = getPackageName();
 
         class HideAppsAdapter extends BaseAdapter {
-            List<HideAppItem> displayed = new ArrayList<>();
+            List<InstalledAppCache.Entry> displayed = new ArrayList<>();
 
             void refreshFilter() {
                 String query = editSearch.getText() == null ? "" : editSearch.getText().toString().trim().toLowerCase();
                 boolean showSys = checkShowSystem.isChecked();
-                List<HideAppItem> filtered = new ArrayList<>();
-                for (HideAppItem item : allApps) {
-                    if (!showSys && item.isSystem && !selectedSet.contains(item.packageName)) {
+                List<InstalledAppCache.Entry> filtered = new ArrayList<>();
+                for (InstalledAppCache.Entry item : allApps) {
+                    if (!showSys && InstalledAppCache.isSystemForHidePicker(item)
+                            && !selectedSet.contains(item.packageName)) {
                         continue;
                     }
                     if (!query.isEmpty()) {
@@ -1707,7 +1693,7 @@ public class SettingsActivity extends AppCompatActivity {
             }
 
             @Override
-            public HideAppItem getItem(int position) {
+            public InstalledAppCache.Entry getItem(int position) {
                 return displayed.get(position);
             }
 
@@ -1723,7 +1709,7 @@ public class SettingsActivity extends AppCompatActivity {
                 }
                 android.widget.ImageView iconView = convertView.findViewById(R.id.app_icon);
                 android.widget.CheckedTextView ctv = convertView.findViewById(R.id.app_name);
-                HideAppItem item = getItem(position);
+                InstalledAppCache.Entry item = getItem(position);
 
                 SpannableString text = new SpannableString(item.label + "\n" + item.packageName);
                 int nl = item.label.length();
@@ -1781,6 +1767,16 @@ public class SettingsActivity extends AppCompatActivity {
         });
         checkShowSystem.setOnCheckedChangeListener((btn, checked) -> adapter.refreshFilter());
 
+        // 优先同步读取前台共享缓存：命中时直接跳过 ProgressBar 同步渲染，消除二次打开的闪烁转圈；
+        // 未命中（首次打开或退到后台已自动清理释放）再走后台异步扫描。
+        List<InstalledAppCache.Entry> cached = InstalledAppCache.getCachedSnapshot();
+        if (cached != null) {
+            allApps.addAll(cached);
+            progressView.setVisibility(View.GONE);
+            listView.setVisibility(View.VISIBLE);
+            adapter.refreshFilter();
+        }
+
         AlertDialog dialog = new MaterialAlertDialogBuilder(this)
                 .setTitle("选择防检测目标应用")
                 .setView(dialogView)
@@ -1809,29 +1805,9 @@ public class SettingsActivity extends AppCompatActivity {
             adapter.refreshFilter();
         });
 
-        new Thread(() -> {
-            List<HideAppItem> loaded = new ArrayList<>();
-            try {
-                List<android.content.pm.ApplicationInfo> apps = pm.getInstalledApplications(0);
-                for (android.content.pm.ApplicationInfo info : apps) {
-                    if (info == null || info.packageName == null || selfPkg.equals(info.packageName)) {
-                        continue;
-                    }
-                    boolean isSys = (info.flags & android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0;
-                    String label = info.packageName;
-                    try {
-                        CharSequence cs = pm.getApplicationLabel(info);
-                        if (cs != null && cs.length() > 0) {
-                            label = cs.toString();
-                        }
-                    } catch (Throwable ignored) {
-                    }
-                    loaded.add(new HideAppItem(info.packageName, label, PinyinUtils.getPinyin(label), isSys));
-                }
-            } catch (Throwable ignored) {
-            }
-            runOnUiThread(() -> {
-                if (!dialog.isShowing()) {
+        if (cached == null) {
+            InstalledAppCache.loadAsync(this, loaded -> runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed() || !dialog.isShowing()) {
                     return;
                 }
                 allApps.clear();
@@ -1839,8 +1815,8 @@ public class SettingsActivity extends AppCompatActivity {
                 progressView.setVisibility(View.GONE);
                 listView.setVisibility(View.VISIBLE);
                 adapter.refreshFilter();
-            });
-        }).start();
+            }));
+        }
     }
 
     private void showDebugToolsDialog() {
