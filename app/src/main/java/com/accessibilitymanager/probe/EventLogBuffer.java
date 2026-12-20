@@ -232,12 +232,17 @@ final class EventLogBuffer {
         if (context == null || sEventLines.isEmpty()) {
             return;
         }
+        long t0 = System.nanoTime();
         String payload = buildTailWithinCharLimit(sEventLines, SECURE_MAX_CHARS);
+        boolean ok = false;
         try {
             Settings.Secure.putString(context.getContentResolver(),
                     AutoRepairEntry.KEY_EVENTS, payload);
+            ok = true;
         } catch (Throwable t) {
             log("event write failed: " + t);
+        } finally {
+            HookPerfStats.EVENT_FLUSH_SECURE.record(System.nanoTime() - t0, ok);
         }
     }
 
@@ -506,6 +511,7 @@ final class EventLogBuffer {
             sb.append("模块心跳: ").append(heartbeat == null ? "不存在" : heartbeat)
                     .append("  bootCount=")
                     .append(Settings.Global.getInt(resolver, AutoRepairEntry.SETTING_BOOT_COUNT, -1))
+                    .append("  探针指纹=").append(AutoRepairEntry.PROBE_FINGERPRINT)
                     .append("  热重载次数=").append(AutoRepairEntry.getHotReloadCount());
             long lastReloadAt = AutoRepairEntry.getLastHotReloadAt();
             if (lastReloadAt > 0L) {
@@ -567,6 +573,8 @@ final class EventLogBuffer {
                             .append('\n');
                 }
             }
+            sb.append("\n--- Hook 性能开销观测 (临时) ---\n");
+            sb.append(HookPerfStats.formatReport());
             sb.append("\n--- AMS mBoundServices 实时明细 ---\n");
             sb.append(AmsInspector.dumpBoundServicesDetail());
 

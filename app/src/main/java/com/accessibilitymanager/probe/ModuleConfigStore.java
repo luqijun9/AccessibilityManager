@@ -1152,6 +1152,9 @@ final class ModuleConfigStore {
         if (sModuleEnabledCache != null) {
             state.put("cfg_enable", sModuleEnabledCache);
         }
+        if (sDebugCache != null) {
+            state.put("cfg_debug", sDebugCache);
+        }
         if (sHideEnableCache != null) {
             state.put("cfg_hide_enable", sHideEnableCache);
         }
@@ -1172,6 +1175,10 @@ final class ModuleConfigStore {
         Object enable = state.get("cfg_enable");
         if (enable instanceof String) {
             sModuleEnabledCache = (String) enable;
+        }
+        Object debug = state.get("cfg_debug");
+        if (debug instanceof String) {
+            sDebugCache = (String) debug;
         }
         Object hideEnable = state.get("cfg_hide_enable");
         if (hideEnable instanceof String) {

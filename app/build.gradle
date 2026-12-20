@@ -2,6 +2,48 @@ plugins {
     id 'com.android.application'
 }
 
+import java.security.MessageDigest
+
+/**
+ * 计算所有运行在 system_server 中的 LSPosed 模块源码与元数据的确定性 SHA-256 指纹（前 16 位 hex）。
+ *
+ * 1. 解决的真实场景：LSPosed API 102 的 autoHotReload=true 会在每次重装 APK 时触发热重载，
+ *    将整包 Dex（Debug 包约 10.5MB）重新映射为 system_server 的 [anon:dalvik-DEX data]，
+ *    旧代匿名 Dex 难以卸载导致连续开发安装后内存累积。
+ * 2. 判断边界：仅纳入 probe/ Java 源码、META-INF/xposed/ 元数据及 applicationId；
+ *    仅修改 App UI / Activity / 资源时指纹不变，模块在 onHotReloading() 中比对后可直接跳过热重载。
+ */
+def computeSystemProbeFingerprint = { File moduleDir, String appId ->
+    MessageDigest digest = MessageDigest.getInstance("SHA-256")
+    digest.update(("appId=" + appId + "\n").getBytes("UTF-8"))
+    def roots = [
+            new File(moduleDir, "src/main/java/com/accessibilitymanager/probe"),
+            new File(moduleDir, "src/main/resources/META-INF/xposed")
+    ]
+    List<File> files = []
+    roots.each { File root ->
+        if (root.exists()) {
+            root.eachFileRecurse { File f ->
+                if (f.isFile()) {
+                    files.add(f)
+                }
+            }
+        }
+    }
+    def basePath = moduleDir.toPath()
+    files.sort { File a, File b ->
+        basePath.relativize(a.toPath()).toString().replace('\\', '/') <=>
+                basePath.relativize(b.toPath()).toString().replace('\\', '/')
+    }
+    files.each { File f ->
+        String rel = basePath.relativize(f.toPath()).toString().replace('\\', '/')
+        digest.update((rel + "\n").getBytes("UTF-8"))
+        digest.update(f.bytes)
+        digest.update((byte) 0)
+    }
+    return digest.digest().encodeHex().toString().substring(0, 16)
+}
+
 android {
     compileSdk 36
 
@@ -14,6 +56,10 @@ android {
 
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         resConfigs "zh"
+
+        def probeFingerprint = computeSystemProbeFingerprint(projectDir, applicationId)
+        buildConfigField "String", "PROBE_FINGERPRINT", "\"${probeFingerprint}\""
+        manifestPlaceholders = [probeFingerprint: probeFingerprint]
 
         Properties properties = new Properties()
         if (project.rootProject.file('local.properties').exists()) {

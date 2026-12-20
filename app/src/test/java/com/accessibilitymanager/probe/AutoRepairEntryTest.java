@@ -1422,6 +1422,7 @@ public class AutoRepairEntryTest {
         assertEquals("one_key_resume", RepairPolicy.parseDebugCommand("one_key_resume"));
         assertEquals("dump_info", RepairPolicy.parseDebugCommand("dump_info#1"));
         assertEquals("scan", RepairPolicy.parseDebugCommand(" scan #99 "));
+        assertEquals("reset_perf", RepairPolicy.parseDebugCommand("reset_perf#42"));
         assertEquals("enable:pkg/.Cls", RepairPolicy.parseDebugCommand("enable:pkg/.Cls#2"));
         assertEquals("disable:pkg/pkg.Cls", RepairPolicy.parseDebugCommand("disable:pkg/pkg.Cls"));
 
@@ -1433,6 +1434,45 @@ public class AutoRepairEntryTest {
         assertNull(RepairPolicy.parseDebugCommand("enable_module:0"));
         assertNull(RepairPolicy.parseDebugCommand("enable:bad"));
         assertNull(RepairPolicy.parseDebugCommand("unknown_cmd#1"));
+    }
+
+    @Test
+    public void shouldHotReloadForFingerprint_skipsOnlyWhenBothNonEmptyAndEqual() {
+        // 仅改 App UI 未改 system_server 探针：新旧指纹完全一致 -> 跳过热重载，避免无谓加载新 Dex
+        assertFalse(RepairPolicy.shouldHotReloadForFingerprint("a1b2c3d4e5f60718", "a1b2c3d4e5f60718"));
+        assertFalse(RepairPolicy.shouldHotReloadForFingerprint(" a1b2c3d4e5f60718 ", "a1b2c3d4e5f60718\n"));
+
+        // probe/ 或 META-INF/xposed/ 变更导致指纹变化 -> 放行热重载
+        assertTrue(RepairPolicy.shouldHotReloadForFingerprint("a1b2c3d4e5f60718", "ffffffff00000001"));
+
+        // 任一指纹缺失/为空（旧版升级、读取 meta-data 失败等）-> 保守放行热重载，绝不漏更新
+        assertTrue(RepairPolicy.shouldHotReloadForFingerprint(null, "a1b2c3d4e5f60718"));
+        assertTrue(RepairPolicy.shouldHotReloadForFingerprint("a1b2c3d4e5f60718", null));
+        assertTrue(RepairPolicy.shouldHotReloadForFingerprint("", "a1b2c3d4e5f60718"));
+        assertTrue(RepairPolicy.shouldHotReloadForFingerprint("a1b2c3d4e5f60718", "   "));
+        assertTrue(RepairPolicy.shouldHotReloadForFingerprint(null, null));
+    }
+
+    @Test
+    public void hookPerfStats_tracksCallsWorkMaxAndFormatsReport() {
+        HookPerfStats.resetAll();
+        HookPerfStats.TRANSPORT_CALL.record(1_500L, false);
+        HookPerfStats.TRANSPORT_CALL.record(8_500L, true);
+        HookPerfStats.TRANSPORT_CALL.record(-100L, false);
+
+        assertEquals(3L, HookPerfStats.TRANSPORT_CALL.getCalls());
+        assertEquals(1L, HookPerfStats.TRANSPORT_CALL.getWorkCalls());
+        assertEquals(10_000L, HookPerfStats.TRANSPORT_CALL.getTotalNs());
+        assertEquals(8_500L, HookPerfStats.TRANSPORT_CALL.getMaxNs());
+
+        String report = HookPerfStats.formatReportForWindow(10_000L, 12L);
+        assertTrue(report.contains("Transport.call"));
+        assertTrue(report.contains("总Hook调用=3"));
+        assertTrue(report.contains("纯Hook总耗时=0.010ms"));
+
+        HookPerfStats.resetAll();
+        assertEquals(0L, HookPerfStats.TRANSPORT_CALL.getCalls());
+        assertEquals(0L, HookPerfStats.TRANSPORT_CALL.getTotalNs());
     }
 
     private static final class FakeHookHandle implements XposedInterface.HookHandle {

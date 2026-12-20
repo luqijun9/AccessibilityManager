@@ -7,6 +7,8 @@ import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
 import android.database.ContentObserver;
 import android.net.Uri;
 import android.os.Build;
@@ -80,6 +82,10 @@ public class AutoRepairEntry extends XposedModule {
             "com.android.server.wm.ActivityTaskManagerService";
     static final String MANAGER_PACKAGE = BuildConfig.APPLICATION_ID;
     static final String MANAGER_MAIN_ACTIVITY = "com.accessibilitymanager.MainActivity";
+    /** 当前运行代编译期的 system_server 探针指纹（由 app/build.gradle 对 probe/ 与 META-INF/xposed/ 哈希生成）。 */
+    static final String PROBE_FINGERPRINT = BuildConfig.PROBE_FINGERPRINT;
+    /** AndroidManifest.xml 中写入的新版探针指纹 meta-data 键名，用于 onHotReloading 比对。 */
+    static final String META_PROBE_FINGERPRINT = "com.accessibilitymanager.probe_fingerprint";
     /** 管理器可用性缓存的刷新间隔：拦截热路径只读内存，避免在 ATMS Binder 线程同步查询包状态。 */
     private static final long MANAGER_CHECK_TTL_MS = 60_000L;
     /** ActivityStarter.execute() 的 START_SUCCESS 返回值（ActivityManager.START_SUCCESS 未暴露在公开 SDK）。 */
@@ -281,10 +287,24 @@ public class AutoRepairEntry extends XposedModule {
             EventLogBuffer.log("skipping hot reload in non-system process: " + sProcessName);
             return false;
         }
+        // 1. 解决的真实场景与 LSPosed/ART 行为：开启 autoHotReload=true 时，每次覆盖安装 APK 都会
+        //    把整包 Dex（Debug 包约 10.5MB）以 InMemoryDexClassLoader 映射进 system_server 的
+        //    [anon:dalvik-DEX data]，旧代匿名 Dex 难以卸载导致内存随热重载次数持续累加。
+        // 2. 前置假设与判断边界：通过 PackageManager 读取刚安装完成的新 APK meta-data 指纹，
+        //    并与当前运行代的 BuildConfig.PROBE_FINGERPRINT 比对；若完全一致说明本次未改动任何
+        //    probe/ 或 META-INF/xposed/ 代码，直接返回 false 跳过热重载、保留当前全部运行态。
+        // 3. 兜底补偿策略：若指纹读取失败/为空或不一致，一律放行热重载，绝不漏掉 system_server 逻辑更新。
+        String installedFingerprint = readInstalledProbeFingerprint();
+        if (!RepairPolicy.shouldHotReloadForFingerprint(PROBE_FINGERPRINT, installedFingerprint)) {
+            EventLogBuffer.log("[配置] 跳过热重载：system_server 探针指纹未变更 (fp="
+                    + PROBE_FINGERPRINT + ")");
+            return false;
+        }
         EventLogBuffer.log("onHotReloading in "
                 + (sProcessName != null ? sProcessName : "system_server")
                 + " (connections=" + AmsInspector.connectionCount()
-                + ", hotReloadCount=" + sHotReloadCount + ")");
+                + ", hotReloadCount=" + sHotReloadCount
+                + ", fp=" + PROBE_FINGERPRINT + " -> " + installedFingerprint + ")");
 
         // 1. 先刷新事件缓冲并停止旧代线程与系统监听器，确保快照时不存在并发写入
         EventLogBuffer.flushEventsNow();
@@ -386,6 +406,25 @@ public class AutoRepairEntry extends XposedModule {
             }
         }
         return unhooked;
+    }
+
+    private static String readInstalledProbeFingerprint() {
+        Context ctx = ModuleConfigStore.getContextOrSystem();
+        if (ctx == null) {
+            return null;
+        }
+        try {
+            ApplicationInfo appInfo = ctx.getPackageManager()
+                    .getApplicationInfo(MANAGER_PACKAGE, PackageManager.GET_META_DATA);
+            if (appInfo == null || appInfo.metaData == null) {
+                return null;
+            }
+            Object raw = appInfo.metaData.get(META_PROBE_FINGERPRINT);
+            return raw == null ? null : String.valueOf(raw).trim();
+        } catch (Throwable t) {
+            EventLogBuffer.log("readInstalledProbeFingerprint failed: " + t);
+            return null;
+        }
     }
 
     private static String joinStrings(List<String> items) {
@@ -593,7 +632,9 @@ public class AutoRepairEntry extends XposedModule {
                         .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                         .intercept(chain -> {
                             Object result = chain.proceed();
+                            long t0 = System.nanoTime();
                             postEvent(true, chain.getThisObject());
+                            HookPerfStats.CONN_BINDER_DIED.record(System.nanoTime() - t0, true);
                             return result;
                         });
                 sMountedHookIds.add(HOOK_ID_BINDER_DIED);
@@ -608,7 +649,9 @@ public class AutoRepairEntry extends XposedModule {
                         .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                         .intercept(chain -> {
                             Object result = chain.proceed();
+                            long t0 = System.nanoTime();
                             postEvent(false, chain.getThisObject());
+                            HookPerfStats.CONN_INIT_SERVICE.record(System.nanoTime() - t0, true);
                             return result;
                         });
                 sMountedHookIds.add(HOOK_ID_INIT_SERVICE);
@@ -623,17 +666,21 @@ public class AutoRepairEntry extends XposedModule {
                         .setId(HOOK_ID_BIND_LOCKED)
                         .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                         .intercept(chain -> {
+                            long t0 = System.nanoTime();
                             Object conn = chain.getThisObject();
                             AmsInspector.recordUserStatePassive(conn);
                             AmsInspector.markConnectionBinding(conn);
+                            boolean logged = false;
                             if (ModuleConfigStore.isDebugCacheEnabled()) {
                                 ComponentName cn = AmsInspector.getComponentName(conn);
                                 if (cn != null && ModuleConfigStore.isManagedCached(cn)) {
+                                    logged = true;
                                     EventLogBuffer.event("监听", "AMS发起绑定: "
                                             + cn.flattenToShortString()
                                             + " conn=" + AmsInspector.connId(conn));
                                 }
                             }
+                            HookPerfStats.CONN_BIND_LOCKED.record(System.nanoTime() - t0, logged);
                             return chain.proceed();
                         });
                 sMountedHookIds.add(HOOK_ID_BIND_LOCKED);
@@ -645,17 +692,21 @@ public class AutoRepairEntry extends XposedModule {
                         .setId(HOOK_ID_UNBIND_LOCKED)
                         .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                         .intercept(chain -> {
+                            long t0 = System.nanoTime();
                             Object conn = chain.getThisObject();
                             AmsInspector.recordUserStatePassive(conn);
                             AmsInspector.markConnectionUnbound(conn);
+                            boolean logged = false;
                             if (ModuleConfigStore.isDebugCacheEnabled()) {
                                 ComponentName cn = AmsInspector.getComponentName(conn);
                                 if (cn != null && ModuleConfigStore.isManagedCached(cn)) {
+                                    logged = true;
                                     EventLogBuffer.event("监听", "AMS发起解绑: "
                                             + cn.flattenToShortString()
                                             + " conn=" + AmsInspector.connId(conn));
                                 }
                             }
+                            HookPerfStats.CONN_UNBIND_LOCKED.record(System.nanoTime() - t0, logged);
                             return chain.proceed();
                         });
                 sMountedHookIds.add(HOOK_ID_UNBIND_LOCKED);
@@ -703,11 +754,15 @@ public class AutoRepairEntry extends XposedModule {
                         .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                         .intercept(chain -> {
                             Object res = chain.proceed();
+                            long t0 = System.nanoTime();
                             if (!ModuleConfigStore.isDebugCacheEnabled()) {
+                                HookPerfStats.KEY_ON_KEY_EVENT.record(System.nanoTime() - t0, false);
                                 return res;
                             }
+                            boolean worked = false;
                             try {
                                 if (Boolean.TRUE.equals(res)) {
+                                    worked = true;
                                     Object conn = chain.getThisObject();
                                     List<Object> args = chain.getArgs();
                                     KeyEvent ev = args != null && !args.isEmpty()
@@ -729,6 +784,7 @@ public class AutoRepairEntry extends XposedModule {
                                 }
                             } catch (Throwable ignored) {
                             }
+                            HookPerfStats.KEY_ON_KEY_EVENT.record(System.nanoTime() - t0, worked);
                             return res;
                         });
                 sMountedHookIds.add(HOOK_ID_ON_KEY_EVENT);
@@ -746,7 +802,10 @@ public class AutoRepairEntry extends XposedModule {
                         .setId(HOOK_ID_KEY_RESULT)
                         .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                         .intercept(chain -> {
+                            long t0 = System.nanoTime();
+                            boolean worked = false;
                             if (ModuleConfigStore.isDebugCacheEnabled()) {
+                                worked = true;
                                 try {
                                     Object conn = chain.getThisObject();
                                     List<Object> args = chain.getArgs();
@@ -764,6 +823,7 @@ public class AutoRepairEntry extends XposedModule {
                                 } catch (Throwable ignored) {
                                 }
                             }
+                            HookPerfStats.KEY_SET_RESULT.record(System.nanoTime() - t0, worked);
                             return chain.proceed();
                         });
                 sMountedHookIds.add(HOOK_ID_KEY_RESULT);
@@ -782,12 +842,15 @@ public class AutoRepairEntry extends XposedModule {
                         .setId(HOOK_ID_KEY_TIMEOUT)
                         .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                         .intercept(chain -> {
+                            long t0 = System.nanoTime();
+                            boolean worked = false;
                             if (ModuleConfigStore.isDebugCacheEnabled()) {
                                 try {
                                     List<Object> args = chain.getArgs();
                                     Object msgObj = args != null && !args.isEmpty()
                                             ? args.get(0) : null;
                                     if (msgObj instanceof Message && ((Message) msgObj).what == 1) {
+                                        worked = true;
                                         Object dispatcher = chain.getThisObject();
                                         Object mapObj = AmsInspector.getFieldValue(
                                                 dispatcher, "mPendingEventsMap");
@@ -817,6 +880,7 @@ public class AutoRepairEntry extends XposedModule {
                                 } catch (Throwable ignored) {
                                 }
                             }
+                            HookPerfStats.KEY_TIMEOUT.record(System.nanoTime() - t0, worked);
                             return chain.proceed();
                         });
                 sMountedHookIds.add(HOOK_ID_KEY_TIMEOUT);
@@ -934,6 +998,8 @@ public class AutoRepairEntry extends XposedModule {
                     .setId(HOOK_ID_REDIRECT_SETTINGS + "_execute")
                     .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                     .intercept(chain -> {
+                        long t0 = System.nanoTime();
+                        boolean intercepted = false;
                         try {
                             Object starterObj = chain.getThisObject();
                             Object request = readStarterRequest(starterObj);
@@ -941,11 +1007,16 @@ public class AutoRepairEntry extends XposedModule {
                             if (intentObj instanceof Intent
                                     && interceptAccessibilitySettingsFromSystem(
                                             (Intent) intentObj, request, "execute")) {
-                                // 吞掉原始跳转：返回成功码，由 system_server 异步启动管理器
-                                return ACTIVITY_START_SUCCESS;
+                                intercepted = true;
                             }
                         } catch (Throwable ignored) {
                             // 读取失败时保持原始跳转，绝不影响正常 Activity 启动
+                        }
+                        HookPerfStats.ACTIVITY_STARTER_EXECUTE.record(
+                                System.nanoTime() - t0, intercepted);
+                        if (intercepted) {
+                            // 吞掉原始跳转：返回成功码，由 system_server 异步启动管理器
+                            return ACTIVITY_START_SUCCESS;
                         }
                         return chain.proceed();
                     });
@@ -2021,6 +2092,12 @@ public class AutoRepairEntry extends XposedModule {
         }
         if ("dump_info".equals(body)) {
             EventLogBuffer.writeModuleDump(receiver);
+            notifyCommandAck();
+            return;
+        }
+        if ("reset_perf".equals(body)) {
+            HookPerfStats.resetAll();
+            EventLogBuffer.log("[性能] Hook 开销观测计数已清零");
             notifyCommandAck();
             return;
         }

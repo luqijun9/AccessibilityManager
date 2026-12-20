@@ -27,6 +27,9 @@
         android:icon="@mipmap/icon"
         android:label="无障碍管理器"
         android:theme="@style/AppTheme">
+        <meta-data
+            android:name="com.accessibilitymanager.probe_fingerprint"
+            android:value="${probeFingerprint}" />
         <activity
             android:name=".MainActivity"
             android:configChanges="keyboardHidden|smallestScreenSize|fontScale|screenSize"

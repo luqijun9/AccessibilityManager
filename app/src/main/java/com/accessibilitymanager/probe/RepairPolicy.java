@@ -1177,7 +1177,8 @@ public final class RepairPolicy {
         if ("one_key_pause".equals(body)
                 || "one_key_resume".equals(body)
                 || "dump_info".equals(body)
-                || "scan".equals(body)) {
+                || "scan".equals(body)
+                || "reset_perf".equals(body)) {
             return body;
         }
         if (body.startsWith("enable:") || body.startsWith("disable:")) {
@@ -1188,6 +1189,33 @@ public final class RepairPolicy {
             }
         }
         return null;
+    }
+
+    /**
+     * 判断本次模块更新是否需要执行 LSPosed {@code system_server} 热重载。
+     *
+     * <p>1. 解决的真实场景与 LSPosed/ART 行为：开启 {@code autoHotReload=true} 后，每次覆盖安装 APK
+     *    都会触发 {@code onHotReloading} 并由 LSPosed 用 {@code InMemoryDexClassLoader} 重新映射整包 Dex
+     *    （Debug 包约 10.5MB）进 {@code system_server} 的 {@code [anon:dalvik-DEX data]}；旧代匿名 Dex
+     *    在热重载后难以释放，实测连续安装会累加数十至上百 MB 内存/SwapPss。若本次仅修改了 App UI / Activity /
+     *    资源，未修改 {@code probe/} 及 {@code META-INF/xposed/}，完全没有必要重载 {@code system_server}。
+     * <p>2. 前置假设与判断边界：{@code runningFingerprint} 为当前运行代编译期写入的 {@code BuildConfig.PROBE_FINGERPRINT}，
+     *    {@code installedFingerprint} 为新安装 APK 的 {@code AndroidManifest} meta-data；
+     *    仅当二者去空白后均非空且完全相等时，才判定为“未改动 system_server 逻辑”并返回 {@code false} 跳过热重载。
+     * <p>3. 兜底补偿策略：任一指纹为空、读取失败（例如旧版首次升级或 PackageManager 暂不可用）或指纹不一致时，
+     *    一律保守返回 {@code true} 放行热重载，绝不漏掉真正的 {@code system_server} 代码更新。
+     */
+    static boolean shouldHotReloadForFingerprint(String runningFingerprint,
+            String installedFingerprint) {
+        if (runningFingerprint == null || installedFingerprint == null) {
+            return true;
+        }
+        String running = runningFingerprint.trim();
+        String installed = installedFingerprint.trim();
+        if (running.isEmpty() || installed.isEmpty()) {
+            return true;
+        }
+        return !running.equals(installed);
     }
 }
 
