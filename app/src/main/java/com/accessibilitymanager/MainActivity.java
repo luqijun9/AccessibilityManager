@@ -2298,8 +2298,8 @@ public class MainActivity extends Activity {
                         Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, newSv.toString());
             }
 
-            // 如果保活列表为空，停止保活服务
-            if (resultDaemon.isEmpty()) {
+            // 仅在既无保活锁定又无按应用局部关闭需求时才停止守护服务
+            if (!AppDisableRuleStore.shouldDaemonStayAlive(sp)) {
                 stopService(new Intent(MainActivity.this, daemonService.class));
             } else {
                 // 否则刷新保活服务
@@ -3173,8 +3173,8 @@ public class MainActivity extends Activity {
             stopService(new Intent(this, daemonService.class));
             return;
         }
-        if (daemon.isEmpty()) {
-            Log.d("AM_DIAG", "[MainActivity] daemon为空，跳过启动保活服务");
+        if (!AppDisableRuleStore.shouldDaemonStayAlive(prefs)) {
+            Log.d("AM_DIAG", "[MainActivity] 无保活锁定且未开启局部关闭，跳过启动保活服务");
             return;
         }
         if (checkPermission()) return;

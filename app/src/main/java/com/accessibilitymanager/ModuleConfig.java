@@ -788,11 +788,10 @@ public final class ModuleConfig {
 
     private static String buildManaged(String daemon, String whitelist,
             boolean globalWhitelist) {
+        // 按应用局部关闭仅在普通模式下基于 Shizuku 运行，LSPosed 模式改由系统层防无障碍检测实现；
+        // 因此不再把旧版 whitelist_services 混入模块锁定列表，避免 LSPosed 把白名单服务误当强制保活项。
         Set<String> services = new LinkedHashSet<>();
         addAll(services, daemon);
-        if (globalWhitelist) {
-            addAll(services, whitelist);
-        }
         StringBuilder result = new StringBuilder();
         for (String service : services) {
             if (result.length() > 0) {

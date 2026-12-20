@@ -1,9 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
-    android:orientation="vertical"
     android:background="@drawable/dialog_bg"
+    android:orientation="vertical"
     android:padding="22dp">
 
     <!-- 标题 -->
@@ -11,131 +12,143 @@
         android:id="@+id/dialog_title"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="选择保活工作模式"
+        android:paddingBottom="6dp"
+        android:text="选择工作模式"
         android:textColor="@color/text_primary"
         android:textSize="18sp"
-        android:textStyle="bold"
-        android:paddingBottom="6dp" />
+        android:textStyle="bold" />
 
     <TextView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="请选择无障碍服务的崩溃假死检测与保活修复方式："
+        android:paddingBottom="14dp"
+        android:text="请选择无障碍服务的保活与崩溃修复方式（后续可在设置随时切换）："
         android:textColor="@color/text_secondary"
-        android:textSize="13sp"
-        android:paddingBottom="16dp" />
+        android:textSize="13sp" />
 
-    <View
-        android:layout_width="match_parent"
-        android:layout_height="1dp"
-        android:background="@color/divider"
-        android:layout_marginBottom="16dp" />
-
-    <!-- 模式 1：LSPosed 模块模式 -->
-    <LinearLayout
-        android:id="@+id/card_lsposed"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:orientation="vertical"
-        android:background="@drawable/bg_mode_card"
-        android:clickable="true"
-        android:focusable="true"
-        android:padding="16dp"
-        android:layout_marginBottom="12dp">
-
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:gravity="center_vertical"
-            android:orientation="horizontal">
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="LSPosed 模块模式"
-                android:textColor="@color/text_primary"
-                android:textSize="16sp"
-                android:textStyle="bold" />
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="推荐"
-                android:textColor="@color/bg"
-                android:textSize="11sp"
-                android:textStyle="bold"
-                android:background="@drawable/bg_badge_recommend"
-                android:layout_marginStart="8dp" />
-
-            <View
-                android:layout_width="0dp"
-                android:layout_height="1dp"
-                android:layout_weight="1" />
-
-            <TextView
-                android:id="@+id/tv_lsposed_status"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="已激活"
-                android:textColor="@color/bg"
-                android:textSize="12sp" />
-        </LinearLayout>
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="⚡ 被动实时监听：系统框架直接推送，0 延迟毫秒级修复\n🔋 0 轮询零开销：无需前后台定时轮询唤醒，极度省电\n🛡️ 免特权授权：无需 Root / Shizuku 与安全设置权限\n🔒 防无障碍检测：可对指定应用隐藏无障碍状态"
-            android:textColor="@color/text_secondary"
-            android:textSize="12sp"
-            android:lineSpacingExtra="3dp"
-            android:layout_marginTop="8dp" />
-    </LinearLayout>
-
-    <!-- 模式 2：普通检测模式 -->
-    <LinearLayout
+    <!-- 模式 1（上方）：普通检测模式 -->
+    <com.google.android.material.card.MaterialCardView
         android:id="@+id/card_normal"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:orientation="vertical"
-        android:background="@drawable/bg_mode_card"
+        android:layout_marginBottom="10dp"
         android:clickable="true"
         android:focusable="true"
-        android:padding="16dp"
-        android:layout_marginBottom="16dp">
+        android:foreground="?attr/selectableItemBackground"
+        app:cardBackgroundColor="?attr/colorSurfaceContainerHigh"
+        app:cardCornerRadius="14dp"
+        app:cardElevation="0dp"
+        app:strokeWidth="0dp">
 
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:gravity="center_vertical"
-            android:orientation="horizontal">
+            android:orientation="vertical"
+            android:padding="15dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="普通检测模式"
+                    android:textColor="@color/text_primary"
+                    android:textSize="15.5sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="8dp"
+                    android:background="@drawable/bg_badge_recommend"
+                    android:text="免框架"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="11sp" />
+            </LinearLayout>
 
             <TextView
-                android:layout_width="wrap_content"
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="普通检测模式 (应用层)"
-                android:textColor="@color/text_primary"
-                android:textSize="16sp"
-                android:textStyle="bold" />
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="经典"
+                android:layout_marginTop="7dp"
+                android:lineSpacingExtra="3dp"
+                android:text="• 无需 Xposed 框架，通过 Shizuku / Root / ADB 授权即可使用\n• 支持 Shizuku 按应用局部关闭全部无障碍与 DUMP 崩溃检测"
                 android:textColor="@color/text_secondary"
-                android:textSize="11sp"
-                android:background="@drawable/bg_badge_recommend"
-                android:layout_marginStart="8dp" />
+                android:textSize="12sp" />
         </LinearLayout>
+    </com.google.android.material.card.MaterialCardView>
 
-        <TextView
+    <!-- 模式 2（下方）：LSPosed 模块模式 -->
+    <com.google.android.material.card.MaterialCardView
+        android:id="@+id/card_lsposed"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginBottom="14dp"
+        android:clickable="true"
+        android:focusable="true"
+        android:foreground="?attr/selectableItemBackground"
+        app:cardBackgroundColor="?attr/colorSurfaceContainerHigh"
+        app:cardCornerRadius="14dp"
+        app:cardElevation="0dp"
+        app:strokeWidth="0dp">
+
+        <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="⏱️ 主动定时轮询：通过 dumpsys 与定时唤醒检测服务假死\n🔑 需要系统特权：需通过 Shizuku、Root 或电脑 ADB 授权"
-            android:textColor="@color/text_secondary"
-            android:textSize="12sp"
-            android:lineSpacingExtra="3dp"
-            android:layout_marginTop="8dp" />
-    </LinearLayout>
+            android:orientation="vertical"
+            android:padding="15dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="LSPosed 模块模式"
+                    android:textColor="@color/text_primary"
+                    android:textSize="15.5sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="8dp"
+                    android:background="@drawable/bg_badge_recommend"
+                    android:text="推荐"
+                    android:textColor="?attr/colorPrimary"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+
+                <View
+                    android:layout_width="0dp"
+                    android:layout_height="1dp"
+                    android:layout_weight="1" />
+
+                <TextView
+                    android:id="@+id/tv_lsposed_status"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="已激活"
+                    android:textColor="?attr/colorPrimary"
+                    android:textSize="12sp" />
+            </LinearLayout>
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="7dp"
+                android:lineSpacingExtra="3dp"
+                android:text="• 系统底层实时接管，0 轮询零开销，免 Shizuku 与写权限\n• 支持系统层防无障碍检测（隐身不关服务）与一键暂停恢复"
+                android:textColor="@color/text_secondary"
+                android:textSize="12sp" />
+        </LinearLayout>
+    </com.google.android.material.card.MaterialCardView>
 
     <!-- 底部按钮 -->
     <LinearLayout

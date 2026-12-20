@@ -1,123 +1,153 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
-    android:orientation="vertical"
     android:background="@drawable/dialog_bg"
-    android:padding="24dp">
+    android:orientation="vertical"
+    android:padding="22dp">
 
-    <!-- 标题 -->
     <TextView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="开启局部关闭功能"
+        android:paddingBottom="12dp"
+        android:text="开启按应用局部关闭"
         android:textColor="@color/text_primary"
         android:textSize="18sp"
-        android:textStyle="bold"
-        android:paddingBottom="16dp" />
+        android:textStyle="bold" />
 
     <View
         android:layout_width="match_parent"
         android:layout_height="1dp"
         android:background="@color/divider" />
 
-    <!-- 消息内容 -->
     <TextView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="「局部关闭」可在配置的白名单应用内强制「关闭」指定服务（即使已开启保活），主要用于解决部分应用界面异常、游戏掉帧、遭遇无障碍检测等问题，并减少耗电。"
-        android:textColor="@color/text_primary"
-        android:textSize="14sp"
         android:lineSpacingExtra="4dp"
-        android:paddingTop="16dp"
-        android:paddingBottom="12dp" />
+        android:paddingTop="14dp"
+        android:paddingBottom="10dp"
+        android:text="进入指定应用时自动关闭无障碍服务（默认彻底清空全部无障碍），离开应用后自动恢复。此功能已完全脱离本管理器自身无障碍，必须依赖 Shizuku 监听前台应用。"
+        android:textColor="@color/text_primary"
+        android:textSize="13.5sp" />
 
     <TextView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="使用须知"
-        android:textColor="@color/text_primary"
-        android:textSize="14sp"
-        android:textStyle="bold"
-        android:paddingBottom="4dp" />
+        android:lineSpacingExtra="3dp"
+        android:paddingBottom="14dp"
+        android:text="• 每个应用默认「关闭全部无障碍」，点按应用可改为「仅关闭指定服务」。\n• 需保持管理器和 Shizuku 持续运行，避免离开应用后无法恢复服务。\n• 切换瞬间可能带来轻微触摸波动，建议按需勾选银行/游戏等应用。"
+        android:textColor="@color/text_secondary"
+        android:textSize="12.5sp" />
 
-    <TextView
+    <!-- 条件 1：Shizuku 前台监测（强依赖） -->
+    <com.google.android.material.card.MaterialCardView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="• 切换服务可能会造成短暂的触摸卡顿，请自行测试后再编辑白名单。\n• 必须确保本管理器持续在后台运行，否则可能被系统结束进程，导致离开白名单应用后原服务无法重启恢复。\n• 配置了局部关闭的服务，默认在打开无障碍管理器或处于无障碍管理器界面时会保持开启状态。"
-        android:textColor="@color/text_primary"
-        android:textSize="13sp"
-        android:lineSpacingExtra="4dp"
-        android:paddingBottom="12dp" />
-
-    <TextView
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:text="使用条件"
-        android:textColor="@color/text_primary"
-        android:textSize="14sp"
-        android:textStyle="bold"
-        android:paddingBottom="4dp" />
-
-    <TextView
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:text="由于需要检测应用的前台切换状态，此功能必须依赖本管理器自身的无障碍服务。"
-        android:textColor="@color/text_primary"
-        android:textSize="13sp"
-        android:lineSpacingExtra="4dp"
-        android:paddingBottom="16dp" />
-
-    <!-- 权限检查项 -->
-    <LinearLayout
-        android:id="@+id/permission_layout"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:gravity="center_vertical"
-        android:background="?android:attr/selectableItemBackground"
-        android:clickable="true"
-        android:focusable="true"
-        android:paddingTop="12dp"
-        android:paddingBottom="12dp"
-        android:paddingLeft="12dp"
-        android:paddingRight="12dp"
-        android:layout_marginBottom="16dp"
-        android:orientation="horizontal">
+        android:layout_marginBottom="10dp"
+        app:cardBackgroundColor="?attr/colorSurfaceContainerHigh"
+        app:cardCornerRadius="12dp"
+        app:cardElevation="0dp"
+        app:strokeWidth="0dp">
 
         <LinearLayout
-            android:layout_width="0dp"
-            android:layout_weight="1"
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:orientation="vertical">
-            <TextView
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:padding="12dp">
+
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:orientation="vertical"
+                android:paddingEnd="8dp">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Shizuku 授权（必须 · Android 10+）"
+                    android:textColor="@color/text_primary"
+                    android:textSize="14sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/shizuku_status_text"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:textColor="#F44336"
+                    android:textSize="12.5sp" />
+            </LinearLayout>
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btn_grant_shizuku"
+                style="@style/Widget.Material3.Button.TonalButton"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="无障碍服务权限"
-                android:textColor="@color/text_primary"
-                android:textSize="15sp" />
-            <TextView
-                android:id="@+id/permission_status_text"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="未开启 ❌"
-                android:textColor="#F44336"
-                android:textSize="13sp"
-                android:layout_marginTop="2dp" />
+                android:minWidth="0dp"
+                android:paddingStart="14dp"
+                android:paddingEnd="14dp"
+                android:text="授权"
+                android:textSize="12.5sp" />
         </LinearLayout>
+    </com.google.android.material.card.MaterialCardView>
 
-        <com.google.android.material.button.MaterialButton
-            android:id="@+id/btn_go_settings"
-            style="@style/Widget.Material3.Button.TonalButton"
-            android:layout_width="wrap_content"
+    <!-- 条件 2：安全设置写入权限 -->
+    <com.google.android.material.card.MaterialCardView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginBottom="16dp"
+        app:cardBackgroundColor="?attr/colorSurfaceContainerHigh"
+        app:cardCornerRadius="12dp"
+        app:cardElevation="0dp"
+        app:strokeWidth="0dp">
+
+        <LinearLayout
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:minWidth="0dp"
-            android:paddingLeft="16dp"
-            android:paddingRight="16dp"
-            android:text="开启"
-            android:textSize="13sp" />
-    </LinearLayout>
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:padding="12dp">
 
-    <!-- 按钮区域 -->
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:orientation="vertical"
+                android:paddingEnd="8dp">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="安全设置写入权限"
+                    android:textColor="@color/text_primary"
+                    android:textSize="14sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/secure_status_text"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:textColor="#F44336"
+                    android:textSize="12.5sp" />
+            </LinearLayout>
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btn_grant_secure"
+                style="@style/Widget.Material3.Button.TonalButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:minWidth="0dp"
+                android:paddingStart="14dp"
+                android:paddingEnd="14dp"
+                android:text="一键授予"
+                android:textSize="12.5sp" />
+        </LinearLayout>
+    </com.google.android.material.card.MaterialCardView>
+
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
@@ -133,11 +163,10 @@
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/btn_continue"
-            style="@style/Widget.Material3.Button.TextButton"
+            style="@style/Widget.Material3.Button"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginLeft="8dp"
-            android:text="继续" />
+            android:layout_marginStart="8dp"
+            android:text="开启" />
     </LinearLayout>
-
 </LinearLayout>

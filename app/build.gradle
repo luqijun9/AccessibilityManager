@@ -86,6 +86,7 @@ dependencies {
     implementation "dev.rikka.shizuku:provider:13.1.0"
     implementation "androidx.core:core:1.12.0"
     implementation 'com.belerweb:pinyin4j:2.5.1'
+    compileOnly project(':hidden_api')
     compileOnly 'io.github.libxposed:api:102.0.0'
 
     testImplementation 'io.github.libxposed:api:102.0.0'

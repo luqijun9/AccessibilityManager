@@ -2,54 +2,31 @@
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
-    android:layout_height="match_parent"
+    android:layout_height="wrap_content"
     android:orientation="vertical"
-    android:paddingTop="0dp">
+    android:paddingTop="8dp">
 
     <TextView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginStart="24dp"
-        android:layout_marginEnd="24dp"
-        android:text="注意:勾选输入法会在打开指定键盘时关闭"
-        android:textColor="?android:attr/textColorSecondary"
-        android:textSize="12sp" />
-
-    <RadioGroup
-        android:id="@+id/radio_group_batch_mode"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:orientation="horizontal"
-        android:layout_marginStart="24dp"
-        android:layout_marginEnd="24dp"
-        android:layout_marginTop="8dp"
+        android:layout_marginStart="20dp"
+        android:layout_marginEnd="20dp"
         android:layout_marginBottom="8dp"
-        android:visibility="gone">
-        <RadioButton
-            android:id="@+id/radio_append"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="追加模式"
-            android:checked="true" />
-        <RadioButton
-            android:id="@+id/radio_overwrite"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="16dp"
-            android:text="覆盖模式" />
-    </RadioGroup>
+        android:text="新勾选的应用默认「关闭全部无障碍」；保存后可在列表中点击单个应用改为「仅关闭指定服务」。"
+        android:textColor="@color/text_secondary"
+        android:textSize="12sp" />
 
     <com.google.android.material.textfield.TextInputLayout
         android:id="@+id/layout_search_app"
+        style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginStart="16dp"
         android:layout_marginEnd="16dp"
-        android:layout_marginBottom="8dp"
-        android:hint="搜索应用"
-        app:startIconDrawable="@drawable/ic_search"
+        android:layout_marginBottom="6dp"
+        android:hint="搜索应用名 / 包名 / 拼音"
         app:endIconMode="clear_text"
-        style="@style/Widget.Material3.TextInputLayout.OutlinedBox">
+        app:startIconDrawable="@drawable/ic_search">
 
         <com.google.android.material.textfield.TextInputEditText
             android:id="@+id/edit_search_app"
@@ -59,37 +36,54 @@
             android:maxLines="1" />
     </com.google.android.material.textfield.TextInputLayout>
 
-    <ListView
-        android:id="@+id/list_apps"
-        android:layout_width="match_parent"
-        android:layout_height="0dp"
-        android:layout_weight="1"
-        android:divider="@null"
-        android:scrollbars="vertical" />
-
-    <View
-        android:layout_width="match_parent"
-        android:layout_height="1dp"
-        android:background="?attr/colorControlHighlight" />
-
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
+        android:gravity="center_vertical"
         android:orientation="horizontal"
-        android:paddingTop="8dp"
-        android:paddingStart="8dp"
-        android:paddingEnd="8dp"
-        android:paddingBottom="0dp"
-        android:gravity="center_vertical">
+        android:paddingStart="16dp"
+        android:paddingEnd="16dp"
+        android:paddingBottom="4dp">
 
-        <CheckedTextView
-            android:id="@+id/check_select_all"
-            android:layout_width="match_parent"
+        <CheckBox
+            android:id="@+id/check_show_system_apps"
+            android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="全选"
-            android:checkMark="?android:attr/listChoiceIndicatorMultiple"
-            android:gravity="end|center_vertical"
-            android:textColor="@color/text_primary"
-            android:textSize="16sp" />
+            android:text="显示系统应用"
+            android:textColor="@color/text_secondary"
+            android:textSize="13sp" />
+
+        <View
+            android:layout_width="0dp"
+            android:layout_height="1dp"
+            android:layout_weight="1" />
+
+        <TextView
+            android:id="@+id/tv_selected_count"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="已选 0 个"
+            android:textColor="?attr/colorPrimary"
+            android:textSize="13sp"
+            android:textStyle="bold" />
     </LinearLayout>
+
+    <FrameLayout
+        android:layout_width="match_parent"
+        android:layout_height="360dp">
+
+        <ProgressBar
+            android:id="@+id/progress_apps"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center" />
+
+        <ListView
+            android:id="@+id/list_apps"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:divider="@null"
+            android:scrollbars="vertical"
+            android:visibility="gone" />
+    </FrameLayout>
 </LinearLayout>

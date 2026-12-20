@@ -49,9 +49,9 @@ public class StartReceiver extends BroadcastReceiver {
                 Log.d("AM_DIAG", "[StartReceiver] LSPosed 模式，跳过普通保活服务");
                 return;
             }
-            // daemon 为空时无需启动保活服务，避免 startForegroundService 后 onCreate
-            // 中因 daemon 为空而 stopSelf() 导致 ForegroundServiceDidNotStartInTimeException
-            if (sp.getString("daemon", "").length() == 0) return;
+            // 既没有锁定保活服务、也没有开启按应用局部关闭或待恢复快照时无需启动前台服务，
+            // 避免 startForegroundService 后 onCreate 直接 stopSelf() 引发前台服务超时异常。
+            if (!AppDisableRuleStore.shouldDaemonStayAlive(sp)) return;
 
             Intent i = new Intent(context, daemonService.class);
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)

@@ -55,6 +55,8 @@ public class SettingsActivity extends AppCompatActivity {
     private MaterialSwitch switchAutoUpdate;
     private MaterialSwitch switchPauseInPowerSave, switchHideA11y;
     private View modeCardLsposed, modeCardNormal, lsposedFeaturesSectionContainer;
+    private android.widget.RadioButton modeNormalRadio, modeLsposedRadio;
+    private TextView modeNormalTitle, modeNormalDesc, modeLsposedTitle;
     private View pauseInPowerSaveRow, crashFixRow, crashFixFixmodeDivider, fixmodeRow, crashFixSectionContainer;
     private View hideA11yRow, hideA11yAppsLayout, hideA11yAppsBtn,
             hideA11ySelfTestLayout, hideA11ySelfTestBtn;
@@ -294,6 +296,11 @@ public class SettingsActivity extends AppCompatActivity {
         ignoreSystemDesc = findViewById(R.id.ignore_system_desc);
         modeCardLsposed = findViewById(R.id.mode_card_lsposed);
         modeCardNormal = findViewById(R.id.mode_card_normal);
+        modeNormalRadio = findViewById(R.id.mode_normal_radio);
+        modeLsposedRadio = findViewById(R.id.mode_lsposed_radio);
+        modeNormalTitle = findViewById(R.id.mode_normal_title);
+        modeNormalDesc = findViewById(R.id.mode_normal_desc);
+        modeLsposedTitle = findViewById(R.id.mode_lsposed_title);
         modeLsposedSelected = findViewById(R.id.mode_lsposed_selected);
         modeNormalSelected = findViewById(R.id.mode_normal_selected);
         lsposedModuleBadge = findViewById(R.id.lsposed_module_badge);
@@ -1227,8 +1234,8 @@ public class SettingsActivity extends AppCompatActivity {
             }
             ModuleConfig.setEnabled(this, false);
             ModuleConfig.drainLogs(this);
-            // 切回普通模式后恢复应用层前台保活服务；若没有锁定服务则不启动。
-            if (!sp.getString("daemon", "").isEmpty()) {
+            // 切回普通模式后恢复应用层前台保活服务（锁定保活或按应用局部关闭任一启用时均需拉起）
+            if (AppDisableRuleStore.shouldDaemonStayAlive(sp)) {
                 try {
                     Intent daemonIntent = new Intent(this, daemonService.class);
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -1269,32 +1276,60 @@ public class SettingsActivity extends AppCompatActivity {
         getTheme().resolveAttribute(com.google.android.material.R.attr.colorPrimary, primaryTv, true);
         int colorPrimary = primaryTv.data;
 
+        android.util.TypedValue onPrimaryContainerTv = new android.util.TypedValue();
+        boolean hasOnPrimaryContainer = getTheme().resolveAttribute(
+                com.google.android.material.R.attr.colorOnPrimaryContainer, onPrimaryContainerTv, true);
+        int colorSelectedTitle = hasOnPrimaryContainer
+                ? onPrimaryContainerTv.data : getResources().getColor(R.color.text_primary);
+        int colorSelectedDesc = hasOnPrimaryContainer
+                ? Color.argb(196, Color.red(onPrimaryContainerTv.data),
+                        Color.green(onPrimaryContainerTv.data), Color.blue(onPrimaryContainerTv.data))
+                : getResources().getColor(R.color.text_secondary);
+        int colorNormalTitle = getResources().getColor(R.color.text_primary);
+        int colorNormalDesc = getResources().getColor(R.color.text_secondary);
+
         if (lsposedModuleBadge != null) {
             if (loaded) {
                 lsposedModuleBadge.setText("● 模块已激活");
                 lsposedModuleBadge.setTextColor(colorPrimary);
             } else {
                 lsposedModuleBadge.setText("○ 模块未激活");
-                lsposedModuleBadge.setTextColor(getResources().getColor(R.color.text_secondary));
+                lsposedModuleBadge.setTextColor(colorNormalDesc);
             }
-        }
-        if (modeCardLsposed != null) {
-            modeCardLsposed.setBackgroundResource(
-                    mode ? R.drawable.bg_mode_card_selected : R.drawable.bg_mode_card);
         }
         if (modeCardNormal != null) {
             modeCardNormal.setBackgroundResource(
                     mode ? R.drawable.bg_mode_card : R.drawable.bg_mode_card_selected);
         }
+        if (modeCardLsposed != null) {
+            modeCardLsposed.setBackgroundResource(
+                    mode ? R.drawable.bg_mode_card_selected : R.drawable.bg_mode_card);
+        }
+        if (modeNormalRadio != null) {
+            modeNormalRadio.setChecked(!mode);
+        }
+        if (modeLsposedRadio != null) {
+            modeLsposedRadio.setChecked(mode);
+        }
+        if (modeNormalTitle != null) {
+            modeNormalTitle.setTextColor(mode ? colorNormalTitle : colorSelectedTitle);
+        }
+        if (modeNormalDesc != null) {
+            modeNormalDesc.setTextColor(mode ? colorNormalDesc : colorSelectedDesc);
+        }
+        if (modeLsposedTitle != null) {
+            modeLsposedTitle.setTextColor(mode ? colorSelectedTitle : colorNormalTitle);
+        }
         if (modeLsposedSelected != null) {
-            modeLsposedSelected.setVisibility(mode ? View.VISIBLE : View.GONE);
-            modeLsposedSelected.setText(loaded ? "✓ 当前使用" : "⚠ 未生效");
-            modeLsposedSelected.setTextColor(loaded ? colorPrimary : Color.parseColor("#D84315"));
+            modeLsposedSelected.setVisibility(mode && !loaded ? View.VISIBLE : View.GONE);
+            modeLsposedSelected.setText("⚠ 未生效");
+            modeLsposedSelected.setTextColor(Color.parseColor("#D84315"));
         }
         if (modeNormalSelected != null) {
-            modeNormalSelected.setVisibility(mode ? View.GONE : View.VISIBLE);
+            modeNormalSelected.setVisibility(View.GONE);
         }
         if (lsposedModuleStatus != null) {
+            lsposedModuleStatus.setTextColor(mode ? colorSelectedDesc : colorNormalDesc);
             if (mode && !loaded) {
                 lsposedModuleStatus.setText("本次开机未检测到模块加载，请在 LSPosed 勾选「系统框架」并重启生效");
             } else if (!mode && !loaded) {
@@ -2650,8 +2685,7 @@ public class SettingsActivity extends AppCompatActivity {
     // ========== 工具方法 ==========
 
     private void startDaemonService() {
-        String daemon = sp.getString("daemon", "");
-        if (daemon.isEmpty())
+        if (!AppDisableRuleStore.shouldDaemonStayAlive(sp))
             return;
         if (checkWriteSecurePermission())
             return;

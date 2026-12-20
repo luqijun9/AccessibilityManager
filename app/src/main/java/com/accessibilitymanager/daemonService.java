@@ -117,6 +117,41 @@ public class daemonService extends Service {
         }
     }
 
+    /**
+     * Shizuku 服务端重新连接时由 {@link App} 回调，自动尝试恢复前台任务栈监听。
+     *
+     * <p>1. 场景：用户重启 Shizuku 或无线调试重新配对后，Binder 重新上线；
+     * 2. 前置条件：仅在非 LSPosed 模式且开启了按应用局部关闭（或存在待恢复快照）时介入；
+     * 3. 兜底策略：若守护服务仍在运行则直接在其串行队列重连监听；若守护服务此前未启动则按需拉起。
+     */
+    public static void notifyShizukuReconnected(Context context) {
+        if (context == null) {
+            return;
+        }
+        SharedPreferences prefs = context.getSharedPreferences("data", 0);
+        if (prefs.getBoolean("lsposed_mode", false)) {
+            return;
+        }
+        final daemonService instance = sInstance;
+        if (instance != null) {
+            instance.daemonExecutor.submit(() -> instance.syncAppDisableMonitorLocked("Shizuku重连"));
+            return;
+        }
+        if (AppDisableRuleStore.shouldDaemonStayAlive(prefs)
+                && ShellUtil.hasWriteSecurePermission(context)) {
+            Intent serviceIntent = new Intent(context, daemonService.class);
+            serviceIntent.putExtra("source", "ShizukuReconnected");
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(serviceIntent);
+                } else {
+                    context.startService(serviceIntent);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     // ── 共享状态：仅在 daemonExecutor 线程中读写 ──
     private String tmpSettingValue;
     private List<String> l = new ArrayList<>();
@@ -134,12 +169,33 @@ public class daemonService extends Service {
     private boolean mFirstCommandAfterCreate = true;
     // LSPosed 模式下主动停止普通模式前台服务时，避免再弹“停止保活”提示
     private boolean mStoppedForLsposed = false;
-    // 标记本次 Settings 变化是由白名单应用切换引起的，ContentObserver 应跳过崩溃检测
-    private boolean mIsWhitelistAppSwitch = false;
+
+    // ── 按应用局部关闭状态（显式快照 + 离开防抖代数，仅在 daemonExecutor 串行修改，volatile 供跨线程安全读） ──
+    private volatile AppDisablePolicy.PauseSnapshot mActivePause;
+    private volatile Map<String, AppDisablePolicy.Rule> mAppDisableRules = java.util.Collections.emptyMap();
+    private Runnable mPendingExitRestoreRunnable;
+    private long mExitRestoreGen = 0L;
 
     // LSPosed 模块模式：日志只提示一次，避免每次服务变化重复刷屏
     private boolean mModuleModeLogged;
-    private SharedPreferences.OnSharedPreferenceChangeListener mForegroundPkgListener;
+
+    private final TaskStackMonitor.Callback mTaskStackCallback = new TaskStackMonitor.Callback() {
+        @Override
+        public void onForegroundChanged(String packageName, boolean fromTaskStackChanged) {
+            daemonExecutor.submit(() -> onForegroundAppChangedLocked(packageName, fromTaskStackChanged));
+        }
+
+        @Override
+        public void onMonitorLost(String reason) {
+            daemonExecutor.submit(() -> {
+                cancelPendingExitRestoreLocked();
+                if (mActivePause != null) {
+                    LogUtil.log(daemonService.this, "[局部关闭] 监测通道失效(" + reason + ")，立即执行安全恢复");
+                    executeExitRestoreLocked("监测失效兜底(" + reason + ")", true);
+                }
+            });
+        }
+    };
 
     // ── 解锁检测重复触发追踪（仅在 crashCheckExecutor 线程读写）──
     private long mLastUnlockBroadcastTime = 0;
@@ -283,16 +339,15 @@ public class daemonService extends Service {
             doDaemon(currentSetting);
         }
 
-        // 白名单应用切换引起的 Settings 变化，跳过崩溃检测
-        if (mIsWhitelistAppSwitch) {
-            mIsWhitelistAppSwitch = false;
-            return;
-        }
-
         if (mIsFixing && System.currentTimeMillis() - mLastFixStartTime <= 5000) {
             return; // 修复中，不触发新的崩溃检测
         }
         if (!settingChanged) return;
+
+        // 若处于按应用局部关闭激活态且当前开启列表变动仅涉及被局部暂停的服务，跳过崩溃检测避免误判
+        if (mActivePause != null && isSettingDiffCoveredByPause(oldValue, currentSetting)) {
+            return;
+        }
 
         String systemAppLabel = getSystemAppChangeLabel(oldValue, currentSetting);
         boolean ignoreSystemChange = sp.getBoolean("ignore_system_crash_trigger", true);
@@ -378,16 +433,317 @@ public class daemonService extends Service {
         return slash > 0 ? component.substring(0, slash) : "";
     }
 
-    /** 包是否在 daemon 锁定列表或全局白名单中（包广播只对锁定应用做日志/恢复，避免无关包刷屏）。 */
+    /** 包是否在 daemon 锁定列表中（包广播只对锁定应用做日志/恢复，避免无关包刷屏）。 */
     private boolean isManagedPackage(String pkg) {
         if (pkg == null || pkg.isEmpty()) {
             return false;
         }
         String daemonStr = sp.getString("daemon", "");
-        String whitelistStr = sp.getBoolean("whitelist_global_enable", false)
-                ? sp.getString("whitelist_services", "") : "";
-        return (":" + daemonStr + ":").contains(":" + pkg + "/")
-                || (":" + whitelistStr + ":").contains(":" + pkg + "/");
+        return (":" + daemonStr + ":").contains(":" + pkg + "/");
+    }
+
+    // ════════════════════════════════════════════════════════════════
+    //  按应用局部关闭引擎（Shizuku 前台监听 + 显式快照 + 离开防抖，daemonExecutor 串行）
+    // ════════════════════════════════════════════════════════════════
+
+    /**
+     * 对齐按应用局部关闭的 Shizuku 前台监听状态。
+     *
+     * <p>1. 场景：服务启动、用户修改规则/总开关、或 Shizuku 重连后触发；
+     * 2. 边界：仅非 LSPosed 模式且总开关打开且规则非空时启动 {@link TaskStackMonitor}；
+     *    若 Shizuku 未运行/未授权或开关已关，绝不降级到自身无障碍服务；
+     * 3. 兜底补偿：一旦监听未启用或启动失败且仍持有残留暂停快照（如上次被杀或刚关开关），
+     *    立即恢复快照中的无障碍服务，防止服务永久停留在关闭状态。
+     */
+    private void syncAppDisableMonitorLocked(String reason) {
+        if (sp.getBoolean("lsposed_mode", false)) {
+            cancelPendingExitRestoreLocked();
+            TaskStackMonitor.getInstance().stop();
+            if (mActivePause != null) {
+                executeExitRestoreLocked("切换LSPosed模式恢复", true);
+            }
+            return;
+        }
+        mAppDisableRules = AppDisableRuleStore.loadRules(sp);
+        boolean enabled = AppDisableRuleStore.isEnabled(sp);
+        boolean shouldMonitor = enabled && !mAppDisableRules.isEmpty();
+
+        if (!shouldMonitor) {
+            cancelPendingExitRestoreLocked();
+            TaskStackMonitor.getInstance().stop();
+            if (mActivePause != null) {
+                executeExitRestoreLocked(reason, true);
+            }
+            return;
+        }
+
+        boolean started = TaskStackMonitor.getInstance().start(daemonService.this, mTaskStackCallback);
+        if (!started) {
+            // Shizuku 未就绪：若上次进程被杀前有残留暂停快照，立刻恢复以免服务一直关着
+            if (mActivePause != null) {
+                LogUtil.log(daemonService.this, "[局部关闭] Shizuku 不可用(" + reason + ")，先恢复上次暂停的无障碍服务");
+                executeExitRestoreLocked("Shizuku未就绪兜底", true);
+            }
+            return;
+        }
+
+        // 规则变更或重连后主动拉取一次当前前台包名立即对账（如刚删掉当前应用的规则则立刻恢复）
+        String currentFg = TaskStackMonitor.getInstance().queryCurrentForegroundPackage();
+        if (currentFg != null && !currentFg.isEmpty()) {
+            onForegroundAppChangedLocked(currentFg, false);
+        }
+    }
+
+    /**
+     * 处理 Shizuku 推送的前台应用变更（仅在 {@code daemonExecutor} 串行执行）。
+     *
+     * <p>1. 场景与 OEM 行为：
+     *    - 进入目标应用时 0ms 立即关闭，尽量抢在银行/游戏等应用检测前清空无障碍；
+     *    - 下拉通知栏/权限弹窗等瞬态覆盖层（{@code IGNORE_TRANSIENT}）完全忽略；
+     *    - 离开目标应用时延迟 {@link AppDisablePolicy#EXIT_RESTORE_DEBOUNCE_MS}（350ms）再恢复，
+     *      吸收 ColorOS/HyperOS/OriginOS 冷启动或过渡动画中 {@code onTaskStackChanged} 闪报桌面的抖动；
+     * 2. 前置假设：已授予 {@code WRITE_SECURE_SETTINGS} 权限；
+     * 3. 兜底策略：每次暂停同步持久化快照，待恢复计时器使用递增代数 {@code mExitRestoreGen}，
+     *    切回目标应用瞬间作废旧计时器，避免误恢复。
+     */
+    private void onForegroundAppChangedLocked(String pkg, boolean fromTaskStackChanged) {
+        if (sp.getBoolean("lsposed_mode", false) || !AppDisableRuleStore.isEnabled(sp)) {
+            return;
+        }
+        if (!ShellUtil.hasWriteSecurePermission(this)) {
+            return;
+        }
+        String rawEnabled = Settings.Secure.getString(getContentResolver(),
+                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+        java.util.LinkedHashSet<String> currentEnabled = AppDisablePolicy.parseEnabledServices(rawEnabled);
+        int currentA11yFlag = readAccessibilityEnabledFlag();
+
+        AppDisablePolicy.Transition t = AppDisablePolicy.evaluateForeground(
+                pkg, getPackageName(), currentEnabled, mActivePause, mAppDisableRules);
+
+        if (t.action == AppDisablePolicy.Action.IGNORE_TRANSIENT) {
+            return;
+        }
+        if (t.action == AppDisablePolicy.Action.NOOP) {
+            cancelPendingExitRestoreLocked();
+            return;
+        }
+        if (t.action == AppDisablePolicy.Action.APPLY_PAUSE) {
+            cancelPendingExitRestoreLocked();
+            boolean changed = t.hasSettingChange(currentEnabled, currentA11yFlag);
+            mActivePause = t.nextPause;
+            AppDisableRuleStore.savePausedSnapshot(sp, mActivePause);
+            if (changed) {
+                applyEnabledServicesWriteLocked(t.nextEnabled, t.targetAccessibilityEnabled);
+                String appLabel = resolveAppLabel(pkg);
+                AppDisablePolicy.Rule rule = mAppDisableRules.get(pkg);
+                if (rule != null && rule.mode == AppDisablePolicy.Mode.ALL) {
+                    LogUtil.log(daemonService.this, "[局部关闭] 进入 " + appLabel
+                            + "：已关闭全部无障碍（共 " + t.nextPause.pausedServices.size() + " 项）");
+                } else {
+                    StringBuilder msg = new StringBuilder("[局部关闭] 进入 ").append(appLabel).append("：");
+                    if (!t.disabledNow.isEmpty()) {
+                        msg.append("关闭 ").append(formatServiceLabels(t.disabledNow));
+                    }
+                    if (!t.restoredNow.isEmpty()) {
+                        if (!t.disabledNow.isEmpty()) msg.append("，");
+                        msg.append("恢复 ").append(formatServiceLabels(t.restoredNow));
+                    }
+                    LogUtil.log(daemonService.this, msg.toString());
+                }
+            }
+            return;
+        }
+
+        // Action.RESTORE_ON_EXIT
+        if (AppDisablePolicy.shouldRestoreImmediatelyOnExit(pkg, getPackageName(), fromTaskStackChanged)) {
+            cancelPendingExitRestoreLocked();
+            executeExitRestoreLocked("切回管理器", true);
+        } else {
+            scheduleExitRestoreLocked(pkg);
+        }
+    }
+
+    private void scheduleExitRestoreLocked(String nextFgPkg) {
+        cancelPendingExitRestoreLocked();
+        final long gen = ++mExitRestoreGen;
+        final String targetLabel = resolveAppLabel(nextFgPkg);
+        mPendingExitRestoreRunnable = () -> daemonExecutor.submit(() -> {
+            if (gen != mExitRestoreGen) {
+                return; // 防抖窗口内已切回目标应用或被新状态取代，丢弃过期恢复
+            }
+            mPendingExitRestoreRunnable = null;
+            executeExitRestoreLocked("切至 " + targetLabel, true);
+        });
+        mHandler.postDelayed(mPendingExitRestoreRunnable, AppDisablePolicy.EXIT_RESTORE_DEBOUNCE_MS);
+    }
+
+    private void cancelPendingExitRestoreLocked() {
+        mExitRestoreGen++;
+        if (mPendingExitRestoreRunnable != null) {
+            mHandler.removeCallbacks(mPendingExitRestoreRunnable);
+            mPendingExitRestoreRunnable = null;
+        }
+    }
+
+    /** 执行离开目标应用或异常兜底恢复（仅在 {@code daemonExecutor} 串行调用）。 */
+    private void executeExitRestoreLocked(String reason, boolean filterEligible) {
+        AppDisablePolicy.PauseSnapshot snapshot = mActivePause;
+        if (snapshot == null) {
+            AppDisableRuleStore.savePausedSnapshot(sp, null);
+            return;
+        }
+        String pausedAppLabel = resolveAppLabel(snapshot.pausedPackage);
+        if (!ShellUtil.hasWriteSecurePermission(this)) {
+            mActivePause = null;
+            AppDisableRuleStore.savePausedSnapshot(sp, null);
+            return;
+        }
+        String rawEnabled = Settings.Secure.getString(getContentResolver(),
+                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+        java.util.LinkedHashSet<String> currentEnabled = AppDisablePolicy.parseEnabledServices(rawEnabled);
+        java.util.Set<String> eligible = filterEligible ? collectEligibleRestorableLocked(snapshot) : null;
+        AppDisablePolicy.Transition t = AppDisablePolicy.evaluateForceRestore(currentEnabled, snapshot, eligible);
+
+        mActivePause = null;
+        AppDisableRuleStore.savePausedSnapshot(sp, null);
+
+        if (t.hasSettingChange(currentEnabled, readAccessibilityEnabledFlag())) {
+            applyEnabledServicesWriteLocked(t.nextEnabled, t.targetAccessibilityEnabled);
+            LogUtil.log(daemonService.this, "[局部关闭] 离开 " + pausedAppLabel + "（" + reason
+                    + "）：已恢复无障碍 " + formatServiceLabels(t.restoredNow));
+        } else if (!snapshot.pausedServices.isEmpty()) {
+            LogUtil.log(daemonService.this, "[局部关闭] 离开 " + pausedAppLabel + "（" + reason + "）：状态已一致");
+        }
+    }
+
+    /**
+     * {@code onDestroy} 同步补偿恢复：服务停止时若仍有被局部暂停的无障碍，立即写回避免服务被永久关闭。
+     */
+    private void forceRestorePausedSnapshotSync(String reason) {
+        AppDisablePolicy.PauseSnapshot snapshot = mActivePause;
+        if (snapshot == null && sp != null) {
+            snapshot = AppDisableRuleStore.loadPausedSnapshot(sp);
+        }
+        if (snapshot == null) {
+            return;
+        }
+        mActivePause = null;
+        if (sp != null) {
+            AppDisableRuleStore.savePausedSnapshot(sp, null);
+        }
+        if (!ShellUtil.hasWriteSecurePermission(this)) {
+            return;
+        }
+        try {
+            String rawEnabled = Settings.Secure.getString(getContentResolver(),
+                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+            java.util.LinkedHashSet<String> currentEnabled = AppDisablePolicy.parseEnabledServices(rawEnabled);
+            java.util.Set<String> eligible = collectEligibleRestorableLocked(snapshot);
+            AppDisablePolicy.Transition t = AppDisablePolicy.evaluateForceRestore(currentEnabled, snapshot, eligible);
+            if (!t.restoredNow.isEmpty()) {
+                String out = AppDisablePolicy.formatEnabledServices(t.nextEnabled);
+                Settings.Secure.putString(getContentResolver(),
+                        Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, out);
+                if (t.targetAccessibilityEnabled >= 0) {
+                    Settings.Secure.putInt(getContentResolver(),
+                            Settings.Secure.ACCESSIBILITY_ENABLED, t.targetAccessibilityEnabled);
+                }
+                LogUtil.log(daemonService.this, "[局部关闭] 服务停止兜底(" + reason
+                        + ")：已恢复无障碍 " + formatServiceLabels(t.restoredNow));
+            }
+        } catch (Throwable t) {
+            Log.w("AM_DIAG", "[daemonService] forceRestorePausedSnapshotSync failed", t);
+        }
+    }
+
+    /** 过滤暂停快照中已卸载或已冻结的组件，避免恢复时写入冻结服务引发系统回滚风暴。 */
+    private java.util.Set<String> collectEligibleRestorableLocked(AppDisablePolicy.PauseSnapshot snapshot) {
+        java.util.LinkedHashSet<String> eligible = new java.util.LinkedHashSet<>();
+        if (snapshot == null) {
+            return eligible;
+        }
+        for (String svc : snapshot.pausedServices) {
+            String pkg = AppDisablePolicy.packageOfComponent(svc);
+            if (getPackageState(pkg) == RepairPolicy.PKG_STATE_ENABLED && isServiceComponentInstalled(svc)) {
+                eligible.add(svc);
+            }
+        }
+        return eligible;
+    }
+
+    /** 串行写入无障碍启用列表与主开关，并先同步 {@code tmpSettingValue} 防止自身 ContentObserver 误触发崩溃检测。 */
+    private void applyEnabledServicesWriteLocked(java.util.Set<String> nextEnabled, int targetA11yEnabled) {
+        String newValue = AppDisablePolicy.formatEnabledServices(nextEnabled);
+        tmpSettingValue = newValue;
+        Settings.Secure.putString(getContentResolver(),
+                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, newValue);
+        if (targetA11yEnabled >= 0) {
+            Settings.Secure.putInt(getContentResolver(),
+                    Settings.Secure.ACCESSIBILITY_ENABLED, targetA11yEnabled);
+        }
+    }
+
+    private int readAccessibilityEnabledFlag() {
+        try {
+            return Settings.Secure.getInt(getContentResolver(), Settings.Secure.ACCESSIBILITY_ENABLED, -1);
+        } catch (Throwable ignored) {
+            return -1;
+        }
+    }
+
+    /** 判断一次 Settings 变化中增删的组件是否全部落在当前局部关闭抑制范围内。 */
+    private boolean isSettingDiffCoveredByPause(String oldValue, String newValue) {
+        java.util.LinkedHashSet<String> oldSet = AppDisablePolicy.parseEnabledServices(oldValue);
+        java.util.LinkedHashSet<String> newSet = AppDisablePolicy.parseEnabledServices(newValue);
+        boolean hasAnyDiff = false;
+        for (String s : oldSet) {
+            if (!newSet.contains(s)) {
+                hasAnyDiff = true;
+                if (!AppDisablePolicy.shouldSuppressKeepalive(s, mActivePause, mAppDisableRules)) {
+                    return false;
+                }
+            }
+        }
+        for (String s : newSet) {
+            if (!oldSet.contains(s)) {
+                hasAnyDiff = true;
+                if (!AppDisablePolicy.shouldSuppressKeepalive(s, mActivePause, mAppDisableRules)) {
+                    return false;
+                }
+            }
+        }
+        return hasAnyDiff;
+    }
+
+    private String resolveAppLabel(String pkg) {
+        if (pkg == null || pkg.isEmpty()) {
+            return "";
+        }
+        try {
+            ApplicationInfo ai = packageManager.getApplicationInfo(pkg, 0);
+            CharSequence label = ai.loadLabel(packageManager);
+            if (label != null && label.length() > 0) {
+                return label.toString();
+            }
+        } catch (Throwable ignored) {
+        }
+        return pkg;
+    }
+
+    private String formatServiceLabels(java.util.Collection<String> services) {
+        if (services == null || services.isEmpty()) {
+            return "无";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (String svc : services) {
+            if (sb.length() > 0) {
+                sb.append("、");
+            }
+            String pkg = AppDisablePolicy.packageOfComponent(svc);
+            sb.append(pkg.isEmpty() ? svc : resolveAppLabel(pkg));
+        }
+        return sb.toString();
     }
 
     /**
@@ -621,34 +977,9 @@ public class daemonService extends Service {
         }
         final List<String> localL = l;  // 拍快照，本次执行使用同一份完整列表
         String daemonStr = sp.getString("daemon", "");
-        String whitelistStr = sp.getString("whitelist_services", "");
-        boolean globalWhitelistEnable = sp.getBoolean("whitelist_global_enable", false);
-
-        String currentForegroundPkg = sp.getString("current_foreground_pkg", "");
-        String foregroundAppLabel = currentForegroundPkg;
-        if (!currentForegroundPkg.isEmpty()) {
-            try {
-                ApplicationInfo appInfo = packageManager.getApplicationInfo(currentForegroundPkg, PackageManager.GET_META_DATA);
-                CharSequence label = appInfo.loadLabel(packageManager);
-                if (label != null) {
-                    foregroundAppLabel = label.toString();
-                }
-            } catch (PackageManager.NameNotFoundException ignored) {}
-        }
 
         java.util.Set<String> daemonSet = new java.util.HashSet<>(java.util.Arrays.asList(daemonStr.split(":")));
-        java.util.Set<String> whitelistSet = new java.util.HashSet<>(java.util.Arrays.asList(whitelistStr.split(":")));
-        
-        java.util.Set<String> managedServices = new java.util.HashSet<>();
-        managedServices.addAll(daemonSet);
-        if (globalWhitelistEnable) {
-            managedServices.addAll(whitelistSet);
-        }
-        
-        // Clean empty strings
-        managedServices.remove("");
         daemonSet.remove("");
-        whitelistSet.remove("");
 
         // Initialize current state
         java.util.Set<String> currentServices = new java.util.LinkedHashSet<>();
@@ -658,22 +989,22 @@ public class daemonService extends Service {
             }
         }
 
-
         StringBuilder cleanedDaemon = null;
-        StringBuilder cleanedWhitelist = null;
-        
         StringBuilder logDaemonAdded = new StringBuilder();   // daemon 服务被开启，显示应用名称
-        StringBuilder logWhitelistAdded = new StringBuilder(); // 白名单服务被开启
-        StringBuilder logWhitelistRemoved = new StringBuilder(); // 白名单服务被关闭
-        StringBuilder logAdded = new StringBuilder(); // 用于 Toast 崩溃判断（包含所有开启的）
-        StringBuilder add1 = new StringBuilder(); // For crash fix toast label
+        StringBuilder logAdded = new StringBuilder();         // 用于 Toast 崩溃判断
+        StringBuilder add1 = new StringBuilder();             // For crash fix toast label
 
-        for (String serviceName : managedServices) {
+        for (String serviceName : daemonSet) {
             if (serviceName == null || !serviceName.contains("/")) {
                 LogUtil.log(daemonService.this, "[保活] 跳过非法服务(无'/'): " + serviceName);
                 continue;
             }
             String normalized = normalizeServiceId(serviceName);
+            // 按应用局部关闭抑制：当前前台位于目标应用内且本服务属于其关闭范围时，
+            // 禁止保活把服务强行重新拉起；待离开目标应用后由快照统一恢复。
+            if (AppDisablePolicy.shouldSuppressKeepalive(normalized, mActivePause, mAppDisableRules)) {
+                continue;
+            }
             if (!isServiceInList(normalized, localL)) {
                 String pkg = packageOfComponent(normalized);
                 int pkgState = getPackageState(pkg);
@@ -699,99 +1030,41 @@ public class daemonService extends Service {
                         continue;
                     }
                     // 已安装列表已就绪且不含该服务，确认已卸载（或服务已被应用移除），清理并跳过保活
-                    if (daemonSet.contains(serviceName)) {
-                        if (cleanedDaemon == null) cleanedDaemon = new StringBuilder();
-                        else cleanedDaemon.append(":");
-                        cleanedDaemon.append(serviceName);
-                    }
-                    if (whitelistSet.contains(serviceName)) {
-                        if (cleanedWhitelist == null) cleanedWhitelist = new StringBuilder();
-                        else cleanedWhitelist.append(":");
-                        cleanedWhitelist.append(serviceName);
-                    }
+                    if (cleanedDaemon == null) cleanedDaemon = new StringBuilder();
+                    else cleanedDaemon.append(":");
+                    cleanedDaemon.append(serviceName);
                     continue;
                 }
                 // localL 为空（无已安装服务/异常），跳过清理但尝试保活，宁多勿少
                 LogUtil.log(daemonService.this, "[保活] l 为空，跳过清理并尝试保活: " + normalized);
             }
 
-            // Determine desired state
-            boolean isLocked = daemonSet.contains(serviceName);
-            boolean isWhitelisted = whitelistSet.contains(serviceName);
-            boolean desiredState = false;
+            if (!currentServices.contains(normalized)) {
+                currentServices.add(normalized);
+                logAdded.append(normalized).append(" ");
 
-            if (isWhitelisted && globalWhitelistEnable) {
-                String whitelist = sp.getString("whitelist_apps_" + normalized, "");
-                if (whitelist.isEmpty()) {
-                    desiredState = true;
-                } else {
-                    boolean isInWhitelist = false;
-                    if (!getPackageName().equals(currentForegroundPkg)) {
-                        for (String pkg : whitelist.split(",")) {
-                            if (pkg.equals(currentForegroundPkg)) {
-                                isInWhitelist = true;
-                                break;
-                            }
+                String appLabel = normalized;
+                int slashIdx = normalized.indexOf("/");
+                if (slashIdx > 0) {
+                    try {
+                        ApplicationInfo applicationInfo = packageManager.getApplicationInfo(normalized.substring(0, slashIdx), PackageManager.GET_META_DATA);
+                        CharSequence label = applicationInfo.loadLabel(packageManager);
+                        if (label != null) {
+                            appLabel = label.toString();
                         }
-                    }
-                    desiredState = !isInWhitelist;
-                }
-            } else if (isLocked) {
-                desiredState = true;
-            }
-
-            // apply desired state
-            if (desiredState) {
-                if (!currentServices.contains(normalized)) {
-                    currentServices.add(normalized);
-                    logAdded.append(normalized).append(" ");
-
-                    String appLabel = normalized;
-                    int slashIdx = normalized.indexOf("/");
-                    if (slashIdx > 0) {
-                        try {
-                            ApplicationInfo applicationInfo = packageManager.getApplicationInfo(normalized.substring(0, slashIdx), PackageManager.GET_META_DATA);
-                            CharSequence label = applicationInfo.loadLabel(packageManager);
-                            if (label != null) {
-                                appLabel = label.toString();
-                            }
-                        } catch (PackageManager.NameNotFoundException ignored) {
-                        }
-                    }
-                    
-                    boolean isKeepAliveAction = false;
-                    if (isLocked) {
-                        if (mIsWhitelistAppSwitch && isWhitelisted) {
-                            isKeepAliveAction = false; // 切换应用引发的白名单状态恢复，不算保活
-                        } else {
-                            isKeepAliveAction = true; // 崩溃或被强杀，且用户开启了保活
-                        }
-                    }
-
-                    if (isKeepAliveAction) {
-                        // daemon 服务：保活日志显示应用名称
-                        logDaemonAdded.append(appLabel).append(" ");
-                        LogUtil.log(daemonService.this, "[保活] 检测到服务缺失：" + appLabel + " (" + normalized + ")");
-                        add1.append(appLabel).append(" ");
-                    } else {
-                        // 白名单服务：状态同步日志显示包名
-                        logWhitelistAdded.append(normalized).append(" ");
+                    } catch (PackageManager.NameNotFoundException ignored) {
                     }
                 }
-            } else {
-                if (currentServices.contains(normalized)) {
-                    currentServices.remove(normalized);
-                    logWhitelistRemoved.append(normalized).append(" ");
-                }
+
+                logDaemonAdded.append(appLabel).append(" ");
+                LogUtil.log(daemonService.this, "[保活] 检测到服务缺失：" + appLabel + " (" + normalized + ")");
+                add1.append(appLabel).append(" ");
             }
         }
 
         // Cleanup stale services from SharedPreferences
         if (cleanedDaemon != null) {
             cleanupStaleServices("daemon", daemonStr, cleanedDaemon.toString());
-        }
-        if (cleanedWhitelist != null) {
-            cleanupStaleServices("whitelist_services", whitelistStr, cleanedWhitelist.toString());
         }
 
         // Build new setting string
@@ -805,20 +1078,11 @@ public class daemonService extends Service {
         if (!newSettingValue.equals(s)) {
             tmpSettingValue = newSettingValue;
             Settings.Secure.putString(getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, tmpSettingValue);
-            // daemon 服务被开启：保活日志（显示应用名称，与旧版本保活日志保持一致）
+            if (!tmpSettingValue.isEmpty() && readAccessibilityEnabledFlag() == 0) {
+                Settings.Secure.putInt(getContentResolver(), Settings.Secure.ACCESSIBILITY_ENABLED, 1);
+            }
             if (logDaemonAdded.length() > 0) {
                 LogUtil.log(daemonService.this, "[保活] 已重新开启被关闭的服务：" + logDaemonAdded.toString().trim());
-            }
-            // 白名单服务开启/关闭：状态同步日志
-            if (logWhitelistAdded.length() > 0) {
-                LogUtil.log(daemonService.this, "[状态同步] 开启服务：" + logWhitelistAdded.toString().trim());
-            }
-            if (logWhitelistRemoved.length() > 0) {
-                String logMsg = "[状态同步] 关闭服务：" + logWhitelistRemoved.toString().trim();
-                if (!foregroundAppLabel.isEmpty()) {
-                    logMsg += " (" + foregroundAppLabel + ")";
-                }
-                LogUtil.log(daemonService.this, logMsg);
             }
             
             if (sp.getBoolean("toast", true) && logAdded.length() > 0) {
@@ -847,9 +1111,6 @@ public class daemonService extends Service {
             }
         } else {
             tmpSettingValue = s;
-            if (mIsWhitelistAppSwitch) {
-                mIsWhitelistAppSwitch = false;
-            }
         }
         mCrashedFixServiceName = null;
         mCrashedFixLabel = null;
@@ -1006,9 +1267,7 @@ public class daemonService extends Service {
         }
 
         String daemonList = sp.getString("daemon", "");
-        boolean globalWhitelistEnable = sp.getBoolean("whitelist_global_enable", false);
-        String whitelistStr = globalWhitelistEnable ? sp.getString("whitelist_services", "") : "";
-        if (daemonList.length() == 0 && whitelistStr.length() == 0) {
+        if (daemonList.length() == 0) {
             return;
         }
         // 先检查 DUMP 权限
@@ -1060,13 +1319,16 @@ public class daemonService extends Service {
             }
 
             java.util.Set<String> trackedSet = new java.util.HashSet<>(java.util.Arrays.asList(daemonList.split(":")));
-            trackedSet.addAll(java.util.Arrays.asList(whitelistStr.split(":")));
             trackedSet.remove("");
 
             for (String cs : crashedServicesList) {
                 for (String tracked : trackedSet) {
                     if (serviceNameMatches(cs, tracked)) {
                         String crashComponent = normalizeServiceId(cs);
+                        if (AppDisablePolicy.shouldSuppressKeepalive(crashComponent, mActivePause, mAppDisableRules)) {
+                            // 服务当前处于按应用局部关闭抑制期，跳过崩溃修复，避免在目标应用内误拉起
+                            break;
+                        }
                         String crashPkg = packageOfComponent(crashComponent);
                         if (getPackageState(crashPkg) == RepairPolicy.PKG_STATE_DISABLED) {
                             // dumpsys 的 Crashed 标记可能在"崩溃后立刻冻结"的瞬间残留（AMS 解绑延迟）。
@@ -1098,7 +1360,11 @@ public class daemonService extends Service {
 
     /** 在 daemonExecutor 线程中执行：处理首次检测到的崩溃 */
     private void handleFixDetected(String cs) {
-        String crashPkg = packageOfComponent(normalizeServiceId(cs));
+        String normalizedCs = normalizeServiceId(cs);
+        if (AppDisablePolicy.shouldSuppressKeepalive(normalizedCs, mActivePause, mAppDisableRules)) {
+            return;
+        }
+        String crashPkg = packageOfComponent(normalizedCs);
         if (getPackageState(crashPkg) == RepairPolicy.PKG_STATE_DISABLED) {
             // 双保险：适配器/复查/手动路径都可能直接调用修复入口，冻结目标一律跳过
             logFrozenSkip("崩溃修复", normalizeServiceId(cs), crashPkg);
@@ -1153,7 +1419,12 @@ public class daemonService extends Service {
             mIsFixing = false;
             return;
         }
-        String guardPkg = packageOfComponent(normalizeServiceId(serviceName));
+        String normalizedTarget = normalizeServiceId(serviceName);
+        if (AppDisablePolicy.shouldSuppressKeepalive(normalizedTarget, mActivePause, mAppDisableRules)) {
+            mIsFixing = false;
+            return;
+        }
+        String guardPkg = packageOfComponent(normalizedTarget);
         if (getPackageState(guardPkg) == RepairPolicy.PKG_STATE_DISABLED) {
             // 冻结目标不修复：保留锁，等解冻广播触发保活补回
             logFrozenSkip("崩溃修复", normalizeServiceId(serviceName), guardPkg);
@@ -1385,8 +1656,8 @@ public class daemonService extends Service {
         // TimerReceiver 调度（内部会根据 periodic_check 开关决定是否设置新定时器）
         new Thread(() -> TimerReceiver.scheduleNext(daemonService.this)).start();
 
-        if (daemonVal.length() == 0) {
-            Log.d("AM_DIAG", "[daemonService] daemon为空, 停止保活服务");
+        if (!AppDisableRuleStore.shouldDaemonStayAlive(sp)) {
+            Log.d("AM_DIAG", "[daemonService] 无保活锁定且未开启局部关闭，停止保活服务");
             stopSelf();
             return;
         }
@@ -1418,28 +1689,16 @@ public class daemonService extends Service {
             registerReceiver(mPackageStateReceiver, packageFilter);
         }
 
-        // 注册前台应用变化监听器，应用切换时直接在进程内触发白名单状态同步，不启动新服务
-        mForegroundPkgListener = (prefs, key) -> {
-            if ("current_foreground_pkg".equals(key)
-                    && sp.getBoolean("whitelist_global_enable", false)
-                    && !sp.getBoolean("lsposed_mode", false)) {
-                daemonExecutor.submit(() -> {
-                    String setting = Settings.Secure.getString(
-                            getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
-                    if (setting == null) setting = "";
-                    mIsWhitelistAppSwitch = true;
-                    doDaemon(setting);
-                });
-            }
-        };
-        sp.registerOnSharedPreferenceChangeListener(mForegroundPkgListener);
-
-        // 通过 daemonExecutor 串行执行初始化
+        // 通过 daemonExecutor 串行执行初始化（先恢复持久化暂停快照并对齐 Shizuku 前台监听，再执行保活）
         daemonExecutor.submit(() -> {
+            mActivePause = AppDisableRuleStore.loadPausedSnapshot(sp);
+            mAppDisableRules = AppDisableRuleStore.loadRules(sp);
             tmpSettingValue = Settings.Secure.getString(getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
             if (tmpSettingValue == null) tmpSettingValue = "";
+            syncAppDisableMonitorLocked("服务启动");
             refreshInstalledServiceList();
-            doDaemon(tmpSettingValue);
+            String latest = Settings.Secure.getString(getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+            doDaemon(latest == null ? "" : latest);
         });
 
         // crashCheckExecutor 执行首次崩溃检测
@@ -1452,14 +1711,14 @@ public class daemonService extends Service {
         sInstance = null;
         super.onDestroy();
         cancelPostFixCheck();
+        cancelPendingExitRestoreLocked();
+        TaskStackMonitor.getInstance().stop();
+        forceRestorePausedSnapshotSync("服务销毁");
         TimerReceiver.cancel(this, "服务销毁");
         try { unregisterReceiver(myReceiver); } catch (Exception ignored) { }
         try { unregisterReceiver(mPackageStateReceiver); } catch (Exception ignored) { }
         if (mContentOb != null) {
             try { getContentResolver().unregisterContentObserver(mContentOb); } catch (Exception ignored) { }
-        }
-        if (mForegroundPkgListener != null) {
-            sp.unregisterOnSharedPreferenceChangeListener(mForegroundPkgListener);
         }
         
         // 关键修复：防止停止保活时导致内存和线程泄漏
@@ -1489,6 +1748,24 @@ public class daemonService extends Service {
         }
 
         final String alarmSource = intent != null ? intent.getStringExtra("source") : null;
+
+        if ("AppDisableConfigChanged".equals(alarmSource) || "ShizukuReconnected".equals(alarmSource)) {
+            final String reason = "ShizukuReconnected".equals(alarmSource) ? "Shizuku重连" : "局部关闭配置变更";
+            daemonExecutor.submit(() -> {
+                syncAppDisableMonitorLocked(reason);
+                if (!AppDisableRuleStore.shouldDaemonStayAlive(sp)) {
+                    mHandler.post(() -> stopSelf());
+                    return;
+                }
+                String setting = Settings.Secure.getString(getContentResolver(),
+                        Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+                if (setting == null) setting = "";
+                refreshInstalledServiceList();
+                doDaemon(setting);
+            });
+            mFirstCommandAfterCreate = false;
+            return START_STICKY;
+        }
 
         // 保活部分提交到 daemonExecutor 串行执行
         daemonExecutor.submit(() -> {

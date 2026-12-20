@@ -9,4 +9,5 @@ dependencyResolutionManagement {
 }
 rootProject.name = "无障碍管理器"
 include ':app'
+include ':hidden_api'
 

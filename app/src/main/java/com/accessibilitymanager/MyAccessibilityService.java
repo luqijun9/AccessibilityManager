@@ -21,20 +21,8 @@ public class MyAccessibilityService extends AccessibilityService {
             return;
         }
 
-        CharSequence packageNameSeq = event.getPackageName();
-        if (packageNameSeq != null) {
-            String packageName = packageNameSeq.toString();
-            // 过滤系统UI，避免下拉通知栏等操作导致包名频繁跳动
-            if (!packageName.equals("com.android.systemui") && !packageName.equals("com.miui.systemui")) {
-                SharedPreferences sp = getSharedPreferences("data", Context.MODE_PRIVATE);
-                String oldPkg = sp.getString("current_foreground_pkg", "");
-                if (!packageName.equals(oldPkg)) {
-                    sp.edit().putString("current_foreground_pkg", packageName).apply();
-                    // daemonService 已注册监听器，会自动响应 current_foreground_pkg 的变化
-                }
-            }
-        }
-
+        // 局部关闭功能已完全迁移至 Shizuku 任务栈监听，不再依赖本无障碍服务记录前台应用；
+        // 本服务仅保留给“解锁崩溃检测”的可选兜底路径使用。
         KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
         if (km == null) return;
 

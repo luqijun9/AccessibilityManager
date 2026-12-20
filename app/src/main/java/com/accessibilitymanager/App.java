@@ -29,10 +29,12 @@ public class App extends Application {
             Shizuku.addBinderDeadListener(() -> {
                 ShellUtil.logShizukuState(App.this, "binder断开");
                 ShellUtil.reset();
+                TaskStackMonitor.getInstance().onShizukuBinderDead();
             });
             Shizuku.addBinderReceivedListenerSticky(() -> {
                 ShellUtil.logShizukuState(App.this, "binder已连接");
                 ShellUtil.reset();
+                daemonService.notifyShizukuReconnected(App.this);
             });
         }
 
