@@ -429,7 +429,7 @@
                                         android:id="@+id/hide_a11y_self_test_desc"
                                         android:layout_width="wrap_content"
                                         android:layout_height="wrap_content"
-                                        android:text="模拟目标应用检测无障碍状态，一键验证防检测是否生效"
+                                        android:text="本次开机已拦截目标应用检测 0 次"
                                         android:textColor="@color/text_secondary"
                                         android:textSize="12sp"
                                         android:layout_marginTop="2dp" />

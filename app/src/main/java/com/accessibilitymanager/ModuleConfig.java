@@ -342,6 +342,14 @@ public final class ModuleConfig {
         return value == null ? "" : value;
     }
 
+    /** 异步查询 system_server 内存中的防检测实时统计（零 Settings 写入），供设置页副标题展示。 */
+    public static boolean requestHideStats(Context context, ResultReceiver receiver) {
+        if (context == null || receiver == null) {
+            return false;
+        }
+        return sendServiceCommandPayload(context, "hide_stats", receiver);
+    }
+
     /** 解析隐藏无障碍目标包名列表（支持冒号/逗号/空白分隔，去重保序）。 */
     public static List<String> parseHidePackages(String raw) {
         List<String> result = new ArrayList<>();

@@ -2024,6 +2024,16 @@ public class AutoRepairEntry extends XposedModule {
             notifyCommandAck();
             return;
         }
+        if ("hide_stats".equals(body)) {
+            // 只读查询防检测拦截统计，不写 Settings、不触发扫描，毫秒级回传设置页副标题
+            if (receiver != null) {
+                try {
+                    receiver.send(0, AccessibilityHideGuard.buildSelfTestResultBundle(""));
+                } catch (Throwable ignored) {
+                }
+            }
+            return;
+        }
         if ("scan".equals(body)) {
             scheduleScan(0L, "manual scan");
             EventLogBuffer.event("扫描", "收到手动扫描指令");

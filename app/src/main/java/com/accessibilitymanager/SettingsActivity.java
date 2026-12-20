@@ -212,6 +212,7 @@ public class SettingsActivity extends AppCompatActivity {
         }
         ModuleConfig.requestModuleHeartbeat(this);
         refreshLsposedModeUi();
+        requestHideStatsForUi();
     }
 
     @Override
@@ -1391,6 +1392,28 @@ public class SettingsActivity extends AppCompatActivity {
                 hideA11yAppsDesc.setText("点击选择需要隐藏无障碍的应用");
             }
         }
+        requestHideStatsForUi();
+    }
+
+    /** 向 system_server 异步拉取防检测累计拦截次数并刷新“防检测一键自检”副标题。 */
+    private void requestHideStatsForUi() {
+        if (hideA11ySelfTestDesc == null || sp == null || !sp.getBoolean("lsposed_mode", false)) {
+            return;
+        }
+        if (!ModuleConfig.isModuleLoaded(this)) {
+            return;
+        }
+        android.os.ResultReceiver rr = new android.os.ResultReceiver(new Handler(Looper.getMainLooper())) {
+            @Override
+            protected void onReceiveResult(int resultCode, Bundle resultData) {
+                if (isFinishing() || isDestroyed() || hideA11ySelfTestDesc == null || resultData == null) {
+                    return;
+                }
+                long hits = resultData.getLong(HideSelfTestService.RES_HITS, 0L);
+                hideA11ySelfTestDesc.setText("本次开机已拦截目标应用检测 " + hits + " 次");
+            }
+        };
+        ModuleConfig.requestHideStats(this, rr);
     }
 
     /**
@@ -1579,9 +1602,7 @@ public class SettingsActivity extends AppCompatActivity {
         final String finalUserReport = userReport.toString();
         final String finalDiagReport = diagReport.toString();
         if (hideA11ySelfTestDesc != null) {
-            hideA11ySelfTestDesc.setText(allPass
-                    ? "上次自检通过（点击重新自检）"
-                    : "上次自检存在异常项（点击重新自检）");
+            hideA11ySelfTestDesc.setText("本次开机已拦截目标应用检测 " + hits + " 次");
         }
 
         new MaterialAlertDialogBuilder(this)
