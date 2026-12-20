@@ -228,4 +228,19 @@ public class AccessibilityHideGuardTest {
         assertEquals(1L, AccessibilityHideGuard.getHitsForTesting());
         assertEquals(1L, AccessibilityHideGuard.getQueriesForTesting());
     }
+
+    @Test
+    public void getActiveBlockedPackages_neverReadsSettingsWhenModuleEnableCacheIsNull() {
+        // 回归测试：模拟从旧代热重载后 sModuleEnabledCache 尚未预热（null），
+        // 即使 hide 开关与黑名单已就绪也必须纯内存返回 null，绝不能触发 Settings.Secure 递归。
+        ModuleConfigStore.setModuleEnabledCache(null);
+        ModuleConfigStore.setHideEnableCache("1");
+        ModuleConfigStore.setHidePackagesCache("com.target.app");
+        assertNull(AccessibilityHideGuard.getActiveBlockedPackages());
+
+        ModuleConfigStore.setModuleEnabledCache("1");
+        Set<String> active = AccessibilityHideGuard.getActiveBlockedPackages();
+        assertNotNull(active);
+        assertTrue(active.contains("com.target.app"));
+    }
 }

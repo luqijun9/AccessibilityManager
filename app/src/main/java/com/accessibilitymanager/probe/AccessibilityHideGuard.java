@@ -79,6 +79,14 @@ final class AccessibilityHideGuard {
             new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, Long> sLastHitLogAt =
             new ConcurrentHashMap<>();
+    /**
+     * Transport.call 同线程重入保护哨兵。
+     *
+     * <p>1. 解决场景：防止钩子后处理或未来新增逻辑间接触发 Settings/ContentProvider 查询时再次进入
+     *    {@code Transport.call} 形成无限递归打爆 {@code system_server} 栈。
+     * <p>2. 兜底策略：重入时直接放行原返回值，绝不阻塞、绝不递归。
+     */
+    private static final ThreadLocal<Boolean> sTransportReentryGuard = new ThreadLocal<>();
     private static final AtomicLong sQueries = new AtomicLong();
     private static final AtomicLong sHits = new AtomicLong();
     private static volatile String sLastHitSummary = "";
@@ -486,10 +494,14 @@ final class AccessibilityHideGuard {
                             // 系统 SettingsProvider.call 因权限不足抛出的 SecurityException 等异常
                             // 必须原样透传给调用方，绝不能误判为 Hook 失败，更严禁二次调用 chain.proceed()。
                             Object result = chain.proceed();
+                            if (Boolean.TRUE.equals(sTransportReentryGuard.get())) {
+                                return result;
+                            }
                             Set<String> blocked = getActiveBlockedPackages();
                             if (blocked == null || !(result instanceof Bundle)) {
                                 return result;
                             }
+                            sTransportReentryGuard.set(Boolean.TRUE);
                             try {
                                 maskSettingsCallBundleIfMatched(
                                         layout,
@@ -500,6 +512,8 @@ final class AccessibilityHideGuard {
                                         AccessibilityHideGuard::resolveCallingPackages);
                             } catch (Throwable t) {
                                 logHookGuardFailure("Transport.call", t);
+                            } finally {
+                                sTransportReentryGuard.remove();
                             }
                             return result;
                         });
@@ -511,9 +525,14 @@ final class AccessibilityHideGuard {
         }
     }
 
-    /** 读取当前生效的隐藏黑名单集合；未启用或名单为空时返回 null 供调用方 O(1) 短路。 */
-    private static Set<String> getActiveBlockedPackages() {
-        if (!ModuleConfigStore.isModuleEnabled() || !ModuleConfigStore.isHideEnabled()) {
+    /**
+     * 读取当前生效的隐藏黑名单集合；未启用、缓存未预热或名单为空时返回 null 供调用方 O(1) 短路。
+     *
+     * <p>严禁在此调用任何会回退读取 {@code Settings.Secure} 的方法（如 {@code isModuleEnabled()}），
+     * 必须只读纯内存缓存，彻底杜绝 {@code Transport.call -> Settings.Secure -> Transport.call} 无限递归。
+     */
+    static Set<String> getActiveBlockedPackages() {
+        if (!ModuleConfigStore.isHideEnabled() || !ModuleConfigStore.isModuleEnabledCached()) {
             return null;
         }
         Set<String> blocked = ModuleConfigStore.getHidePackagesSet();

@@ -392,6 +392,22 @@ final class ModuleConfigStore {
         sOneKeySnapshotCache = readSecure(AutoRepairEntry.KEY_ONE_KEY_SNAPSHOT);
     }
 
+    /**
+     * 纯内存判断模块总开关是否开启：严禁触发 Settings IPC。
+     *
+     * <p>1. 解决的真实场景：当旧版模块热重载到新版时，旧代尚未保存 {@code cfg_enable}，
+     *    新代接管瞬间 {@code sContext != null} 但 {@code sModuleEnabledCache == null}。
+     *    此时若 {@code ContentProvider$Transport.call} 钩子调用 {@link #isModuleEnabled()}，
+     *    会回退调用 {@code readSecure() -> Settings.Secure.getString()} 再次进入
+     *    {@code Transport.call}，在毫秒内触发 512 帧无限递归栈溢出导致 {@code system_server} 崩溃热重启。
+     * <p>2. 前置边界：仅读取 volatile 内存字段 {@code sModuleEnabledCache}；缓存未就绪时保守返回 false。
+     * <p>3. 兜底策略：热重载后 {@code scheduleReceiverInit -> warmupCaches()} 会立刻把缓存补齐，
+     *    后续调用即恢复正常判定。
+     */
+    static boolean isModuleEnabledCached() {
+        return "1".equals(sModuleEnabledCache);
+    }
+
     /** 纯内存判断防无障碍检测总开关是否开启（热路径严禁触发 Settings IPC）。 */
     static boolean isHideEnabled() {
         return "1".equals(sHideEnableCache);
