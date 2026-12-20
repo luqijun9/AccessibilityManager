@@ -84,7 +84,7 @@
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="⚡ 被动实时监听：系统框架直接推送，0 延迟毫秒级修复\n🔋 0 轮询零开销：无需前后台定时轮询唤醒，极度省电\n🛡️ 免特权授权：无需 Root / Shizuku 与安全设置权限"
+            android:text="⚡ 被动实时监听：系统框架直接推送，0 延迟毫秒级修复\n🔋 0 轮询零开销：无需前后台定时轮询唤醒，极度省电\n🛡️ 免特权授权：无需 Root / Shizuku 与安全设置权限\n🔒 防无障碍检测：可对指定应用隐藏无障碍状态"
             android:textColor="@color/text_secondary"
             android:textSize="12sp"
             android:lineSpacingExtra="3dp"

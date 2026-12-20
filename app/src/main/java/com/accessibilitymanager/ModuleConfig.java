@@ -288,6 +288,13 @@ public final class ModuleConfig {
     public static final String KEY_IGNORE_SYSTEM = "a11y_module_ignore_system";
     public static final String KEY_PAUSE_IN_POWER_SAVE = "a11y_module_pause_power_save";
     public static final String KEY_ONE_KEY_SNAPSHOT = "a11y_module_one_key_snapshot";
+    public static final String KEY_HIDE_ENABLE = "a11y_module_hide_enable";
+    public static final String KEY_HIDE_INSTALLED = "a11y_module_hide_installed";
+    public static final String KEY_HIDE_PACKAGES = "a11y_module_hide_packages";
+
+    public static final String PREF_HIDE_ENABLE = "lsposed_hide_accessibility_enable";
+    public static final String PREF_HIDE_INSTALLED = "lsposed_hide_installed_list";
+    public static final String PREF_HIDE_PACKAGES = "lsposed_hide_accessibility_packages";
 
     private static volatile String sLastSyncedServices = null;
 
@@ -316,6 +323,116 @@ public final class ModuleConfig {
 
     public static boolean isPauseInPowerSave(Context context) {
         return "1".equals(get(context, KEY_PAUSE_IN_POWER_SAVE));
+    }
+
+    /** 原子同步防无障碍检测全部配置（总开关 + 是否隐藏已安装列表 + 隐藏目标包名列表）。 */
+    public static boolean setHideConfig(Context context, boolean enabled,
+            boolean hideInstalled, String packages) {
+        String normalizedPackages = formatHidePackages(parseHidePackages(packages));
+        String enableVal = enabled ? "1" : "0";
+        String installedVal = hideInstalled ? "1" : "0";
+        put(context, KEY_HIDE_ENABLE, enableVal);
+        put(context, KEY_HIDE_INSTALLED, installedVal);
+        put(context, KEY_HIDE_PACKAGES, normalizedPackages);
+        return sendServiceCommandPayload(context,
+                "sync_hide:" + enableVal + "#" + installedVal + "#" + normalizedPackages);
+    }
+
+    public static boolean isHideEnabled(Context context) {
+        return "1".equals(get(context, KEY_HIDE_ENABLE));
+    }
+
+    public static boolean isHideInstalled(Context context) {
+        return "1".equals(get(context, KEY_HIDE_INSTALLED));
+    }
+
+    public static String getHidePackages(Context context) {
+        String value = get(context, KEY_HIDE_PACKAGES);
+        return value == null ? "" : value;
+    }
+
+    /** 解析隐藏无障碍目标包名列表（支持冒号/逗号/空白分隔，去重保序）。 */
+    public static List<String> parseHidePackages(String raw) {
+        List<String> result = new ArrayList<>();
+        if (raw == null || raw.trim().isEmpty()) {
+            return result;
+        }
+        Set<String> seen = new LinkedHashSet<>();
+        for (String token : raw.split("[:;,\\s]+")) {
+            String trimmed = token == null ? "" : token.trim();
+            if (!trimmed.isEmpty() && seen.add(trimmed)) {
+                result.add(trimmed);
+            }
+        }
+        return result;
+    }
+
+    /** 将隐藏无障碍目标包名集合规范化为排序去重的冒号分隔字符串。 */
+    public static String formatHidePackages(java.util.Collection<String> packages) {
+        if (packages == null || packages.isEmpty()) {
+            return "";
+        }
+        java.util.TreeSet<String> sorted = new java.util.TreeSet<>();
+        for (String pkg : packages) {
+            if (pkg == null) {
+                continue;
+            }
+            String trimmed = pkg.trim();
+            if (!trimmed.isEmpty()) {
+                sorted.add(trimmed);
+            }
+        }
+        if (sorted.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (String pkg : sorted) {
+            if (sb.length() > 0) {
+                sb.append(':');
+            }
+            sb.append(pkg);
+        }
+        return sb.toString();
+    }
+
+    public static int countHidePackages(String raw) {
+        return parseHidePackages(raw).size();
+    }
+
+    /**
+     * 统一同步开启 LSPosed 模块模式后的全量配置（供 MainActivity 与 SettingsActivity 共用）。
+     *
+     * <p>1. 解决的真实场景：此前 MainActivity 与 SettingsActivity 各自维护一套开启逻辑，
+     *    MainActivity 路径曾漏同步 toast、pause_in_power_save、triggerScan 与 drainLogs，
+     *    导致从首页模式弹窗进入模块模式后行为与从设置页开启不一致。
+     * <p>2. 兜底策略：无论是否拥有 WRITE_SECURE_SETTINGS，均经由广播 + Settings 双通道下发，
+     *    同时停止普通模式前台保活服务与定时唤醒。
+     */
+    public static boolean syncAllConfigsForLsposedMode(Context context, SharedPreferences sp,
+            String reason) {
+        if (context == null || sp == null) {
+            return false;
+        }
+        boolean written = setEnabled(context, true);
+        setDryRun(context, false);
+        syncManagedServices(context,
+                sp.getString("daemon", ""),
+                sp.getString("whitelist_services", ""),
+                sp.getBoolean("whitelist_global_enable", false),
+                reason);
+        setFixMode(context, sp.getBoolean("fixmode", false),
+                sp.getString("fixmode_disabled_services", ""));
+        setToastEnabled(context, sp.getBoolean("toast", true));
+        setIgnoreSystem(context, sp.getBoolean("ignore_system_crash_trigger", true));
+        setPauseInPowerSave(context, sp.getBoolean("pause_in_power_save", false));
+        setHideConfig(context,
+                sp.getBoolean(PREF_HIDE_ENABLE, false),
+                sp.getBoolean(PREF_HIDE_INSTALLED, false),
+                sp.getString(PREF_HIDE_PACKAGES, ""));
+        triggerScan(context);
+        startLogSync(context);
+        drainLogs(context);
+        return written;
     }
 
     public static String getOneKeySnapshot(Context context) {

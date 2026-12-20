@@ -31,7 +31,7 @@
             android:layout_height="wrap_content"
             android:orientation="vertical">
 
-            <!-- ════════════ 工作模式 ════════════ -->
+            <!-- ════════════ 工作模式（双态卡片选择 + 激活状态徽章） ════════════ -->
             <LinearLayout
                 android:id="@+id/section_work_mode"
                 android:layout_width="match_parent"
@@ -39,6 +39,7 @@
                 android:gravity="center_vertical"
                 android:orientation="horizontal"
                 android:paddingLeft="4dp"
+                android:paddingRight="4dp"
                 android:paddingTop="16dp"
                 android:paddingBottom="8dp">
                 <TextView
@@ -48,7 +49,18 @@
                     android:text="工作模式"
                     android:textColor="@color/text_hint"
                     android:textSize="13sp" />
+                <TextView
+                    android:id="@+id/lsposed_module_badge"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:background="@drawable/bg_badge_recommend"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:text="○ 检测中..."
+                    android:textColor="@color/text_secondary"
+                    android:textSize="12sp" />
             </LinearLayout>
+
             <com.google.android.material.card.MaterialCardView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
@@ -59,216 +71,493 @@
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:orientation="vertical">
+                    android:orientation="vertical"
+                    android:padding="12dp">
 
-                    <!-- LSPosed 模块模式 -->
+                    <!-- 卡片项 1：LSPosed 模块模式 -->
                     <LinearLayout
-                        android:id="@+id/lsposed_mode_row"
+                        android:id="@+id/mode_card_lsposed"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:gravity="center_vertical"
-                        android:minHeight="72dp"
-                        android:paddingLeft="20dp"
-                        android:paddingRight="16dp"
-                        android:paddingTop="12dp"
-                        android:paddingBottom="12dp"
-                        android:background="?android:attr/selectableItemBackground"
+                        android:orientation="vertical"
+                        android:background="@drawable/bg_mode_card"
                         android:clickable="true"
-                        android:focusable="true">
+                        android:focusable="true"
+                        android:padding="14dp"
+                        android:layout_marginBottom="10dp">
 
                         <LinearLayout
-                            android:layout_width="0dp"
+                            android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_weight="1"
-                            android:orientation="vertical"
-                            android:paddingRight="16dp">
+                            android:gravity="center_vertical"
+                            android:orientation="horizontal">
 
                             <TextView
+                                android:id="@+id/mode_lsposed_title"
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
                                 android:text="LSPosed 模块模式"
                                 android:textColor="@color/text_primary"
-                                android:textSize="16sp" />
+                                android:textSize="15sp"
+                                android:textStyle="bold" />
 
                             <TextView
-                                android:id="@+id/lsposed_module_status"
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
-                                android:text="检测中..."
-                                android:textColor="@color/text_secondary"
-                                android:textSize="13sp"
-                                android:layout_marginTop="2dp" />
-                        </LinearLayout>
+                                android:text="推荐"
+                                android:textColor="?attr/colorPrimary"
+                                android:textSize="11sp"
+                                android:textStyle="bold"
+                                android:background="@drawable/bg_badge_recommend"
+                                android:layout_marginStart="8dp" />
 
-                        <com.google.android.material.materialswitch.MaterialSwitch
-                            android:id="@+id/lsposed_mode"
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:clickable="true"
-                            android:focusable="false" />
-                    </LinearLayout>
-
-                    <!-- LSPosed 模式下：强杀应用后重启挂载槽 -->
-                    <LinearLayout
-                        android:id="@+id/work_mode_fixmode_slot"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:orientation="vertical"
-                        android:visibility="gone">
-
-                        <View
-                            android:layout_width="match_parent"
-                            android:layout_height="1dp"
-                            android:layout_marginLeft="20dp"
-                            android:layout_marginRight="16dp"
-                            android:background="@color/divider" />
-                    </LinearLayout>
-
-                    <!-- LSPosed 模式下：忽略系统应用挂载槽（放在调试上方） -->
-                    <LinearLayout
-                        android:id="@+id/work_mode_ignore_system_slot"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:orientation="vertical"
-                        android:visibility="gone">
-
-                        <View
-                            android:layout_width="match_parent"
-                            android:layout_height="1dp"
-                            android:layout_marginLeft="20dp"
-                            android:layout_marginRight="16dp"
-                            android:background="@color/divider" />
-                    </LinearLayout>
-
-                    <!-- LSPosed 模式下：普通省电模式暂停保活（默认关闭） -->
-                    <LinearLayout
-                        android:id="@+id/work_mode_power_save_slot"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:orientation="vertical"
-                        android:visibility="gone">
-
-                        <View
-                            android:layout_width="match_parent"
-                            android:layout_height="1dp"
-                            android:layout_marginLeft="20dp"
-                            android:layout_marginRight="16dp"
-                            android:background="@color/divider" />
-
-                        <LinearLayout
-                            android:id="@+id/pause_in_power_save_row"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:gravity="center_vertical"
-                            android:minHeight="72dp"
-                            android:paddingLeft="20dp"
-                            android:paddingRight="16dp"
-                            android:paddingTop="12dp"
-                            android:paddingBottom="12dp"
-                            android:background="?android:attr/selectableItemBackground"
-                            android:clickable="true"
-                            android:focusable="true">
-
-                            <LinearLayout
+                            <View
                                 android:layout_width="0dp"
-                                android:layout_height="wrap_content"
-                                android:layout_weight="1"
-                                android:orientation="vertical"
-                                android:paddingRight="16dp">
+                                android:layout_height="1dp"
+                                android:layout_weight="1" />
 
-                                <TextView
-                                    android:layout_width="wrap_content"
-                                    android:layout_height="wrap_content"
-                                    android:text="省电模式下暂停保活"
-                                    android:textColor="@color/text_primary"
-                                    android:textSize="16sp" />
-
-                                <TextView
-                                    android:layout_width="wrap_content"
-                                    android:layout_height="wrap_content"
-                                    android:text="开启普通省电时暂停自动保活，关闭后恢复并自动检查崩溃服务（超级省电默认自动暂停与恢复）"
-                                    android:textColor="@color/text_secondary"
-                                    android:textSize="13sp"
-                                    android:layout_marginTop="2dp" />
-                            </LinearLayout>
-
-                            <com.google.android.material.materialswitch.MaterialSwitch
-                                android:id="@+id/pause_in_power_save"
+                            <TextView
+                                android:id="@+id/mode_lsposed_selected"
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
-                                android:clickable="true"
-                                android:focusable="false" />
+                                android:text="✓ 当前使用"
+                                android:textColor="?attr/colorPrimary"
+                                android:textSize="12sp"
+                                android:textStyle="bold"
+                                android:visibility="gone" />
                         </LinearLayout>
+
+                        <TextView
+                            android:id="@+id/lsposed_module_status"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="系统底层实时接管 · 0 轮询省电 · 支持防无障碍检测"
+                            android:textColor="@color/text_secondary"
+                            android:textSize="12sp"
+                            android:lineSpacingExtra="2dp"
+                            android:layout_marginTop="5dp" />
                     </LinearLayout>
 
-                    <!-- 调试工具：模拟服务崩溃（仅 LSPosed 模块模式 Debug 包） -->
+                    <!-- 卡片项 2：普通检测模式 -->
                     <LinearLayout
-                        android:id="@+id/debug_tools_row"
+                        android:id="@+id/mode_card_normal"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:orientation="vertical"
-                        android:visibility="gone">
-
-                        <View
-                            android:layout_width="match_parent"
-                            android:layout_height="1dp"
-                            android:layout_marginLeft="20dp"
-                            android:layout_marginRight="16dp"
-                            android:background="@color/divider" />
+                        android:background="@drawable/bg_mode_card"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:padding="14dp">
 
                         <LinearLayout
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:gravity="center_vertical"
-                            android:minHeight="72dp"
-                            android:paddingLeft="20dp"
-                            android:paddingRight="16dp"
-                            android:paddingTop="12dp"
-                            android:paddingBottom="12dp"
-                            android:background="?android:attr/selectableItemBackground">
-
-                            <LinearLayout
-                                android:layout_width="0dp"
-                                android:layout_height="wrap_content"
-                                android:layout_weight="1"
-                                android:orientation="vertical"
-                                android:paddingRight="16dp">
-
-                                <TextView
-                                    android:layout_width="wrap_content"
-                                    android:layout_height="wrap_content"
-                                    android:text="调试工具：模拟服务崩溃"
-                                    android:textColor="@color/text_primary"
-                                    android:textSize="16sp" />
-
-                                <TextView
-                                    android:layout_width="wrap_content"
-                                    android:layout_height="wrap_content"
-                                    android:text="选择已启用的无障碍服务，让模块杀掉它所属应用的进程"
-                                    android:textColor="@color/text_secondary"
-                                    android:textSize="13sp"
-                                    android:layout_marginTop="2dp" />
-
-                                <TextView
-                                    android:id="@+id/debug_tools_status"
-                                    android:layout_width="wrap_content"
-                                    android:layout_height="wrap_content"
-                                    android:text="仅模块模式可用"
-                                    android:textColor="@color/text_secondary"
-                                    android:textSize="12sp"
-                                    android:layout_marginTop="4dp" />
-                            </LinearLayout>
+                            android:orientation="horizontal">
 
                             <TextView
+                                android:id="@+id/mode_normal_title"
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
-                                android:text="›"
-                                android:textColor="@color/text_secondary"
-                                android:textSize="22sp" />
+                                android:text="普通检测模式（应用层）"
+                                android:textColor="@color/text_primary"
+                                android:textSize="15sp"
+                                android:textStyle="bold" />
+
+                            <View
+                                android:layout_width="0dp"
+                                android:layout_height="1dp"
+                                android:layout_weight="1" />
+
+                            <TextView
+                                android:id="@+id/mode_normal_selected"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="✓ 当前使用"
+                                android:textColor="?attr/colorPrimary"
+                                android:textSize="12sp"
+                                android:textStyle="bold"
+                                android:visibility="gone" />
                         </LinearLayout>
+
+                        <TextView
+                            android:id="@+id/mode_normal_desc"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="基于 DUMP / Shizuku 主动检测，无需 Xposed 框架"
+                            android:textColor="@color/text_secondary"
+                            android:textSize="12sp"
+                            android:lineSpacingExtra="2dp"
+                            android:layout_marginTop="5dp" />
                     </LinearLayout>
+
+                    <!-- 模块已激活但仍处普通模式时的快捷提示 -->
+                    <TextView
+                        android:id="@+id/lsposed_switch_hint"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:paddingLeft="4dp"
+                        android:paddingRight="4dp"
+                        android:text="已检测到 LSPosed 模块已激活，点击上方「LSPosed 模块模式」卡片即可一键切换"
+                        android:textColor="?attr/colorPrimary"
+                        android:textSize="12sp"
+                        android:visibility="gone" />
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>
+
+            <!-- ════════════ LSPosed 模块功能（仅 LSPosed 模式显示，独立卡片分层更清晰） ════════════ -->
+            <LinearLayout
+                android:id="@+id/lsposed_features_section_container"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:visibility="gone">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingLeft="4dp"
+                    android:paddingTop="16dp"
+                    android:paddingBottom="8dp">
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="LSPosed 模块功能"
+                        android:textColor="@color/text_hint"
+                        android:textSize="13sp" />
+                </LinearLayout>
+
+                <com.google.android.material.card.MaterialCardView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    app:cardCornerRadius="16dp"
+                    app:cardElevation="0dp"
+                    app:strokeWidth="0dp"
+                    app:cardBackgroundColor="?attr/colorSurfaceContainer">
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical">
+
+                        <!-- 防无障碍检测（隐藏无障碍） -->
+                        <LinearLayout
+                            android:id="@+id/hide_a11y_wrapper"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:orientation="vertical">
+
+                            <LinearLayout
+                                android:id="@+id/hide_a11y_row"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:gravity="center_vertical"
+                                android:minHeight="72dp"
+                                android:paddingLeft="20dp"
+                                android:paddingRight="16dp"
+                                android:paddingTop="12dp"
+                                android:paddingBottom="12dp"
+                                android:background="?android:attr/selectableItemBackground"
+                                android:clickable="true"
+                                android:focusable="true">
+
+                                <LinearLayout
+                                    android:layout_width="0dp"
+                                    android:layout_height="wrap_content"
+                                    android:layout_weight="1"
+                                    android:orientation="vertical"
+                                    android:paddingRight="16dp">
+
+                                    <TextView
+                                        android:layout_width="wrap_content"
+                                        android:layout_height="wrap_content"
+                                        android:text="防无障碍检测"
+                                        android:textColor="@color/text_primary"
+                                        android:textSize="16sp" />
+
+                                    <TextView
+                                        android:id="@+id/hide_a11y_desc"
+                                        android:layout_width="wrap_content"
+                                        android:layout_height="wrap_content"
+                                        android:text="对指定应用隐藏无障碍状态（关闭或空名单时零额外开销）"
+                                        android:textColor="@color/text_secondary"
+                                        android:textSize="13sp"
+                                        android:layout_marginTop="2dp" />
+                                </LinearLayout>
+
+                                <com.google.android.material.materialswitch.MaterialSwitch
+                                    android:id="@+id/hide_a11y_switch"
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="wrap_content"
+                                    android:clickable="true"
+                                    android:focusable="false" />
+                            </LinearLayout>
+
+                            <!-- 子设置 1：选择隐藏无障碍的目标应用 -->
+                            <LinearLayout
+                                android:id="@+id/hide_a11y_apps_layout"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:gravity="center_vertical"
+                                android:visibility="gone"
+                                android:minHeight="64dp"
+                                android:paddingLeft="20dp"
+                                android:paddingRight="16dp"
+                                android:paddingTop="8dp"
+                                android:paddingBottom="8dp"
+                                android:background="?android:attr/selectableItemBackground"
+                                android:clickable="true"
+                                android:focusable="true">
+
+                                <LinearLayout
+                                    android:layout_width="0dp"
+                                    android:layout_height="wrap_content"
+                                    android:layout_weight="1"
+                                    android:orientation="vertical"
+                                    android:paddingRight="16dp">
+
+                                    <TextView
+                                        android:layout_width="wrap_content"
+                                        android:layout_height="wrap_content"
+                                        android:text="选择防检测目标应用"
+                                        android:textColor="@color/text_primary"
+                                        android:textSize="15sp" />
+
+                                    <TextView
+                                        android:id="@+id/hide_a11y_apps_desc"
+                                        android:layout_width="wrap_content"
+                                        android:layout_height="wrap_content"
+                                        android:text="未选择应用，点击选择需要隐藏无障碍的应用"
+                                        android:textColor="@color/text_secondary"
+                                        android:textSize="13sp"
+                                        android:layout_marginTop="2dp" />
+                                </LinearLayout>
+
+                                <com.google.android.material.button.MaterialButton
+                                    android:id="@+id/hide_a11y_apps_btn"
+                                    style="@style/Widget.Material3.Button"
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="wrap_content"
+                                    android:minWidth="0dp"
+                                    android:paddingLeft="16dp"
+                                    android:paddingRight="16dp"
+                                    android:text="设置"
+                                    android:textSize="14sp" />
+                            </LinearLayout>
+
+                            <!-- 子设置 2：同时隐藏已安装无障碍服务列表（可选深度隐藏） -->
+                            <LinearLayout
+                                android:id="@+id/hide_a11y_installed_layout"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:gravity="center_vertical"
+                                android:visibility="gone"
+                                android:minHeight="64dp"
+                                android:paddingLeft="20dp"
+                                android:paddingRight="16dp"
+                                android:paddingTop="8dp"
+                                android:paddingBottom="10dp"
+                                android:background="?android:attr/selectableItemBackground"
+                                android:clickable="true"
+                                android:focusable="true">
+
+                                <LinearLayout
+                                    android:layout_width="0dp"
+                                    android:layout_height="wrap_content"
+                                    android:layout_weight="1"
+                                    android:orientation="vertical"
+                                    android:paddingRight="16dp">
+
+                                    <TextView
+                                        android:layout_width="wrap_content"
+                                        android:layout_height="wrap_content"
+                                        android:text="同时隐藏已安装列表"
+                                        android:textColor="@color/text_primary"
+                                        android:textSize="15sp" />
+
+                                    <TextView
+                                        android:layout_width="wrap_content"
+                                        android:layout_height="wrap_content"
+                                        android:text="同时屏蔽 getInstalledAccessibilityServiceList，深度防止扫描"
+                                        android:textColor="@color/text_secondary"
+                                        android:textSize="12sp"
+                                        android:layout_marginTop="2dp" />
+                                </LinearLayout>
+
+                                <com.google.android.material.materialswitch.MaterialSwitch
+                                    android:id="@+id/hide_a11y_installed_switch"
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="wrap_content"
+                                    android:clickable="true"
+                                    android:focusable="false" />
+                            </LinearLayout>
+                        </LinearLayout>
+
+                        <!-- LSPosed 模式下：强杀应用后重启挂载槽 -->
+                        <LinearLayout
+                            android:id="@+id/work_mode_fixmode_slot"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:orientation="vertical"
+                            android:visibility="gone">
+
+                            <View
+                                android:layout_width="match_parent"
+                                android:layout_height="1dp"
+                                android:layout_marginLeft="20dp"
+                                android:layout_marginRight="16dp"
+                                android:background="@color/divider" />
+                        </LinearLayout>
+
+                        <!-- LSPosed 模式下：忽略系统应用挂载槽 -->
+                        <LinearLayout
+                            android:id="@+id/work_mode_ignore_system_slot"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:orientation="vertical"
+                            android:visibility="gone">
+
+                            <View
+                                android:layout_width="match_parent"
+                                android:layout_height="1dp"
+                                android:layout_marginLeft="20dp"
+                                android:layout_marginRight="16dp"
+                                android:background="@color/divider" />
+                        </LinearLayout>
+
+                        <!-- LSPosed 模式下：普通省电模式暂停保活（默认关闭） -->
+                        <LinearLayout
+                            android:id="@+id/work_mode_power_save_slot"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:orientation="vertical"
+                            android:visibility="gone">
+
+                            <View
+                                android:layout_width="match_parent"
+                                android:layout_height="1dp"
+                                android:layout_marginLeft="20dp"
+                                android:layout_marginRight="16dp"
+                                android:background="@color/divider" />
+
+                            <LinearLayout
+                                android:id="@+id/pause_in_power_save_row"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:gravity="center_vertical"
+                                android:minHeight="72dp"
+                                android:paddingLeft="20dp"
+                                android:paddingRight="16dp"
+                                android:paddingTop="12dp"
+                                android:paddingBottom="12dp"
+                                android:background="?android:attr/selectableItemBackground"
+                                android:clickable="true"
+                                android:focusable="true">
+
+                                <LinearLayout
+                                    android:layout_width="0dp"
+                                    android:layout_height="wrap_content"
+                                    android:layout_weight="1"
+                                    android:orientation="vertical"
+                                    android:paddingRight="16dp">
+
+                                    <TextView
+                                        android:layout_width="wrap_content"
+                                        android:layout_height="wrap_content"
+                                        android:text="省电模式下暂停保活"
+                                        android:textColor="@color/text_primary"
+                                        android:textSize="16sp" />
+
+                                    <TextView
+                                        android:layout_width="wrap_content"
+                                        android:layout_height="wrap_content"
+                                        android:text="开启普通省电时暂停自动保活，关闭后恢复并自动检查崩溃服务（超级省电默认自动暂停与恢复）"
+                                        android:textColor="@color/text_secondary"
+                                        android:textSize="13sp"
+                                        android:layout_marginTop="2dp" />
+                                </LinearLayout>
+
+                                <com.google.android.material.materialswitch.MaterialSwitch
+                                    android:id="@+id/pause_in_power_save"
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="wrap_content"
+                                    android:clickable="true"
+                                    android:focusable="false" />
+                            </LinearLayout>
+                        </LinearLayout>
+
+                        <!-- 调试工具：模拟服务崩溃（仅 LSPosed 模块模式 Debug 包） -->
+                        <LinearLayout
+                            android:id="@+id/debug_tools_row"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:orientation="vertical"
+                            android:visibility="gone">
+
+                            <View
+                                android:layout_width="match_parent"
+                                android:layout_height="1dp"
+                                android:layout_marginLeft="20dp"
+                                android:layout_marginRight="16dp"
+                                android:background="@color/divider" />
+
+                            <LinearLayout
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:gravity="center_vertical"
+                                android:minHeight="72dp"
+                                android:paddingLeft="20dp"
+                                android:paddingRight="16dp"
+                                android:paddingTop="12dp"
+                                android:paddingBottom="12dp"
+                                android:background="?android:attr/selectableItemBackground">
+
+                                <LinearLayout
+                                    android:layout_width="0dp"
+                                    android:layout_height="wrap_content"
+                                    android:layout_weight="1"
+                                    android:orientation="vertical"
+                                    android:paddingRight="16dp">
+
+                                    <TextView
+                                        android:layout_width="wrap_content"
+                                        android:layout_height="wrap_content"
+                                        android:text="调试工具：模拟服务崩溃"
+                                        android:textColor="@color/text_primary"
+                                        android:textSize="16sp" />
+
+                                    <TextView
+                                        android:layout_width="wrap_content"
+                                        android:layout_height="wrap_content"
+                                        android:text="选择已启用的无障碍服务，让模块杀掉它所属应用的进程"
+                                        android:textColor="@color/text_secondary"
+                                        android:textSize="13sp"
+                                        android:layout_marginTop="2dp" />
+
+                                    <TextView
+                                        android:id="@+id/debug_tools_status"
+                                        android:layout_width="wrap_content"
+                                        android:layout_height="wrap_content"
+                                        android:text="仅模块模式可用"
+                                        android:textColor="@color/text_secondary"
+                                        android:textSize="12sp"
+                                        android:layout_marginTop="4dp" />
+                                </LinearLayout>
+
+                                <TextView
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="wrap_content"
+                                    android:text="›"
+                                    android:textColor="@color/text_secondary"
+                                    android:textSize="22sp" />
+                            </LinearLayout>
+                        </LinearLayout>
+                    </LinearLayout>
+                </com.google.android.material.card.MaterialCardView>
+            </LinearLayout>
 
             <LinearLayout
                 android:layout_width="match_parent"

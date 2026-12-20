@@ -53,18 +53,22 @@ public class SettingsActivity extends AppCompatActivity {
     private MaterialSwitch switchCrashFix, switchUnlockCrashCheck, switchNotifyCrashCheck, switchFixMode;
     private MaterialSwitch switchPeriodicCheck, switchWakeIdle, switchIgnoreSystemCrash;
     private MaterialSwitch switchAutoUpdate;
-    private MaterialSwitch switchLsposedMode, switchPauseInPowerSave;
-    private View lsposedModeRow, pauseInPowerSaveRow, crashFixRow, crashFixFixmodeDivider, fixmodeRow, crashFixSectionContainer;
+    private MaterialSwitch switchPauseInPowerSave, switchHideA11y, switchHideA11yInstalled;
+    private View modeCardLsposed, modeCardNormal, lsposedFeaturesSectionContainer;
+    private View pauseInPowerSaveRow, crashFixRow, crashFixFixmodeDivider, fixmodeRow, crashFixSectionContainer;
+    private View hideA11yRow, hideA11yAppsLayout, hideA11yAppsBtn, hideA11yInstalledLayout;
     private LinearLayout workModeFixmodeSlot, normalModeFixmodeSlot;
     private LinearLayout workModeIgnoreSystemSlot, normalModeIgnoreSystemSlot, workModePowerSaveSlot;
     private View ignoreSystemWrapper;
     private TextView ignoreSystemTitle, ignoreSystemDesc;
-    private TextView lsposedModuleStatus, fixmodeDesc;
+    private TextView lsposedModuleBadge, lsposedModuleStatus, lsposedSwitchHint,
+            modeLsposedSelected, modeNormalSelected, fixmodeDesc, hideA11yDesc, hideA11yAppsDesc;
     private View debugToolsRow;
     private TextView debugToolsStatus;
     private android.widget.CompoundButton.OnCheckedChangeListener mCrashFixListener;
-    private android.widget.CompoundButton.OnCheckedChangeListener mModuleModeListener;
     private android.widget.CompoundButton.OnCheckedChangeListener mNotifyCrashCheckListener;
+    private android.widget.CompoundButton.OnCheckedChangeListener mHideA11yListener;
+    private android.widget.CompoundButton.OnCheckedChangeListener mHideA11yInstalledListener;
     private LinearLayout crashDependentLayout, fixmodeServicesLayout, periodicSubLayout,
             notifyCrashEnableLayout, notifyCrashAppsLayout;
     private View fixmodeServicesBtn, notifyCrashAppsBtn;
@@ -287,9 +291,22 @@ public class SettingsActivity extends AppCompatActivity {
         ignoreSystemWrapper = findViewById(R.id.ignore_system_wrapper);
         ignoreSystemTitle = findViewById(R.id.ignore_system_title);
         ignoreSystemDesc = findViewById(R.id.ignore_system_desc);
-        switchLsposedMode = findViewById(R.id.lsposed_mode);
-        lsposedModeRow = findViewById(R.id.lsposed_mode_row);
+        modeCardLsposed = findViewById(R.id.mode_card_lsposed);
+        modeCardNormal = findViewById(R.id.mode_card_normal);
+        modeLsposedSelected = findViewById(R.id.mode_lsposed_selected);
+        modeNormalSelected = findViewById(R.id.mode_normal_selected);
+        lsposedModuleBadge = findViewById(R.id.lsposed_module_badge);
         lsposedModuleStatus = findViewById(R.id.lsposed_module_status);
+        lsposedSwitchHint = findViewById(R.id.lsposed_switch_hint);
+        lsposedFeaturesSectionContainer = findViewById(R.id.lsposed_features_section_container);
+        hideA11yRow = findViewById(R.id.hide_a11y_row);
+        switchHideA11y = findViewById(R.id.hide_a11y_switch);
+        hideA11yDesc = findViewById(R.id.hide_a11y_desc);
+        hideA11yAppsLayout = findViewById(R.id.hide_a11y_apps_layout);
+        hideA11yAppsDesc = findViewById(R.id.hide_a11y_apps_desc);
+        hideA11yAppsBtn = findViewById(R.id.hide_a11y_apps_btn);
+        hideA11yInstalledLayout = findViewById(R.id.hide_a11y_installed_layout);
+        switchHideA11yInstalled = findViewById(R.id.hide_a11y_installed_switch);
         debugToolsRow = findViewById(R.id.debug_tools_row);
         debugToolsStatus = findViewById(R.id.debug_tools_status);
         switchUnlockCrashCheck = findViewById(R.id.unlock_crash_check);
@@ -331,7 +348,6 @@ public class SettingsActivity extends AppCompatActivity {
         switchDelayDaemon.setChecked(sp.getBoolean("delay_daemon", false));
         switchManualCloseDaemon.setChecked(sp.getBoolean("manual_close_daemon", false));
         boolean lsposedMode = sp.getBoolean("lsposed_mode", false);
-        switchLsposedMode.setChecked(lsposedMode);
         switchCrashFix.setChecked(!lsposedMode && sp.getBoolean("crashfix", false));
         switchUnlockCrashCheck.setChecked(sp.getBoolean("unlock_crash_check", false));
         switchNotifyCrashCheck.setChecked(sp.getBoolean(NotificationMonitorService.KEY_NOTIFY_CRASH_CHECK, false));
@@ -354,6 +370,23 @@ public class SettingsActivity extends AppCompatActivity {
         if (lsposedMode && ModuleConfig.isPauseInPowerSave(this) != pauseInPowerSave) {
             ModuleConfig.setPauseInPowerSave(this, pauseInPowerSave);
         }
+        boolean hideEnable = sp.getBoolean(ModuleConfig.PREF_HIDE_ENABLE, false);
+        boolean hideInstalled = sp.getBoolean(ModuleConfig.PREF_HIDE_INSTALLED, false);
+        String hidePackages = sp.getString(ModuleConfig.PREF_HIDE_PACKAGES, "");
+        if (switchHideA11y != null) {
+            switchHideA11y.setChecked(hideEnable);
+        }
+        if (switchHideA11yInstalled != null) {
+            switchHideA11yInstalled.setChecked(hideInstalled);
+        }
+        if (lsposedMode
+                && (ModuleConfig.isHideEnabled(this) != hideEnable
+                || ModuleConfig.isHideInstalled(this) != hideInstalled
+                || !ModuleConfig.formatHidePackages(ModuleConfig.parseHidePackages(hidePackages))
+                        .equals(ModuleConfig.getHidePackages(this)))) {
+            ModuleConfig.setHideConfig(this, hideEnable, hideInstalled, hidePackages);
+        }
+        refreshHideA11yUi();
         intervalLabel.setText(sp.getInt("periodic_check_interval", 10) + "分钟");
 
         SharedPreferences mainSp = getSharedPreferences("Main", Context.MODE_PRIVATE);
@@ -449,10 +482,78 @@ public class SettingsActivity extends AppCompatActivity {
             crashFixRow.setOnClickListener(v -> switchCrashFix.toggle());
         }
 
-        // LSPosed 模块模式
-        mModuleModeListener = (btn, checked) -> handleLsposedModeChanged(checked);
-        switchLsposedMode.setOnCheckedChangeListener(mModuleModeListener);
-        lsposedModeRow.setOnClickListener(v -> switchLsposedMode.toggle());
+        // 工作模式双态卡片切换
+        if (modeCardLsposed != null) {
+            modeCardLsposed.setOnClickListener(v -> {
+                boolean alreadyLsposed = sp.getBoolean("lsposed_mode", false);
+                if (alreadyLsposed) {
+                    if (!ModuleConfig.isModuleLoaded(SettingsActivity.this)) {
+                        ModuleConfig.requestModuleHeartbeat(SettingsActivity.this, this::refreshLsposedModeUi);
+                        ModuleConfig.showLsposedNotActivatedDialog(SettingsActivity.this, null);
+                    }
+                    return;
+                }
+                handleLsposedModeChanged(true);
+            });
+        }
+        if (modeCardNormal != null) {
+            modeCardNormal.setOnClickListener(v -> {
+                if (!sp.getBoolean("lsposed_mode", false)) {
+                    return;
+                }
+                handleLsposedModeChanged(false);
+            });
+        }
+        if (lsposedModuleBadge != null) {
+            lsposedModuleBadge.setOnClickListener(v -> {
+                if (ModuleConfig.isModuleLoaded(SettingsActivity.this)) {
+                    Toast.makeText(SettingsActivity.this,
+                            "LSPosed 模块已在本次开机正常加载生效（支持自动热重载）",
+                            Toast.LENGTH_SHORT).show();
+                } else {
+                    ModuleConfig.requestModuleHeartbeat(SettingsActivity.this, this::refreshLsposedModeUi);
+                    ModuleConfig.showLsposedNotActivatedDialog(SettingsActivity.this, null);
+                }
+            });
+        }
+
+        // 防无障碍检测（隐藏无障碍）
+        mHideA11yListener = (btn, checked) -> {
+            sp.edit().putBoolean(ModuleConfig.PREF_HIDE_ENABLE, checked).apply();
+            boolean hideInstalled = sp.getBoolean(ModuleConfig.PREF_HIDE_INSTALLED, false);
+            String hidePackages = sp.getString(ModuleConfig.PREF_HIDE_PACKAGES, "");
+            ModuleConfig.setHideConfig(SettingsActivity.this, checked, hideInstalled, hidePackages);
+            refreshHideA11yUi();
+            if (checked && ModuleConfig.countHidePackages(hidePackages) == 0) {
+                showHideAccessibilityAppsDialog();
+            }
+        };
+        if (switchHideA11y != null) {
+            switchHideA11y.setOnCheckedChangeListener(mHideA11yListener);
+        }
+        if (hideA11yRow != null && switchHideA11y != null) {
+            hideA11yRow.setOnClickListener(v -> switchHideA11y.toggle());
+        }
+        if (hideA11yAppsLayout != null) {
+            hideA11yAppsLayout.setOnClickListener(v -> showHideAccessibilityAppsDialog());
+        }
+        if (hideA11yAppsBtn != null) {
+            hideA11yAppsBtn.setOnClickListener(v -> showHideAccessibilityAppsDialog());
+        }
+        mHideA11yInstalledListener = (btn, checked) -> {
+            sp.edit().putBoolean(ModuleConfig.PREF_HIDE_INSTALLED, checked).apply();
+            ModuleConfig.setHideConfig(SettingsActivity.this,
+                    sp.getBoolean(ModuleConfig.PREF_HIDE_ENABLE, false),
+                    checked,
+                    sp.getString(ModuleConfig.PREF_HIDE_PACKAGES, ""));
+        };
+        if (switchHideA11yInstalled != null) {
+            switchHideA11yInstalled.setOnCheckedChangeListener(mHideA11yInstalledListener);
+        }
+        if (hideA11yInstalledLayout != null && switchHideA11yInstalled != null) {
+            hideA11yInstalledLayout.setOnClickListener(v -> switchHideA11yInstalled.toggle());
+        }
+
         if (switchPauseInPowerSave != null) {
             switchPauseInPowerSave.setOnCheckedChangeListener((btn, checked) -> {
                 sp.edit().putBoolean("pause_in_power_save", checked).apply();
@@ -997,6 +1098,9 @@ public class SettingsActivity extends AppCompatActivity {
             }
             fixmodeWrapper.setVisibility(showFixModeSection ? View.VISIBLE : View.GONE);
         }
+        if (lsposedFeaturesSectionContainer != null) {
+            lsposedFeaturesSectionContainer.setVisibility(lsposedMode ? View.VISIBLE : View.GONE);
+        }
         if (workModeFixmodeSlot != null) {
             workModeFixmodeSlot.setVisibility(lsposedMode ? View.VISIBLE : View.GONE);
         }
@@ -1088,13 +1192,6 @@ public class SettingsActivity extends AppCompatActivity {
             boolean loaded = ModuleConfig.isModuleLoaded(this);
             if (!loaded) {
                 ModuleConfig.requestModuleHeartbeat(this, this::refreshLsposedModeUi);
-                if (mModuleModeListener != null) {
-                    switchLsposedMode.setOnCheckedChangeListener(null);
-                }
-                switchLsposedMode.setChecked(false);
-                if (mModuleModeListener != null) {
-                    switchLsposedMode.setOnCheckedChangeListener(mModuleModeListener);
-                }
                 ModuleConfig.showLsposedNotActivatedDialog(this, null);
                 return;
             }
@@ -1102,6 +1199,7 @@ public class SettingsActivity extends AppCompatActivity {
             boolean prevCrashFix = sp.getBoolean("crashfix", false);
             boolean prevFixMode = sp.getBoolean("fixmode", false);
             sp.edit().putBoolean("lsposed_mode", true)
+                    .putBoolean("mode_chosen", true)
                     .putBoolean("crashfix_before_lsposed", prevCrashFix)
                     .putBoolean("fixmode_before_lsposed", prevFixMode)
                     .putBoolean("crashfix", false)
@@ -1109,21 +1207,7 @@ public class SettingsActivity extends AppCompatActivity {
                     .apply();
             setCrashFixCheckedSilently(false);
 
-            boolean written = ModuleConfig.setEnabled(this, true);
-            ModuleConfig.setDryRun(this, false);
-            ModuleConfig.syncManagedServices(this,
-                    sp.getString("daemon", ""),
-                    sp.getString("whitelist_services", ""),
-                    sp.getBoolean("whitelist_global_enable", false),
-                    "开启模块模式");
-            ModuleConfig.setFixMode(this, sp.getBoolean("fixmode", false),
-                    sp.getString("fixmode_disabled_services", ""));
-            ModuleConfig.setToastEnabled(this, sp.getBoolean("toast", true));
-            ModuleConfig.setIgnoreSystem(this, sp.getBoolean("ignore_system_crash_trigger", true));
-            ModuleConfig.setPauseInPowerSave(this, sp.getBoolean("pause_in_power_save", false));
-            ModuleConfig.triggerScan(this);
-            ModuleConfig.startLogSync(this);
-            ModuleConfig.drainLogs(this);
+            boolean written = ModuleConfig.syncAllConfigsForLsposedMode(this, sp, "开启模块模式");
             TimerReceiver.cancel(this, "LSPosed 模块模式");
             // 普通模式的前台保活服务在模块模式下没有职责，停掉以减少常驻通知/前台服务耗电。
             stopService(new Intent(this, daemonService.class));
@@ -1131,7 +1215,7 @@ public class SettingsActivity extends AppCompatActivity {
             LogUtil.log(this, "[模块] 开启 LSPosed 模式 loaded=" + loaded
                     + " enableWritten=" + written
                     + " managed=" + ModuleConfig.getManagedServices(this));
-            Toast.makeText(this, "LSPosed 模块模式已开启，崩溃修复由模块接管", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, "已切换为 LSPosed 模块模式，由系统底层接管", Toast.LENGTH_SHORT).show();
         } else {
             ShellUtil.reset();
             boolean restoreCrashFix = sp.getBoolean("crashfix_before_lsposed", false)
@@ -1141,6 +1225,7 @@ public class SettingsActivity extends AppCompatActivity {
                 currentFixMode = sp.getBoolean("fixmode_before_lsposed", false) && ShellUtil.hasAnyPermission();
             }
             sp.edit().putBoolean("lsposed_mode", false)
+                    .putBoolean("mode_chosen", true)
                     .putBoolean("crashfix", restoreCrashFix)
                     .putBoolean("fixmode", currentFixMode)
                     .apply();
@@ -1167,9 +1252,10 @@ public class SettingsActivity extends AppCompatActivity {
                 }
             }
             LogUtil.log(this, "[模块] 关闭 LSPosed 模式, 恢复崩溃检测=" + restoreCrashFix);
-            Toast.makeText(this, "已切回应用层崩溃检测", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, "已切回普通检测模式（应用层）", Toast.LENGTH_SHORT).show();
         }
         refreshLsposedModeUi();
+        refreshHideA11yUi();
         refreshCrashFixDependent();
     }
 
@@ -1184,32 +1270,52 @@ public class SettingsActivity extends AppCompatActivity {
     }
 
     private void refreshLsposedModeUi() {
-        if (switchLsposedMode == null || lsposedModuleStatus == null) {
-            return;
-        }
         boolean mode = sp.getBoolean("lsposed_mode", false);
-        if (switchLsposedMode.isChecked() != mode) {
-            if (mModuleModeListener != null) {
-                switchLsposedMode.setOnCheckedChangeListener(null);
-            }
-            switchLsposedMode.setChecked(mode);
-            if (mModuleModeListener != null) {
-                switchLsposedMode.setOnCheckedChangeListener(mModuleModeListener);
-            }
-        }
-
         boolean loaded = ModuleConfig.isModuleLoaded(this);
         if (!loaded) {
             ModuleConfig.requestModuleHeartbeat(this, this::refreshLsposedModeUi);
         }
-        if (mode) {
-            lsposedModuleStatus.setText(loaded
-                    ? "已启用：由模块服务接管崩溃检测和服务开关，崩溃检测无需主动检测，定时检测等设置项将自动关闭"
-                    : "未生效：模块未加载，请在 LSPosed 启用后重启");
-        } else if (!loaded) {
-            lsposedModuleStatus.setText("未激活：需在 LSPosed 勾选并重启手机生效（开启后由模块服务接管崩溃检测和服务开关，崩溃检测无需主动检测，定时检测等设置项将自动关闭）");
-        } else {
-            lsposedModuleStatus.setText("已激活：开启后由模块服务接管崩溃检测和服务开关，崩溃检测无需主动检测，定时检测等设置项将自动关闭");
+
+        android.util.TypedValue primaryTv = new android.util.TypedValue();
+        getTheme().resolveAttribute(com.google.android.material.R.attr.colorPrimary, primaryTv, true);
+        int colorPrimary = primaryTv.data;
+
+        if (lsposedModuleBadge != null) {
+            if (loaded) {
+                lsposedModuleBadge.setText("● 模块已激活");
+                lsposedModuleBadge.setTextColor(colorPrimary);
+            } else {
+                lsposedModuleBadge.setText("○ 模块未激活");
+                lsposedModuleBadge.setTextColor(getResources().getColor(R.color.text_secondary));
+            }
+        }
+        if (modeCardLsposed != null) {
+            modeCardLsposed.setBackgroundResource(
+                    mode ? R.drawable.bg_mode_card_selected : R.drawable.bg_mode_card);
+        }
+        if (modeCardNormal != null) {
+            modeCardNormal.setBackgroundResource(
+                    mode ? R.drawable.bg_mode_card : R.drawable.bg_mode_card_selected);
+        }
+        if (modeLsposedSelected != null) {
+            modeLsposedSelected.setVisibility(mode ? View.VISIBLE : View.GONE);
+            modeLsposedSelected.setText(loaded ? "✓ 当前使用" : "⚠ 未生效");
+            modeLsposedSelected.setTextColor(loaded ? colorPrimary : Color.parseColor("#D84315"));
+        }
+        if (modeNormalSelected != null) {
+            modeNormalSelected.setVisibility(mode ? View.GONE : View.VISIBLE);
+        }
+        if (lsposedModuleStatus != null) {
+            if (mode && !loaded) {
+                lsposedModuleStatus.setText("本次开机未检测到模块加载，请在 LSPosed 勾选「系统框架」并重启生效");
+            } else if (!mode && !loaded) {
+                lsposedModuleStatus.setText("需在 LSPosed 启用并勾选「系统框架」后重启 · 支持 0 轮询保活与防无障碍检测");
+            } else {
+                lsposedModuleStatus.setText("系统底层实时接管 · 0 轮询省电 · 支持防无障碍检测与自动热重载");
+            }
+        }
+        if (lsposedSwitchHint != null) {
+            lsposedSwitchHint.setVisibility((!mode && loaded) ? View.VISIBLE : View.GONE);
         }
 
         if (debugToolsRow != null) {
@@ -1222,6 +1328,241 @@ public class SettingsActivity extends AppCompatActivity {
                 }
             }
         }
+    }
+
+    private void refreshHideA11yUi() {
+        boolean hideEnable = sp.getBoolean(ModuleConfig.PREF_HIDE_ENABLE, false);
+        String pkgs = sp.getString(ModuleConfig.PREF_HIDE_PACKAGES, "");
+        int count = ModuleConfig.countHidePackages(pkgs);
+
+        if (hideA11yDesc != null) {
+            if (!hideEnable) {
+                hideA11yDesc.setText("对指定应用隐藏无障碍状态（关闭或空名单时零额外开销）");
+            } else if (count == 0) {
+                hideA11yDesc.setText("已开启 · 尚未选择目标应用（当前零开销放行）");
+            } else {
+                hideA11yDesc.setText("已开启 · 正在对 " + count + " 个应用隐藏无障碍状态");
+            }
+        }
+        if (hideA11yAppsLayout != null) {
+            hideA11yAppsLayout.setVisibility(hideEnable ? View.VISIBLE : View.GONE);
+        }
+        if (hideA11yInstalledLayout != null) {
+            hideA11yInstalledLayout.setVisibility(hideEnable ? View.VISIBLE : View.GONE);
+        }
+        if (hideA11yAppsDesc != null) {
+            if (count > 0) {
+                hideA11yAppsDesc.setText("已选择 " + count + " 个应用，修改后实时生效（无需重启）");
+            } else {
+                hideA11yAppsDesc.setText("未选择应用，点击选择需要隐藏无障碍的目标应用");
+            }
+        }
+    }
+
+    private void showHideAccessibilityAppsDialog() {
+        View dialogView = getLayoutInflater().inflate(R.layout.dialog_hide_apps, null);
+        EditText editSearch = dialogView.findViewById(R.id.edit_search_hide_app);
+        android.widget.CheckBox checkShowSystem = dialogView.findViewById(R.id.check_show_system_apps);
+        TextView tvSelectedCount = dialogView.findViewById(R.id.tv_hide_selected_count);
+        View progressView = dialogView.findViewById(R.id.progress_hide_apps);
+        ListView listView = dialogView.findViewById(R.id.list_hide_apps);
+
+        final java.util.Set<String> selectedSet = new java.util.LinkedHashSet<>(
+                ModuleConfig.parseHidePackages(sp.getString(ModuleConfig.PREF_HIDE_PACKAGES, "")));
+        tvSelectedCount.setText("已选 " + selectedSet.size() + " 个");
+
+        class HideAppItem {
+            final String packageName;
+            final String label;
+            final String pinyin;
+            final boolean isSystem;
+
+            HideAppItem(String packageName, String label, String pinyin, boolean isSystem) {
+                this.packageName = packageName;
+                this.label = label;
+                this.pinyin = pinyin;
+                this.isSystem = isSystem;
+            }
+        }
+
+        final List<HideAppItem> allApps = new ArrayList<>();
+        final PackageManager pm = getPackageManager();
+        final String selfPkg = getPackageName();
+
+        class HideAppsAdapter extends BaseAdapter {
+            List<HideAppItem> displayed = new ArrayList<>();
+
+            void refreshFilter() {
+                String query = editSearch.getText() == null ? "" : editSearch.getText().toString().trim().toLowerCase();
+                boolean showSys = checkShowSystem.isChecked();
+                List<HideAppItem> filtered = new ArrayList<>();
+                for (HideAppItem item : allApps) {
+                    if (!showSys && item.isSystem && !selectedSet.contains(item.packageName)) {
+                        continue;
+                    }
+                    if (!query.isEmpty()) {
+                        boolean match = item.label.toLowerCase().contains(query)
+                                || item.packageName.toLowerCase().contains(query)
+                                || item.pinyin.toLowerCase().contains(query);
+                        if (!match) {
+                            continue;
+                        }
+                    }
+                    filtered.add(item);
+                }
+                Collections.sort(filtered, (a, b) -> {
+                    boolean aSel = selectedSet.contains(a.packageName);
+                    boolean bSel = selectedSet.contains(b.packageName);
+                    if (aSel != bSel) {
+                        return aSel ? -1 : 1;
+                    }
+                    return a.pinyin.compareToIgnoreCase(b.pinyin);
+                });
+                displayed = filtered;
+                notifyDataSetChanged();
+            }
+
+            @Override
+            public int getCount() {
+                return displayed.size();
+            }
+
+            @Override
+            public HideAppItem getItem(int position) {
+                return displayed.get(position);
+            }
+
+            @Override
+            public long getItemId(int position) {
+                return position;
+            }
+
+            @Override
+            public View getView(int position, View convertView, ViewGroup parent) {
+                if (convertView == null) {
+                    convertView = getLayoutInflater().inflate(R.layout.item_app_picker, parent, false);
+                }
+                android.widget.ImageView iconView = convertView.findViewById(R.id.app_icon);
+                android.widget.CheckedTextView ctv = convertView.findViewById(R.id.app_name);
+                HideAppItem item = getItem(position);
+
+                SpannableString text = new SpannableString(item.label + "\n" + item.packageName);
+                int nl = item.label.length();
+                text.setSpan(new android.text.style.RelativeSizeSpan(0.75f),
+                        nl + 1, text.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                text.setSpan(new ForegroundColorSpan(getResources().getColor(R.color.text_secondary)),
+                        nl + 1, text.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                ctv.setText(text);
+                ctv.setChecked(selectedSet.contains(item.packageName));
+
+                android.graphics.drawable.Drawable icon = mIconCache.get(item.packageName);
+                if (icon == null) {
+                    try {
+                        icon = pm.getApplicationIcon(item.packageName);
+                        if (icon != null) {
+                            mIconCache.put(item.packageName, icon);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+                iconView.setImageDrawable(icon);
+
+                View.OnClickListener toggleListener = v -> {
+                    if (selectedSet.contains(item.packageName)) {
+                        selectedSet.remove(item.packageName);
+                        ctv.setChecked(false);
+                    } else {
+                        selectedSet.add(item.packageName);
+                        ctv.setChecked(true);
+                    }
+                    tvSelectedCount.setText("已选 " + selectedSet.size() + " 个");
+                };
+                convertView.setOnClickListener(toggleListener);
+                ctv.setOnClickListener(toggleListener);
+                return convertView;
+            }
+        }
+
+        final HideAppsAdapter adapter = new HideAppsAdapter();
+        listView.setAdapter(adapter);
+
+        editSearch.addTextChangedListener(new android.text.TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {
+            }
+
+            @Override
+            public void afterTextChanged(android.text.Editable s) {
+                adapter.refreshFilter();
+            }
+        });
+        checkShowSystem.setOnCheckedChangeListener((btn, checked) -> adapter.refreshFilter());
+
+        AlertDialog dialog = new MaterialAlertDialogBuilder(this)
+                .setTitle("选择防检测目标应用")
+                .setView(dialogView)
+                .setPositiveButton("确定", (d, which) -> {
+                    String formatted = ModuleConfig.formatHidePackages(selectedSet);
+                    sp.edit().putString(ModuleConfig.PREF_HIDE_PACKAGES, formatted).apply();
+                    ModuleConfig.setHideConfig(SettingsActivity.this,
+                            sp.getBoolean(ModuleConfig.PREF_HIDE_ENABLE, false),
+                            sp.getBoolean(ModuleConfig.PREF_HIDE_INSTALLED, false),
+                            formatted);
+                    refreshHideA11yUi();
+                    Toast.makeText(SettingsActivity.this,
+                            selectedSet.isEmpty()
+                                    ? "已清空防检测名单"
+                                    : "已保存 " + selectedSet.size() + " 个应用并实时生效",
+                            Toast.LENGTH_SHORT).show();
+                })
+                .setNegativeButton("取消", null)
+                .setNeutralButton("清空已选", null)
+                .create();
+
+        dialog.show();
+
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> {
+            selectedSet.clear();
+            tvSelectedCount.setText("已选 0 个");
+            adapter.refreshFilter();
+        });
+
+        new Thread(() -> {
+            List<HideAppItem> loaded = new ArrayList<>();
+            try {
+                List<android.content.pm.ApplicationInfo> apps = pm.getInstalledApplications(0);
+                for (android.content.pm.ApplicationInfo info : apps) {
+                    if (info == null || info.packageName == null || selfPkg.equals(info.packageName)) {
+                        continue;
+                    }
+                    boolean isSys = (info.flags & android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0;
+                    String label = info.packageName;
+                    try {
+                        CharSequence cs = pm.getApplicationLabel(info);
+                        if (cs != null && cs.length() > 0) {
+                            label = cs.toString();
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                    loaded.add(new HideAppItem(info.packageName, label, PinyinUtils.getPinyin(label), isSys));
+                }
+            } catch (Throwable ignored) {
+            }
+            runOnUiThread(() -> {
+                if (!dialog.isShowing()) {
+                    return;
+                }
+                allApps.clear();
+                allApps.addAll(loaded);
+                progressView.setVisibility(View.GONE);
+                listView.setVisibility(View.VISIBLE);
+                adapter.refreshFilter();
+            });
+        }).start();
     }
 
     private void showDebugToolsDialog() {

@@ -53,6 +53,9 @@ public class ModuleConfigTest {
         assertFalse(ModuleConfig.shouldDrainForSecureKey("enabled_accessibility_services"));
         assertFalse(ModuleConfig.shouldDrainForSecureKey(ModuleConfig.KEY_PAUSE_IN_POWER_SAVE));
         assertFalse(ModuleConfig.shouldDrainForSecureKey(ModuleConfig.KEY_ONE_KEY_SNAPSHOT));
+        assertFalse(ModuleConfig.shouldDrainForSecureKey(ModuleConfig.KEY_HIDE_ENABLE));
+        assertFalse(ModuleConfig.shouldDrainForSecureKey(ModuleConfig.KEY_HIDE_INSTALLED));
+        assertFalse(ModuleConfig.shouldDrainForSecureKey(ModuleConfig.KEY_HIDE_PACKAGES));
     }
 
     @Test
@@ -75,6 +78,18 @@ public class ModuleConfigTest {
         assertTrue(ModuleConfig.shouldPullLogsViaBinder(false, false, null));
         // 显式调用 drainLogs（如打开界面/日志页）时允许 Binder 拉取全量尾段
         assertTrue(ModuleConfig.shouldPullLogsViaBinder(true, false, "s1|10|1000|msg"));
+    }
+
+    @Test
+    public void parseAndFormatHidePackages_handlesDelimitersSortingAndDuplicates() {
+        assertEquals(0, ModuleConfig.countHidePackages(null));
+        assertEquals(0, ModuleConfig.countHidePackages(""));
+        assertEquals(
+                Arrays.asList("com.b.app", "com.a.app"),
+                ModuleConfig.parseHidePackages(" com.b.app : com.a.app , com.b.app "));
+        assertEquals(
+                "com.a.app:com.b.app",
+                ModuleConfig.formatHidePackages(Arrays.asList("com.b.app", " com.a.app ", "com.b.app")));
     }
 }
 

@@ -108,6 +108,9 @@ public class AutoRepairEntry extends XposedModule {
     static final String KEY_IGNORE_SYSTEM = "a11y_module_ignore_system";
     static final String KEY_PAUSE_IN_POWER_SAVE = "a11y_module_pause_power_save";
     static final String KEY_ONE_KEY_SNAPSHOT = "a11y_module_one_key_snapshot";
+    static final String KEY_HIDE_ENABLE = "a11y_module_hide_enable";
+    static final String KEY_HIDE_INSTALLED = "a11y_module_hide_installed";
+    static final String KEY_HIDE_PACKAGES = "a11y_module_hide_packages";
     static final String KEY_CMD_ACK = "a11y_module_cmd_ack";
     static final String KEY_TOAST = "a11y_module_toast";
     static final String KEY_LOADED = "a11y_module_loaded";
@@ -296,6 +299,7 @@ public class AutoRepairEntry extends XposedModule {
             AmsInspector.saveHotReloadState(state);
             PackageRepairCoordinator.saveHotReloadState(state);
             EventLogBuffer.saveHotReloadState(state);
+            AccessibilityHideGuard.saveHotReloadState(state);
             param.setSavedInstanceState(state);
         } catch (Throwable t) {
             EventLogBuffer.log("onHotReloading state save failed: " + t);
@@ -480,6 +484,7 @@ public class AutoRepairEntry extends XposedModule {
         AmsInspector.clearForHotReload();
         PackageRepairCoordinator.clearForHotReload();
         ModuleConfigStore.clearForHotReload();
+        AccessibilityHideGuard.clearForHotReload();
     }
 
     private static void restoreStateFromHotReload(Object savedObj) {
@@ -496,6 +501,7 @@ public class AutoRepairEntry extends XposedModule {
             AmsInspector.restoreHotReloadState(state);
             PackageRepairCoordinator.restoreHotReloadState(state);
             EventLogBuffer.restoreHotReloadState(state);
+            AccessibilityHideGuard.restoreHotReloadState(state);
         } catch (Throwable t) {
             EventLogBuffer.log("restoreStateFromHotReload error: " + t);
         }
@@ -656,8 +662,9 @@ public class AutoRepairEntry extends XposedModule {
                 sMountedHookIds.add(HOOK_ID_UNBIND_LOCKED);
             }
 
-            // 系统无障碍设置跳转拦截与调试级按键派发观测：独立安装，挂载失败不影响服务保活主链路
+            // 系统无障碍设置跳转拦截、防无障碍检测与调试级按键派发观测：独立安装，挂载失败不影响服务保活主链路
             installAccessibilitySettingsRedirect(classLoader);
+            AccessibilityHideGuard.installHooks(this, classLoader, sMountedHookIds);
             installKeyEventTraceHooks(classLoader, connClass);
 
             if (!isHotReload) {
@@ -1638,6 +1645,18 @@ public class AutoRepairEntry extends XposedModule {
                         }
                         return;
                     }
+                    if (KEY_HIDE_ENABLE.equals(key)) {
+                        ModuleConfigStore.refreshHideEnableCache();
+                        return;
+                    }
+                    if (KEY_HIDE_INSTALLED.equals(key)) {
+                        ModuleConfigStore.refreshHideInstalledCache();
+                        return;
+                    }
+                    if (KEY_HIDE_PACKAGES.equals(key)) {
+                        ModuleConfigStore.refreshHidePackagesCache();
+                        return;
+                    }
                     if (SETTING_LOW_POWER.equals(key) || RepairPolicy.isSuperPowerSaveKey(key)) {
                         reevaluatePowerSavePause("setting:" + key);
                         return;
@@ -2199,6 +2218,52 @@ public class AutoRepairEntry extends XposedModule {
                 reevaluatePowerSavePause("sync_pause_power_save_cmd");
             } else {
                 EventLogBuffer.log("sync_pause_power_save unchanged: " + newVal);
+            }
+            notifyCommandAck();
+            return;
+        }
+
+        if ("sync_hide".equals(action)) {
+            // 协议格式：<enable>#<hideInstalled>#<packages>（单条广播原子更新防检测三项配置）
+            int sep1 = component.indexOf('#');
+            int sep2 = sep1 >= 0 ? component.indexOf('#', sep1 + 1) : -1;
+            String enableStr = sep1 >= 0 ? component.substring(0, sep1) : component;
+            String hideInstalledStr = (sep1 >= 0 && sep2 > sep1)
+                    ? component.substring(sep1 + 1, sep2) : "0";
+            String pkgs = sep2 >= 0 ? component.substring(sep2 + 1) : "";
+            String normEnable = "1".equals(enableStr) ? "1" : "0";
+            String normInstalled = "1".equals(hideInstalledStr) ? "1" : "0";
+
+            String prevEnable = ModuleConfigStore.getHideEnableCache() != null
+                    ? ModuleConfigStore.getHideEnableCache()
+                    : ModuleConfigStore.readConfig(KEY_HIDE_ENABLE);
+            String prevInstalled = ModuleConfigStore.getHideInstalledCache() != null
+                    ? ModuleConfigStore.getHideInstalledCache()
+                    : ModuleConfigStore.readConfig(KEY_HIDE_INSTALLED);
+            String prevPkgs = ModuleConfigStore.getHidePackagesCache() != null
+                    ? ModuleConfigStore.getHidePackagesCache()
+                    : ModuleConfigStore.readConfig(KEY_HIDE_PACKAGES);
+            boolean changed = !normEnable.equals(prevEnable)
+                    || !normInstalled.equals(prevInstalled)
+                    || !pkgs.equals(prevPkgs == null ? "" : prevPkgs);
+
+            ModuleConfigStore.setHideEnableCache(normEnable);
+            ModuleConfigStore.setHideInstalledCache(normInstalled);
+            ModuleConfigStore.setHidePackagesCache(pkgs);
+            if (ctx != null) {
+                ModuleConfigStore.writeSecureSetting(KEY_HIDE_ENABLE, normEnable);
+                ModuleConfigStore.writeSecureSetting(KEY_HIDE_INSTALLED, normInstalled);
+                ModuleConfigStore.writeSecureSetting(KEY_HIDE_PACKAGES, pkgs);
+            }
+            int pkgCount = ModuleConfigStore.getHidePackagesSet().size();
+            if (changed) {
+                EventLogBuffer.event("配置",
+                        "模块已生效防无障碍检测配置: enabled=" + ("1".equals(normEnable))
+                                + ", hideInstalled=" + ("1".equals(normInstalled))
+                                + ", apps=" + pkgCount);
+            } else {
+                EventLogBuffer.log("sync_hide unchanged: enabled=" + normEnable
+                        + " hideInstalled=" + normInstalled + " apps=" + pkgCount);
             }
             notifyCommandAck();
             return;

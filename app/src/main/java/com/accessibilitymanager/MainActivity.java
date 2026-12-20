@@ -2859,15 +2859,8 @@ public class MainActivity extends Activity {
                         .putBoolean("mode_chosen", true)
                         .apply();
                 stopService(new Intent(MainActivity.this, daemonService.class));
-                ModuleConfig.setEnabled(MainActivity.this, true);
-                ModuleConfig.setDryRun(MainActivity.this, false);
-                syncModuleServicesIfNeeded("选择LSPosed模式");
-                ModuleConfig.setFixMode(MainActivity.this, sp.getBoolean("fixmode", false),
-                        sp.getString("fixmode_disabled_services", ""));
-                ModuleConfig.setIgnoreSystem(MainActivity.this,
-                        sp.getBoolean("ignore_system_crash_trigger", true));
+                ModuleConfig.syncAllConfigsForLsposedMode(MainActivity.this, sp, "选择LSPosed模式");
                 TimerReceiver.cancel(MainActivity.this, "LSPosed 模块模式");
-                ModuleConfig.startLogSync(MainActivity.this);
                 Toast.makeText(MainActivity.this, "已开启 LSPosed 模块模式 (系统级被动实时监听)", Toast.LENGTH_SHORT).show();
                 if (onModeReady != null) {
                     onModeReady.run();

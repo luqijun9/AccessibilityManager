@@ -38,6 +38,10 @@ final class ModuleConfigStore {
     private static volatile String sDebugPauseUnbindCache;
     private static volatile String sPauseInPowerSaveCache;
     private static volatile String sOneKeySnapshotCache;
+    private static volatile String sHideEnableCache;
+    private static volatile String sHideInstalledCache;
+    private static volatile String sHidePackagesCache;
+    private static volatile Set<String> sHidePackagesSet = java.util.Collections.emptySet();
 
     private static volatile boolean sSuperPowerSaveActive;
     private static volatile boolean sNormalPowerSaveActive;
@@ -133,6 +137,15 @@ final class ModuleConfigStore {
         resolver.registerContentObserver(
                 Settings.Secure.getUriFor(AutoRepairEntry.KEY_ONE_KEY_SNAPSHOT),
                 false, observer);
+        resolver.registerContentObserver(
+                Settings.Secure.getUriFor(AutoRepairEntry.KEY_HIDE_ENABLE),
+                false, observer);
+        resolver.registerContentObserver(
+                Settings.Secure.getUriFor(AutoRepairEntry.KEY_HIDE_INSTALLED),
+                false, observer);
+        resolver.registerContentObserver(
+                Settings.Secure.getUriFor(AutoRepairEntry.KEY_HIDE_PACKAGES),
+                false, observer);
         resolver.registerContentObserver(Settings.Secure.getUriFor(AutoRepairEntry.SETTING_ENABLED),
                 false, observer);
         resolver.registerContentObserver(
@@ -224,6 +237,15 @@ final class ModuleConfigStore {
         }
         if (sOneKeySnapshotCache == null) {
             sOneKeySnapshotCache = readSecure(AutoRepairEntry.KEY_ONE_KEY_SNAPSHOT);
+        }
+        if (sHideEnableCache == null) {
+            sHideEnableCache = readSecure(AutoRepairEntry.KEY_HIDE_ENABLE);
+        }
+        if (sHideInstalledCache == null) {
+            sHideInstalledCache = readSecure(AutoRepairEntry.KEY_HIDE_INSTALLED);
+        }
+        if (sHidePackagesCache == null) {
+            setHidePackagesCache(readSecure(AutoRepairEntry.KEY_HIDE_PACKAGES));
         }
     }
 
@@ -368,6 +390,58 @@ final class ModuleConfigStore {
 
     static void refreshOneKeySnapshotCache() {
         sOneKeySnapshotCache = readSecure(AutoRepairEntry.KEY_ONE_KEY_SNAPSHOT);
+    }
+
+    /** 纯内存判断防无障碍检测总开关是否开启（热路径严禁触发 Settings IPC）。 */
+    static boolean isHideEnabled() {
+        return "1".equals(sHideEnableCache);
+    }
+
+    /** 纯内存判断是否开启“同时隐藏已安装无障碍服务列表”（热路径严禁触发 Settings IPC）。 */
+    static boolean isHideInstalledEnabled() {
+        return "1".equals(sHideInstalledCache);
+    }
+
+    static String getHideEnableCache() {
+        return sHideEnableCache;
+    }
+
+    static void setHideEnableCache(String value) {
+        sHideEnableCache = value;
+    }
+
+    static void refreshHideEnableCache() {
+        sHideEnableCache = readSecure(AutoRepairEntry.KEY_HIDE_ENABLE);
+    }
+
+    static String getHideInstalledCache() {
+        return sHideInstalledCache;
+    }
+
+    static void setHideInstalledCache(String value) {
+        sHideInstalledCache = value;
+    }
+
+    static void refreshHideInstalledCache() {
+        sHideInstalledCache = readSecure(AutoRepairEntry.KEY_HIDE_INSTALLED);
+    }
+
+    static String getHidePackagesCache() {
+        return sHidePackagesCache;
+    }
+
+    static Set<String> getHidePackagesSet() {
+        return sHidePackagesSet;
+    }
+
+    static void setHidePackagesCache(String value) {
+        String normalized = value == null ? "" : value;
+        sHidePackagesCache = normalized;
+        sHidePackagesSet = AccessibilityHideGuard.parsePackageSet(normalized);
+    }
+
+    static void refreshHidePackagesCache() {
+        setHidePackagesCache(readSecure(AutoRepairEntry.KEY_HIDE_PACKAGES));
     }
 
     static String getLastObservedEnabled() {
@@ -1007,6 +1081,18 @@ final class ModuleConfigStore {
         if (sClassLoader != null) {
             state.put(AutoRepairEntry.STATE_CLASS_LOADER, sClassLoader);
         }
+        if (sModuleEnabledCache != null) {
+            state.put("cfg_enable", sModuleEnabledCache);
+        }
+        if (sHideEnableCache != null) {
+            state.put("cfg_hide_enable", sHideEnableCache);
+        }
+        if (sHideInstalledCache != null) {
+            state.put("cfg_hide_installed", sHideInstalledCache);
+        }
+        if (sHidePackagesCache != null) {
+            state.put("cfg_hide_packages", sHidePackagesCache);
+        }
     }
 
     static void restoreHotReloadState(java.util.Map<?, ?> state) {
@@ -1018,6 +1104,22 @@ final class ModuleConfigStore {
         if (loader instanceof ClassLoader) {
             sClassLoader = (ClassLoader) loader;
         }
+        Object enable = state.get("cfg_enable");
+        if (enable instanceof String) {
+            sModuleEnabledCache = (String) enable;
+        }
+        Object hideEnable = state.get("cfg_hide_enable");
+        if (hideEnable instanceof String) {
+            sHideEnableCache = (String) hideEnable;
+        }
+        Object hideInstalled = state.get("cfg_hide_installed");
+        if (hideInstalled instanceof String) {
+            sHideInstalledCache = (String) hideInstalled;
+        }
+        Object hidePackages = state.get("cfg_hide_packages");
+        if (hidePackages instanceof String) {
+            setHidePackagesCache((String) hidePackages);
+        }
     }
 
     static void clearForHotReload() {
@@ -1027,6 +1129,10 @@ final class ModuleConfigStore {
         sDebugPauseUnbindCache = null;
         sPauseInPowerSaveCache = null;
         sOneKeySnapshotCache = null;
+        sHideEnableCache = null;
+        sHideInstalledCache = null;
+        sHidePackagesCache = null;
+        sHidePackagesSet = java.util.Collections.emptySet();
         sSuperPowerSaveActive = false;
         sNormalPowerSaveActive = false;
         sPowerPauseReason = RepairPolicy.POWER_PAUSE_NONE;
@@ -1046,6 +1152,10 @@ final class ModuleConfigStore {
         sDebugCache = null;
         sPauseInPowerSaveCache = null;
         sOneKeySnapshotCache = null;
+        sHideEnableCache = null;
+        sHideInstalledCache = null;
+        sHidePackagesCache = null;
+        sHidePackagesSet = java.util.Collections.emptySet();
         sLastEnabledReadError = null;
     }
 }

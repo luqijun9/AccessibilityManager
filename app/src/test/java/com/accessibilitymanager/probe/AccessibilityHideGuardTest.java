@@ -1,0 +1,231 @@
+package com.accessibilitymanager.probe;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
+
+import android.os.Bundle;
+
+import org.junit.Before;
+import org.junit.Test;
+
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
+
+public class AccessibilityHideGuardTest {
+
+    @Before
+    public void setUp() {
+        AccessibilityHideGuard.resetForTesting();
+        ModuleConfigStore.resetForTesting();
+    }
+
+    @Test
+    public void parsePackageSet_supportsMultipleDelimitersAndDeduplicates() {
+        assertTrue(AccessibilityHideGuard.parsePackageSet(null).isEmpty());
+        assertTrue(AccessibilityHideGuard.parsePackageSet("").isEmpty());
+        assertTrue(AccessibilityHideGuard.parsePackageSet(" : , \n ").isEmpty());
+
+        Set<String> parsed = AccessibilityHideGuard.parsePackageSet(
+                " com.foo.app : com.bar.app,com.foo.app\ncom.baz.app ");
+        assertEquals(3, parsed.size());
+        assertTrue(parsed.contains("com.foo.app"));
+        assertTrue(parsed.contains("com.bar.app"));
+        assertTrue(parsed.contains("com.baz.app"));
+    }
+
+    @Test
+    public void normalizePackageList_sortsAndDeduplicates() {
+        assertEquals("", AccessibilityHideGuard.normalizePackageList(null));
+        assertEquals("", AccessibilityHideGuard.normalizePackageList(Collections.<String>emptyList()));
+        assertEquals("com.a.app:com.b.app:com.c.app",
+                AccessibilityHideGuard.normalizePackageList(
+                        Arrays.asList("com.c.app", " com.a.app ", "com.b.app", "com.a.app", "")));
+    }
+
+    @Test
+    public void resolveTransportCallIndices_handlesAndroid9ThroughAndroid17Signatures() {
+        // Android 12~17: call(AttributionSource, String authority, String method, String arg, Bundle)
+        AccessibilityHideGuard.TransportCallLayout api31 =
+                AccessibilityHideGuard.resolveTransportCallIndices(new Class<?>[] {
+                        Object.class, String.class, String.class, String.class, Bundle.class
+                });
+        assertNotNull(api31);
+        assertTrue(api31.hasAuthorityArg());
+        assertEquals(1, api31.authorityIndex);
+        assertEquals(2, api31.methodIndex);
+        assertEquals(3, api31.argIndex);
+
+        // Android 11: call(String callingPkg, String attributionTag, String authority, String method, String arg, Bundle)
+        AccessibilityHideGuard.TransportCallLayout api30 =
+                AccessibilityHideGuard.resolveTransportCallIndices(new Class<?>[] {
+                        String.class, String.class, String.class, String.class, String.class, Bundle.class
+                });
+        assertNotNull(api30);
+        assertTrue(api30.hasAuthorityArg());
+        assertEquals(2, api30.authorityIndex);
+        assertEquals(3, api30.methodIndex);
+        assertEquals(4, api30.argIndex);
+
+        // Android 10: call(String callingPkg, String authority, String method, String arg, Bundle)
+        AccessibilityHideGuard.TransportCallLayout api29 =
+                AccessibilityHideGuard.resolveTransportCallIndices(new Class<?>[] {
+                        String.class, String.class, String.class, String.class, Bundle.class
+                });
+        assertNotNull(api29);
+        assertTrue(api29.hasAuthorityArg());
+        assertEquals(1, api29.authorityIndex);
+        assertEquals(2, api29.methodIndex);
+        assertEquals(3, api29.argIndex);
+
+        // Android 9 及更早: call(String callingPkg, String method, String arg, Bundle)
+        AccessibilityHideGuard.TransportCallLayout api28 =
+                AccessibilityHideGuard.resolveTransportCallIndices(new Class<?>[] {
+                        String.class, String.class, String.class, Bundle.class
+                });
+        assertNotNull(api28);
+        assertFalse(api28.hasAuthorityArg());
+        assertEquals(-1, api28.authorityIndex);
+        assertEquals(1, api28.methodIndex);
+        assertEquals(2, api28.argIndex);
+
+        // 非法签名应返回 null 跳过挂载
+        assertNull(AccessibilityHideGuard.resolveTransportCallIndices(new Class<?>[] {
+                String.class, String.class, Bundle.class
+        }));
+        assertNull(AccessibilityHideGuard.resolveTransportCallIndices(new Class<?>[] {
+                Object.class, String.class, String.class, String.class, String.class
+        }));
+    }
+
+    @Test
+    public void replacementValueForSecureKey_onlyMatchesTwoAccessibilityKeys() {
+        assertEquals("", AccessibilityHideGuard.replacementValueForSecureKey(
+                AccessibilityHideGuard.KEY_ENABLED_SERVICES));
+        assertEquals("0", AccessibilityHideGuard.replacementValueForSecureKey(
+                AccessibilityHideGuard.KEY_ACCESSIBILITY_ENABLED));
+        assertNull(AccessibilityHideGuard.replacementValueForSecureKey("MULTI_SIM_DATA_CALL_SUBSCRIPTION"));
+        assertNull(AccessibilityHideGuard.replacementValueForSecureKey(null));
+    }
+
+    @Test
+    public void isHideGuardActive_requiresAllThreeConditions() {
+        Set<String> nonEmpty = AccessibilityHideGuard.parsePackageSet("com.target.app");
+        Set<String> empty = Collections.emptySet();
+
+        assertTrue(AccessibilityHideGuard.isHideGuardActive(true, true, nonEmpty));
+        assertFalse(AccessibilityHideGuard.isHideGuardActive(false, true, nonEmpty));
+        assertFalse(AccessibilityHideGuard.isHideGuardActive(true, false, nonEmpty));
+        assertFalse(AccessibilityHideGuard.isHideGuardActive(true, true, empty));
+        assertFalse(AccessibilityHideGuard.isHideGuardActive(true, true, null));
+    }
+
+    @Test
+    public void maskSettingsCallBundleIfMatched_shortCircuitsNonMatchingCallsWithoutResolvingUid() {
+        AccessibilityHideGuard.TransportCallLayout layout =
+                new AccessibilityHideGuard.TransportCallLayout(1, 2, 3);
+        Set<String> blocked = AccessibilityHideGuard.parsePackageSet("com.target.app");
+        AtomicInteger uidLookups = new AtomicInteger();
+        Bundle result = new Bundle();
+
+        // 1. 非 settings authority -> 绝不查 UID
+        assertFalse(AccessibilityHideGuard.maskSettingsCallBundleIfMatched(
+                layout,
+                Arrays.asList(new Object(), "media", "GET_secure",
+                        AccessibilityHideGuard.KEY_ENABLED_SERVICES, null),
+                null, result, blocked, () -> {
+                    uidLookups.incrementAndGet();
+                    return new String[] { "com.target.app" };
+                }));
+        assertEquals(0, uidLookups.get());
+
+        // 2. 非 GET_secure 方法 -> 绝不查 UID
+        assertFalse(AccessibilityHideGuard.maskSettingsCallBundleIfMatched(
+                layout,
+                Arrays.asList(new Object(), "settings", "GET_global",
+                        "MULTI_SIM_DATA_CALL_SUBSCRIPTION", null),
+                null, result, blocked, () -> {
+                    uidLookups.incrementAndGet();
+                    return new String[] { "com.target.app" };
+                }));
+        assertEquals(0, uidLookups.get());
+
+        // 3. null authority 绝不会导致参数左移误匹配（修复原版 ArrayList 过滤 Bug）
+        assertFalse(AccessibilityHideGuard.maskSettingsCallBundleIfMatched(
+                layout,
+                Arrays.asList(null, null, "settings", "GET_secure",
+                        AccessibilityHideGuard.KEY_ENABLED_SERVICES),
+                null, result, blocked, () -> {
+                    uidLookups.incrementAndGet();
+                    return new String[] { "com.target.app" };
+                }));
+        assertEquals(0, uidLookups.get());
+
+        // 4. 命中黑名单调用方 -> 返回 true 并计入 hits
+        List<Object> matchingArgs = Arrays.asList(
+                new Object(), "settings", "GET_secure",
+                AccessibilityHideGuard.KEY_ACCESSIBILITY_ENABLED, null);
+        assertTrue(AccessibilityHideGuard.maskSettingsCallBundleIfMatched(
+                layout, matchingArgs, null, result, blocked, () -> {
+                    uidLookups.incrementAndGet();
+                    return new String[] { "com.target.app" };
+                }));
+        assertEquals(1, uidLookups.get());
+        assertEquals(1L, AccessibilityHideGuard.getHitsForTesting());
+
+        // 5. 非黑名单调用方 -> 返回 false 且 hits 不增
+        assertFalse(AccessibilityHideGuard.maskSettingsCallBundleIfMatched(
+                layout, matchingArgs, null, result, blocked, () -> {
+                    uidLookups.incrementAndGet();
+                    return new String[] { "com.safe.app" };
+                }));
+        assertEquals(2, uidLookups.get());
+        assertEquals(1L, AccessibilityHideGuard.getHitsForTesting());
+    }
+
+    @Test
+    public void hotReload_preservesHideConfigAndCountersAcrossGenerations() {
+        ModuleConfigStore.setModuleEnabledCache("1");
+        ModuleConfigStore.setHideEnableCache("1");
+        ModuleConfigStore.setHideInstalledCache("1");
+        ModuleConfigStore.setHidePackagesCache("com.alpha.app:com.beta.app");
+
+        AccessibilityHideGuard.TransportCallLayout layout =
+                new AccessibilityHideGuard.TransportCallLayout(1, 2, 3);
+        assertTrue(AccessibilityHideGuard.maskSettingsCallBundleIfMatched(
+                layout,
+                Arrays.asList(new Object(), "settings", "GET_secure",
+                        AccessibilityHideGuard.KEY_ENABLED_SERVICES, null),
+                null, new Bundle(), ModuleConfigStore.getHidePackagesSet(),
+                () -> new String[] { "com.alpha.app" }));
+
+        Map<String, Object> saved = new HashMap<>();
+        ModuleConfigStore.saveHotReloadState(saved);
+        AccessibilityHideGuard.saveHotReloadState(saved);
+
+        // 模拟旧代卸载清理
+        ModuleConfigStore.clearForHotReload();
+        AccessibilityHideGuard.clearForHotReload();
+        assertFalse(ModuleConfigStore.isHideEnabled());
+        assertTrue(ModuleConfigStore.getHidePackagesSet().isEmpty());
+
+        // 模拟新代接管恢复
+        ModuleConfigStore.restoreHotReloadState(saved);
+        AccessibilityHideGuard.restoreHotReloadState(saved);
+
+        assertTrue(ModuleConfigStore.isModuleEnabled());
+        assertTrue(ModuleConfigStore.isHideEnabled());
+        assertTrue(ModuleConfigStore.isHideInstalledEnabled());
+        assertEquals(2, ModuleConfigStore.getHidePackagesSet().size());
+        assertTrue(ModuleConfigStore.getHidePackagesSet().contains("com.beta.app"));
+        assertEquals(1L, AccessibilityHideGuard.getHitsForTesting());
+        assertEquals(1L, AccessibilityHideGuard.getQueriesForTesting());
+    }
+}
