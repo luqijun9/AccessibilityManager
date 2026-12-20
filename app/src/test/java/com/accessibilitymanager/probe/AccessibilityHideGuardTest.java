@@ -194,7 +194,6 @@ public class AccessibilityHideGuardTest {
     public void hotReload_preservesHideConfigAndCountersAcrossGenerations() {
         ModuleConfigStore.setModuleEnabledCache("1");
         ModuleConfigStore.setHideEnableCache("1");
-        ModuleConfigStore.setHideInstalledCache("1");
         ModuleConfigStore.setHidePackagesCache("com.alpha.app:com.beta.app");
 
         AccessibilityHideGuard.TransportCallLayout layout =
@@ -222,7 +221,6 @@ public class AccessibilityHideGuardTest {
 
         assertTrue(ModuleConfigStore.isModuleEnabled());
         assertTrue(ModuleConfigStore.isHideEnabled());
-        assertTrue(ModuleConfigStore.isHideInstalledEnabled());
         assertEquals(2, ModuleConfigStore.getHidePackagesSet().size());
         assertTrue(ModuleConfigStore.getHidePackagesSet().contains("com.beta.app"));
         assertEquals(1L, AccessibilityHideGuard.getHitsForTesting());
@@ -250,7 +248,7 @@ public class AccessibilityHideGuardTest {
         int probePid = 42424;
         int mainPid = 10101;
 
-        AccessibilityHideGuard.startSelfTestAt(probePid, true, t0);
+        AccessibilityHideGuard.startSelfTestAt(probePid, t0);
         // 仅匹配自检子进程 PID，主进程 PID 绝不受影响
         assertTrue(AccessibilityHideGuard.isSelfTestPidActive(probePid, t0 + 100L));
         assertFalse(AccessibilityHideGuard.isSelfTestPidActive(mainPid, t0 + 100L));
@@ -276,7 +274,7 @@ public class AccessibilityHideGuardTest {
         assertFalse(AccessibilityHideGuard.isSelfTestPidActive(probePid, t0 + 200L));
 
         // 超过 SELF_TEST_TTL_MS 未调用 stop 时也必须自动过期失效
-        AccessibilityHideGuard.startSelfTestAt(probePid, false, t0);
+        AccessibilityHideGuard.startSelfTestAt(probePid, t0);
         assertFalse(AccessibilityHideGuard.isSelfTestPidActive(
                 probePid, t0 + AccessibilityHideGuard.SELF_TEST_TTL_MS));
     }

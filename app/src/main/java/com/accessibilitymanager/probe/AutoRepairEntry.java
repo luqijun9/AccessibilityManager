@@ -109,7 +109,6 @@ public class AutoRepairEntry extends XposedModule {
     static final String KEY_PAUSE_IN_POWER_SAVE = "a11y_module_pause_power_save";
     static final String KEY_ONE_KEY_SNAPSHOT = "a11y_module_one_key_snapshot";
     static final String KEY_HIDE_ENABLE = "a11y_module_hide_enable";
-    static final String KEY_HIDE_INSTALLED = "a11y_module_hide_installed";
     static final String KEY_HIDE_PACKAGES = "a11y_module_hide_packages";
     static final String KEY_CMD_ACK = "a11y_module_cmd_ack";
     static final String KEY_TOAST = "a11y_module_toast";
@@ -1649,10 +1648,6 @@ public class AutoRepairEntry extends XposedModule {
                         ModuleConfigStore.refreshHideEnableCache();
                         return;
                     }
-                    if (KEY_HIDE_INSTALLED.equals(key)) {
-                        ModuleConfigStore.refreshHideInstalledCache();
-                        return;
-                    }
                     if (KEY_HIDE_PACKAGES.equals(key)) {
                         ModuleConfigStore.refreshHidePackagesCache();
                         return;
@@ -2224,63 +2219,48 @@ public class AutoRepairEntry extends XposedModule {
         }
 
         if ("sync_hide".equals(action)) {
-            // 协议格式：<enable>|<hideInstalled>|<packages>（使用 '|' 分隔，避开 applyServiceCommand 预留的 '#' 去重后缀）
-            int sep1 = component.indexOf('|');
-            int sep2 = sep1 >= 0 ? component.indexOf('|', sep1 + 1) : -1;
-            String enableStr = sep1 >= 0 ? component.substring(0, sep1) : component;
-            String hideInstalledStr = (sep1 >= 0 && sep2 > sep1)
-                    ? component.substring(sep1 + 1, sep2) : "0";
-            String pkgs = sep2 >= 0 ? component.substring(sep2 + 1) : "";
+            // 协议格式：<enable>|<packages>（使用 '|' 分隔，避开 applyServiceCommand 预留的 '#' 去重后缀）
+            int sep = component.indexOf('|');
+            String enableStr = sep >= 0 ? component.substring(0, sep) : component;
+            String pkgs = sep >= 0 ? component.substring(sep + 1) : "";
             String normEnable = "1".equals(enableStr) ? "1" : "0";
-            String normInstalled = "1".equals(hideInstalledStr) ? "1" : "0";
 
             String prevEnable = ModuleConfigStore.getHideEnableCache() != null
                     ? ModuleConfigStore.getHideEnableCache()
                     : ModuleConfigStore.readConfig(KEY_HIDE_ENABLE);
-            String prevInstalled = ModuleConfigStore.getHideInstalledCache() != null
-                    ? ModuleConfigStore.getHideInstalledCache()
-                    : ModuleConfigStore.readConfig(KEY_HIDE_INSTALLED);
             String prevPkgs = ModuleConfigStore.getHidePackagesCache() != null
                     ? ModuleConfigStore.getHidePackagesCache()
                     : ModuleConfigStore.readConfig(KEY_HIDE_PACKAGES);
             boolean changed = !normEnable.equals(prevEnable)
-                    || !normInstalled.equals(prevInstalled)
                     || !pkgs.equals(prevPkgs == null ? "" : prevPkgs);
 
             ModuleConfigStore.setHideEnableCache(normEnable);
-            ModuleConfigStore.setHideInstalledCache(normInstalled);
             ModuleConfigStore.setHidePackagesCache(pkgs);
             if (ctx != null) {
                 ModuleConfigStore.writeSecureSetting(KEY_HIDE_ENABLE, normEnable);
-                ModuleConfigStore.writeSecureSetting(KEY_HIDE_INSTALLED, normInstalled);
                 ModuleConfigStore.writeSecureSetting(KEY_HIDE_PACKAGES, pkgs);
             }
             int pkgCount = ModuleConfigStore.getHidePackagesSet().size();
             if (changed) {
                 EventLogBuffer.event("配置",
                         "模块已生效防无障碍检测配置: enabled=" + ("1".equals(normEnable))
-                                + ", hideInstalled=" + ("1".equals(normInstalled))
                                 + ", apps=" + pkgCount);
             } else {
                 EventLogBuffer.log("sync_hide unchanged: enabled=" + normEnable
-                        + " hideInstalled=" + normInstalled + " apps=" + pkgCount);
+                        + " apps=" + pkgCount);
             }
             notifyCommandAck();
             return;
         }
 
         if ("hide_self_test_start".equals(action)) {
-            // 协议格式：<pid>|<hideInstalled>（使用 '|' 分隔，仅作用于自检子进程 PID，5 秒自动过期）
-            int sep = component.indexOf('|');
-            String pidStr = sep >= 0 ? component.substring(0, sep) : component;
-            boolean hideInstalled = sep >= 0 && "1".equals(component.substring(sep + 1));
             int pid = -1;
             try {
-                pid = Integer.parseInt(pidStr);
+                pid = Integer.parseInt(component);
             } catch (Throwable ignored) {
             }
             if (pid > 0) {
-                AccessibilityHideGuard.startSelfTest(pid, hideInstalled);
+                AccessibilityHideGuard.startSelfTest(pid);
             }
             if (receiver != null) {
                 Bundle b = AccessibilityHideGuard.buildSelfTestResultBundle("");

@@ -39,7 +39,6 @@ final class ModuleConfigStore {
     private static volatile String sPauseInPowerSaveCache;
     private static volatile String sOneKeySnapshotCache;
     private static volatile String sHideEnableCache;
-    private static volatile String sHideInstalledCache;
     private static volatile String sHidePackagesCache;
     private static volatile Set<String> sHidePackagesSet = java.util.Collections.emptySet();
 
@@ -141,9 +140,6 @@ final class ModuleConfigStore {
                 Settings.Secure.getUriFor(AutoRepairEntry.KEY_HIDE_ENABLE),
                 false, observer);
         resolver.registerContentObserver(
-                Settings.Secure.getUriFor(AutoRepairEntry.KEY_HIDE_INSTALLED),
-                false, observer);
-        resolver.registerContentObserver(
                 Settings.Secure.getUriFor(AutoRepairEntry.KEY_HIDE_PACKAGES),
                 false, observer);
         resolver.registerContentObserver(Settings.Secure.getUriFor(AutoRepairEntry.SETTING_ENABLED),
@@ -240,9 +236,6 @@ final class ModuleConfigStore {
         }
         if (sHideEnableCache == null) {
             sHideEnableCache = readSecure(AutoRepairEntry.KEY_HIDE_ENABLE);
-        }
-        if (sHideInstalledCache == null) {
-            sHideInstalledCache = readSecure(AutoRepairEntry.KEY_HIDE_INSTALLED);
         }
         if (sHidePackagesCache == null) {
             setHidePackagesCache(readSecure(AutoRepairEntry.KEY_HIDE_PACKAGES));
@@ -413,11 +406,6 @@ final class ModuleConfigStore {
         return "1".equals(sHideEnableCache);
     }
 
-    /** 纯内存判断是否开启“同时隐藏已安装无障碍服务列表”（热路径严禁触发 Settings IPC）。 */
-    static boolean isHideInstalledEnabled() {
-        return "1".equals(sHideInstalledCache);
-    }
-
     static String getHideEnableCache() {
         return sHideEnableCache;
     }
@@ -428,18 +416,6 @@ final class ModuleConfigStore {
 
     static void refreshHideEnableCache() {
         sHideEnableCache = readSecure(AutoRepairEntry.KEY_HIDE_ENABLE);
-    }
-
-    static String getHideInstalledCache() {
-        return sHideInstalledCache;
-    }
-
-    static void setHideInstalledCache(String value) {
-        sHideInstalledCache = value;
-    }
-
-    static void refreshHideInstalledCache() {
-        sHideInstalledCache = readSecure(AutoRepairEntry.KEY_HIDE_INSTALLED);
     }
 
     static String getHidePackagesCache() {
@@ -1103,9 +1079,6 @@ final class ModuleConfigStore {
         if (sHideEnableCache != null) {
             state.put("cfg_hide_enable", sHideEnableCache);
         }
-        if (sHideInstalledCache != null) {
-            state.put("cfg_hide_installed", sHideInstalledCache);
-        }
         if (sHidePackagesCache != null) {
             state.put("cfg_hide_packages", sHidePackagesCache);
         }
@@ -1128,10 +1101,6 @@ final class ModuleConfigStore {
         if (hideEnable instanceof String) {
             sHideEnableCache = (String) hideEnable;
         }
-        Object hideInstalled = state.get("cfg_hide_installed");
-        if (hideInstalled instanceof String) {
-            sHideInstalledCache = (String) hideInstalled;
-        }
         Object hidePackages = state.get("cfg_hide_packages");
         if (hidePackages instanceof String) {
             setHidePackagesCache((String) hidePackages);
@@ -1146,7 +1115,6 @@ final class ModuleConfigStore {
         sPauseInPowerSaveCache = null;
         sOneKeySnapshotCache = null;
         sHideEnableCache = null;
-        sHideInstalledCache = null;
         sHidePackagesCache = null;
         sHidePackagesSet = java.util.Collections.emptySet();
         sSuperPowerSaveActive = false;
@@ -1169,7 +1137,6 @@ final class ModuleConfigStore {
         sPauseInPowerSaveCache = null;
         sOneKeySnapshotCache = null;
         sHideEnableCache = null;
-        sHideInstalledCache = null;
         sHidePackagesCache = null;
         sHidePackagesSet = java.util.Collections.emptySet();
         sLastEnabledReadError = null;

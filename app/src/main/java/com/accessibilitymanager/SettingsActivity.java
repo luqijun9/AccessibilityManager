@@ -53,10 +53,10 @@ public class SettingsActivity extends AppCompatActivity {
     private MaterialSwitch switchCrashFix, switchUnlockCrashCheck, switchNotifyCrashCheck, switchFixMode;
     private MaterialSwitch switchPeriodicCheck, switchWakeIdle, switchIgnoreSystemCrash;
     private MaterialSwitch switchAutoUpdate;
-    private MaterialSwitch switchPauseInPowerSave, switchHideA11y, switchHideA11yInstalled;
+    private MaterialSwitch switchPauseInPowerSave, switchHideA11y;
     private View modeCardLsposed, modeCardNormal, lsposedFeaturesSectionContainer;
     private View pauseInPowerSaveRow, crashFixRow, crashFixFixmodeDivider, fixmodeRow, crashFixSectionContainer;
-    private View hideA11yRow, hideA11yAppsLayout, hideA11yAppsBtn, hideA11yInstalledLayout,
+    private View hideA11yRow, hideA11yAppsLayout, hideA11yAppsBtn,
             hideA11ySelfTestLayout, hideA11ySelfTestBtn;
     private LinearLayout workModeFixmodeSlot, normalModeFixmodeSlot;
     private LinearLayout workModeIgnoreSystemSlot, normalModeIgnoreSystemSlot, workModePowerSaveSlot;
@@ -70,7 +70,6 @@ public class SettingsActivity extends AppCompatActivity {
     private android.widget.CompoundButton.OnCheckedChangeListener mCrashFixListener;
     private android.widget.CompoundButton.OnCheckedChangeListener mNotifyCrashCheckListener;
     private android.widget.CompoundButton.OnCheckedChangeListener mHideA11yListener;
-    private android.widget.CompoundButton.OnCheckedChangeListener mHideA11yInstalledListener;
     private LinearLayout crashDependentLayout, fixmodeServicesLayout, periodicSubLayout,
             notifyCrashEnableLayout, notifyCrashAppsLayout;
     private View fixmodeServicesBtn, notifyCrashAppsBtn;
@@ -307,8 +306,6 @@ public class SettingsActivity extends AppCompatActivity {
         hideA11yAppsLayout = findViewById(R.id.hide_a11y_apps_layout);
         hideA11yAppsDesc = findViewById(R.id.hide_a11y_apps_desc);
         hideA11yAppsBtn = findViewById(R.id.hide_a11y_apps_btn);
-        hideA11yInstalledLayout = findViewById(R.id.hide_a11y_installed_layout);
-        switchHideA11yInstalled = findViewById(R.id.hide_a11y_installed_switch);
         hideA11ySelfTestLayout = findViewById(R.id.hide_a11y_self_test_layout);
         hideA11ySelfTestDesc = findViewById(R.id.hide_a11y_self_test_desc);
         hideA11ySelfTestBtn = findViewById(R.id.hide_a11y_self_test_btn);
@@ -376,20 +373,15 @@ public class SettingsActivity extends AppCompatActivity {
             ModuleConfig.setPauseInPowerSave(this, pauseInPowerSave);
         }
         boolean hideEnable = sp.getBoolean(ModuleConfig.PREF_HIDE_ENABLE, false);
-        boolean hideInstalled = sp.getBoolean(ModuleConfig.PREF_HIDE_INSTALLED, false);
         String hidePackages = sp.getString(ModuleConfig.PREF_HIDE_PACKAGES, "");
         if (switchHideA11y != null) {
             switchHideA11y.setChecked(hideEnable);
         }
-        if (switchHideA11yInstalled != null) {
-            switchHideA11yInstalled.setChecked(hideInstalled);
-        }
         if (lsposedMode
                 && (ModuleConfig.isHideEnabled(this) != hideEnable
-                || ModuleConfig.isHideInstalled(this) != hideInstalled
                 || !ModuleConfig.formatHidePackages(ModuleConfig.parseHidePackages(hidePackages))
                         .equals(ModuleConfig.getHidePackages(this)))) {
-            ModuleConfig.setHideConfig(this, hideEnable, hideInstalled, hidePackages);
+            ModuleConfig.setHideConfig(this, hideEnable, hidePackages);
         }
         refreshHideA11yUi();
         intervalLabel.setText(sp.getInt("periodic_check_interval", 10) + "分钟");
@@ -525,9 +517,8 @@ public class SettingsActivity extends AppCompatActivity {
         // 防无障碍检测（隐藏无障碍）
         mHideA11yListener = (btn, checked) -> {
             sp.edit().putBoolean(ModuleConfig.PREF_HIDE_ENABLE, checked).apply();
-            boolean hideInstalled = sp.getBoolean(ModuleConfig.PREF_HIDE_INSTALLED, false);
             String hidePackages = sp.getString(ModuleConfig.PREF_HIDE_PACKAGES, "");
-            ModuleConfig.setHideConfig(SettingsActivity.this, checked, hideInstalled, hidePackages);
+            ModuleConfig.setHideConfig(SettingsActivity.this, checked, hidePackages);
             refreshHideA11yUi();
             if (checked && ModuleConfig.countHidePackages(hidePackages) == 0) {
                 showHideAccessibilityAppsDialog();
@@ -544,19 +535,6 @@ public class SettingsActivity extends AppCompatActivity {
         }
         if (hideA11yAppsBtn != null) {
             hideA11yAppsBtn.setOnClickListener(v -> showHideAccessibilityAppsDialog());
-        }
-        mHideA11yInstalledListener = (btn, checked) -> {
-            sp.edit().putBoolean(ModuleConfig.PREF_HIDE_INSTALLED, checked).apply();
-            ModuleConfig.setHideConfig(SettingsActivity.this,
-                    sp.getBoolean(ModuleConfig.PREF_HIDE_ENABLE, false),
-                    checked,
-                    sp.getString(ModuleConfig.PREF_HIDE_PACKAGES, ""));
-        };
-        if (switchHideA11yInstalled != null) {
-            switchHideA11yInstalled.setOnCheckedChangeListener(mHideA11yInstalledListener);
-        }
-        if (hideA11yInstalledLayout != null && switchHideA11yInstalled != null) {
-            hideA11yInstalledLayout.setOnClickListener(v -> switchHideA11yInstalled.toggle());
         }
         if (hideA11ySelfTestLayout != null) {
             hideA11ySelfTestLayout.setOnClickListener(v -> runHideAccessibilitySelfTest());
@@ -1358,9 +1336,6 @@ public class SettingsActivity extends AppCompatActivity {
         if (hideA11yAppsLayout != null) {
             hideA11yAppsLayout.setVisibility(hideEnable ? View.VISIBLE : View.GONE);
         }
-        if (hideA11yInstalledLayout != null) {
-            hideA11yInstalledLayout.setVisibility(hideEnable ? View.VISIBLE : View.GONE);
-        }
         if (hideA11yAppsDesc != null) {
             if (count > 0) {
                 hideA11yAppsDesc.setText("已选择 " + count + " 个应用，修改后实时生效（无需重启）");
@@ -1371,7 +1346,7 @@ public class SettingsActivity extends AppCompatActivity {
     }
 
     /**
-     * 拉起阅后即焚的 {@code :hide_probe} 隔离冷进程，端到端验证全部 5 项防无障碍检测 API
+     * 拉起阅后即焚的 {@code :hide_probe} 隔离冷进程，端到端验证全部 4 项防无障碍检测 API
      * 及 {@code system_server} 钩子命中证明（不污染主进程与用户黑名单）。
      */
     private void runHideAccessibilitySelfTest() {
@@ -1379,11 +1354,9 @@ public class SettingsActivity extends AppCompatActivity {
             Toast.makeText(this, "模块本次开机未加载，无法执行防检测自检", Toast.LENGTH_LONG).show();
             return;
         }
-        final boolean testHideInstalled = sp.getBoolean(ModuleConfig.PREF_HIDE_INSTALLED, false);
 
         // 读取主进程看到的真实系统状态作为对照基线（主进程 PID 不在自检范围内）
         int realEnabledCount = 0;
-        int realInstalledCount = 0;
         boolean realAmEnabled = false;
         try {
             AccessibilityManager am = (AccessibilityManager) getSystemService(Context.ACCESSIBILITY_SERVICE);
@@ -1392,18 +1365,15 @@ public class SettingsActivity extends AppCompatActivity {
                 List<AccessibilityServiceInfo> en = am.getEnabledAccessibilityServiceList(
                         AccessibilityServiceInfo.FEEDBACK_ALL_MASK);
                 realEnabledCount = en == null ? 0 : en.size();
-                List<AccessibilityServiceInfo> ins = am.getInstalledAccessibilityServiceList();
-                realInstalledCount = ins == null ? 0 : ins.size();
             }
         } catch (Throwable ignored) {
         }
         final boolean baselineEnabled = realAmEnabled;
         final int baselineEnabledCount = realEnabledCount;
-        final int baselineInstalledCount = realInstalledCount;
 
         final AlertDialog loadingDialog = new MaterialAlertDialogBuilder(this)
                 .setTitle("防无障碍检测自检")
-                .setMessage("正在冷启动隔离进程 (:hide_probe) 逐项检测 5 个系统接口...")
+                .setMessage("正在冷启动隔离进程 (:hide_probe) 逐项检测 4 个系统接口...")
                 .setCancelable(false)
                 .show();
 
@@ -1436,15 +1406,13 @@ public class SettingsActivity extends AppCompatActivity {
                 if (loadingDialog.isShowing()) {
                     loadingDialog.dismiss();
                 }
-                showHideSelfTestReportDialog(resultData, baselineEnabled,
-                        baselineEnabledCount, baselineInstalledCount);
+                showHideSelfTestReportDialog(resultData, baselineEnabled, baselineEnabledCount);
             }
         };
 
         try {
             Intent intent = new Intent(this, HideSelfTestService.class);
             intent.putExtra(HideSelfTestService.EXTRA_RECEIVER, receiver);
-            intent.putExtra(HideSelfTestService.EXTRA_TEST_HIDE_INSTALLED, testHideInstalled);
             startService(intent);
         } catch (Throwable t) {
             completed[0] = true;
@@ -1457,7 +1425,7 @@ public class SettingsActivity extends AppCompatActivity {
     }
 
     private void showHideSelfTestReportDialog(Bundle data, boolean baselineEnabled,
-            int baselineEnabledCount, int baselineInstalledCount) {
+            int baselineEnabledCount) {
         if (data == null || !data.getBoolean(HideSelfTestService.RES_ARMED, false)) {
             String err = data == null ? "未返回有效数据"
                     : data.getString(HideSelfTestService.RES_ERROR, "模块未响应自检指令");
@@ -1471,14 +1439,11 @@ public class SettingsActivity extends AppCompatActivity {
 
         boolean amEnabled = data.getBoolean(HideSelfTestService.RES_AM_ENABLED, true);
         int enabledCount = data.getInt(HideSelfTestService.RES_ENABLED_LIST_COUNT, -1);
-        int installedCount = data.getInt(HideSelfTestService.RES_INSTALLED_LIST_COUNT, -1);
-        boolean testHideInstalled = data.getBoolean(HideSelfTestService.RES_TEST_HIDE_INSTALLED, false);
         int secureInt = data.getInt(HideSelfTestService.RES_SECURE_ENABLED_INT, -1);
         String secureStr = data.getString(HideSelfTestService.RES_SECURE_SERVICES_STR, "");
         String hooks = data.getString(HideSelfTestService.RES_HOOKS, "未挂载");
         String pointHitsRaw = data.getString(HideSelfTestService.RES_SELF_TEST_HITS, "");
         boolean hideEnabled = data.getBoolean(HideSelfTestService.RES_HIDE_ENABLED, false);
-        boolean hideInstalled = data.getBoolean(HideSelfTestService.RES_HIDE_INSTALLED, false);
         int blockedCount = data.getInt(HideSelfTestService.RES_BLOCKED_COUNT, 0);
         long queries = data.getLong(HideSelfTestService.RES_QUERIES, 0L);
         long hits = data.getLong(HideSelfTestService.RES_HITS, 0L);
@@ -1487,7 +1452,6 @@ public class SettingsActivity extends AppCompatActivity {
 
         long hitAddClient = parseSelfTestPointHit(pointHitsRaw, "addClient");
         long hitEnabledList = parseSelfTestPointHit(pointHitsRaw, "getEnabledList");
-        long hitInstalledList = parseSelfTestPointHit(pointHitsRaw, "getInstalledList");
         long hitSecureFlag = parseSelfTestPointHit(pointHitsRaw, "GET_secure(accessibility_enabled)");
         long hitSecureList = parseSelfTestPointHit(pointHitsRaw, "GET_secure(enabled_accessibility_services)");
 
@@ -1495,8 +1459,7 @@ public class SettingsActivity extends AppCompatActivity {
         boolean okEnabledList = enabledCount == 0 && hitEnabledList > 0;
         boolean okSecureFlag = secureInt == 0 && hitSecureFlag > 0;
         boolean okSecureList = (secureStr == null || secureStr.isEmpty()) && hitSecureList > 0;
-        boolean okInstalledList = !testHideInstalled || (installedCount == 0 && hitInstalledList > 0);
-        boolean allPass = okAddClient && okEnabledList && okSecureFlag && okSecureList && okInstalledList;
+        boolean allPass = okAddClient && okEnabledList && okSecureFlag && okSecureList;
 
         StringBuilder report = new StringBuilder();
         report.append(allPass ? "✅ 全部防无障碍检测钩子验证通过！" : "⚠️ 部分检测项未通过，请查看详情：")
@@ -1515,24 +1478,14 @@ public class SettingsActivity extends AppCompatActivity {
                 .append("Settings enabled_services = ")
                 .append((secureStr == null || secureStr.isEmpty()) ? "空" : secureStr)
                 .append("（GET_secure 拦截 ").append(hitSecureList).append(" 次）\n");
-        if (testHideInstalled) {
-            report.append(okInstalledList ? "✅ " : "❌ ")
-                    .append("已安装列表 = ").append(installedCount).append(" 个")
-                    .append("（getInstalledList 拦截 ").append(hitInstalledList).append(" 次）\n");
-        } else {
-            report.append("ℹ️ 已安装列表 = ").append(installedCount)
-                    .append(" 个（未开启“同时隐藏已安装列表”）\n");
-        }
 
         report.append("\n【主进程真实对照】\n");
         report.append("真实系统状态：isEnabled=").append(baselineEnabled)
-                .append("，已开启 ").append(baselineEnabledCount)
-                .append(" 个，已安装 ").append(baselineInstalledCount).append(" 个\n");
+                .append("，已开启 ").append(baselineEnabledCount).append(" 个\n");
 
         report.append("\n【system_server 钩子与运行统计】\n");
         report.append("已挂载钩子：").append(hooks).append('\n');
         report.append("当前配置：总开关=").append(hideEnabled ? "开启" : "关闭")
-                .append("，深度隐藏=").append(hideInstalled ? "开启" : "关闭")
                 .append("，目标应用=").append(blockedCount).append(" 个\n");
         report.append("业务累计拦截：queries=").append(queries).append("，hits=").append(hits);
         if (lastHit != null && !lastHit.isEmpty()) {
@@ -1730,7 +1683,6 @@ public class SettingsActivity extends AppCompatActivity {
                     sp.edit().putString(ModuleConfig.PREF_HIDE_PACKAGES, formatted).apply();
                     ModuleConfig.setHideConfig(SettingsActivity.this,
                             sp.getBoolean(ModuleConfig.PREF_HIDE_ENABLE, false),
-                            sp.getBoolean(ModuleConfig.PREF_HIDE_INSTALLED, false),
                             formatted);
                     refreshHideA11yUi();
                     Toast.makeText(SettingsActivity.this,

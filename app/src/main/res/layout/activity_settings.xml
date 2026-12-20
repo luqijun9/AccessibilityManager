@@ -348,54 +348,7 @@
                                     android:textSize="14sp" />
                             </LinearLayout>
 
-                            <!-- 子设置 2：同时隐藏已安装无障碍服务列表（可选深度隐藏） -->
-                            <LinearLayout
-                                android:id="@+id/hide_a11y_installed_layout"
-                                android:layout_width="match_parent"
-                                android:layout_height="wrap_content"
-                                android:gravity="center_vertical"
-                                android:visibility="gone"
-                                android:minHeight="64dp"
-                                android:paddingLeft="20dp"
-                                android:paddingRight="16dp"
-                                android:paddingTop="8dp"
-                                android:paddingBottom="10dp"
-                                android:background="?android:attr/selectableItemBackground"
-                                android:clickable="true"
-                                android:focusable="true">
-
-                                <LinearLayout
-                                    android:layout_width="0dp"
-                                    android:layout_height="wrap_content"
-                                    android:layout_weight="1"
-                                    android:orientation="vertical"
-                                    android:paddingRight="16dp">
-
-                                    <TextView
-                                        android:layout_width="wrap_content"
-                                        android:layout_height="wrap_content"
-                                        android:text="同时隐藏已安装列表"
-                                        android:textColor="@color/text_primary"
-                                        android:textSize="15sp" />
-
-                                    <TextView
-                                        android:layout_width="wrap_content"
-                                        android:layout_height="wrap_content"
-                                        android:text="同时屏蔽 getInstalledAccessibilityServiceList，深度防止扫描"
-                                        android:textColor="@color/text_secondary"
-                                        android:textSize="12sp"
-                                        android:layout_marginTop="2dp" />
-                                </LinearLayout>
-
-                                <com.google.android.material.materialswitch.MaterialSwitch
-                                    android:id="@+id/hide_a11y_installed_switch"
-                                    android:layout_width="wrap_content"
-                                    android:layout_height="wrap_content"
-                                    android:clickable="true"
-                                    android:focusable="false" />
-                            </LinearLayout>
-
-                            <!-- 子设置 3：防检测一键自检（独立冷启动子进程实测 5 项检测 API + 服务端命中证明） -->
+                            <!-- 子设置 2：防检测一键自检（独立冷启动子进程实测 4 项检测 API + 服务端命中证明） -->
                             <LinearLayout
                                 android:id="@+id/hide_a11y_self_test_layout"
                                 android:layout_width="match_parent"
@@ -428,7 +381,7 @@
                                         android:id="@+id/hide_a11y_self_test_desc"
                                         android:layout_width="wrap_content"
                                         android:layout_height="wrap_content"
-                                        android:text="拉起隔离冷进程实测 5 项检测 API，并查看系统钩子挂载与拦截统计"
+                                        android:text="拉起隔离冷进程实测 4 项检测 API，并查看系统钩子挂载与拦截统计"
                                         android:textColor="@color/text_secondary"
                                         android:textSize="12sp"
                                         android:layout_marginTop="2dp" />

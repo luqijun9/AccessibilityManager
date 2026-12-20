@@ -54,7 +54,6 @@ public class ModuleConfigTest {
         assertFalse(ModuleConfig.shouldDrainForSecureKey(ModuleConfig.KEY_PAUSE_IN_POWER_SAVE));
         assertFalse(ModuleConfig.shouldDrainForSecureKey(ModuleConfig.KEY_ONE_KEY_SNAPSHOT));
         assertFalse(ModuleConfig.shouldDrainForSecureKey(ModuleConfig.KEY_HIDE_ENABLE));
-        assertFalse(ModuleConfig.shouldDrainForSecureKey(ModuleConfig.KEY_HIDE_INSTALLED));
         assertFalse(ModuleConfig.shouldDrainForSecureKey(ModuleConfig.KEY_HIDE_PACKAGES));
     }
 

@@ -25,7 +25,7 @@ import java.util.concurrent.TimeUnit;
  *    {@code mIsEnabled} 状态，且与主界面共享包名；若在主进程内直接自测，既测不到冷启动的
  *    {@code addClient()} 钩子，也会导致主界面短暂看不到无障碍列表。
  *    通过冷启动一个无界面的 {@code :hide_probe} 临时子进程，并按该子进程专属 PID 向
- *    {@code system_server} 申请限时 5 秒自检，即可零缓存、零污染地穿透全部 4 个系统 Hook。
+ *    {@code system_server} 申请限时 5 秒自检，即可零缓存、零污染地穿透全部 3 个系统 Hook（覆盖 4 项检测 API）。
  * <p>2. 前置假设与边界：
  *    - {@link App#onCreate()} 会识别 {@code :hide_probe} 并立即返回，确保子进程启动时不提前初始化
  *      {@link AccessibilityManager} 或读取 {@code Settings.Secure}；
@@ -37,19 +37,15 @@ import java.util.concurrent.TimeUnit;
 public class HideSelfTestService extends Service {
 
     public static final String EXTRA_RECEIVER = "receiver";
-    public static final String EXTRA_TEST_HIDE_INSTALLED = "test_hide_installed";
 
     public static final String RES_ARMED = "armed";
     public static final String RES_PROBE_PID = "probe_pid";
     public static final String RES_AM_ENABLED = "am_enabled";
     public static final String RES_ENABLED_LIST_COUNT = "enabled_list_count";
-    public static final String RES_INSTALLED_LIST_COUNT = "installed_list_count";
-    public static final String RES_TEST_HIDE_INSTALLED = "test_hide_installed";
     public static final String RES_SECURE_ENABLED_INT = "secure_enabled_int";
     public static final String RES_SECURE_SERVICES_STR = "secure_services_str";
     public static final String RES_HOOKS = "hooks";
     public static final String RES_HIDE_ENABLED = "hide_enabled";
-    public static final String RES_HIDE_INSTALLED = "hide_installed";
     public static final String RES_BLOCKED_COUNT = "blocked_count";
     public static final String RES_QUERIES = "queries";
     public static final String RES_HITS = "hits";
@@ -67,11 +63,9 @@ public class HideSelfTestService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         final ResultReceiver clientReceiver = intent == null ? null : extractReceiver(intent);
-        final boolean testHideInstalled = intent != null
-                && intent.getBooleanExtra(EXTRA_TEST_HIDE_INSTALLED, false);
 
         new Thread(() -> {
-            Bundle report = runColdProbe(testHideInstalled);
+            Bundle report = runColdProbe();
             if (clientReceiver != null) {
                 try {
                     clientReceiver.send(0, report);
@@ -87,15 +81,13 @@ public class HideSelfTestService extends Service {
         return START_NOT_STICKY;
     }
 
-    private Bundle runColdProbe(boolean testHideInstalled) {
+    private Bundle runColdProbe() {
         Bundle report = new Bundle();
         int myPid = Process.myPid();
         report.putInt(RES_PROBE_PID, myPid);
-        report.putBoolean(RES_TEST_HIDE_INSTALLED, testHideInstalled);
 
         // 1. 先向 system_server 登记本子进程 PID 的限时自检窗口，收到回执后再触碰任何无障碍/Settings API
-        Bundle armReply = sendSyncCommand(
-                "hide_self_test_start:" + myPid + "|" + (testHideInstalled ? "1" : "0"));
+        Bundle armReply = sendSyncCommand("hide_self_test_start:" + myPid);
         boolean armed = armReply != null && armReply.getBoolean("armed", false);
         report.putBoolean(RES_ARMED, armed);
         if (!armed) {
@@ -103,10 +95,9 @@ public class HideSelfTestService extends Service {
             return report;
         }
 
-        // 2. 冷进程依次执行 5 项常见风控/检测 API（穿透 AMS 与 ContentProvider$Transport.call）
+        // 2. 冷进程依次执行 4 项常见风控/检测 API（穿透 AMS 与 ContentProvider$Transport.call）
         boolean amEnabled = false;
         int enabledListCount = -1;
-        int installedListCount = -1;
         int secureEnabledInt = -1;
         String secureServicesStr = "";
         try {
@@ -117,9 +108,6 @@ public class HideSelfTestService extends Service {
                 List<AccessibilityServiceInfo> enabledList = am.getEnabledAccessibilityServiceList(
                         AccessibilityServiceInfo.FEEDBACK_ALL_MASK);
                 enabledListCount = enabledList == null ? 0 : enabledList.size();
-                List<AccessibilityServiceInfo> installedList =
-                        am.getInstalledAccessibilityServiceList();
-                installedListCount = installedList == null ? 0 : installedList.size();
             }
         } catch (Throwable t) {
             report.putString(RES_ERROR, "AccessibilityManager 查询异常: " + t);
@@ -139,7 +127,6 @@ public class HideSelfTestService extends Service {
 
         report.putBoolean(RES_AM_ENABLED, amEnabled);
         report.putInt(RES_ENABLED_LIST_COUNT, enabledListCount);
-        report.putInt(RES_INSTALLED_LIST_COUNT, installedListCount);
         report.putInt(RES_SECURE_ENABLED_INT, secureEnabledInt);
         report.putString(RES_SECURE_SERVICES_STR, secureServicesStr);
 
@@ -149,7 +136,6 @@ public class HideSelfTestService extends Service {
         if (diag != null) {
             report.putString(RES_HOOKS, diag.getString("hooks", ""));
             report.putBoolean(RES_HIDE_ENABLED, diag.getBoolean("hide_enabled", false));
-            report.putBoolean(RES_HIDE_INSTALLED, diag.getBoolean("hide_installed", false));
             report.putInt(RES_BLOCKED_COUNT, diag.getInt("blocked_count", 0));
             report.putLong(RES_QUERIES, diag.getLong("queries", 0L));
             report.putLong(RES_HITS, diag.getLong("hits", 0L));
@@ -159,7 +145,6 @@ public class HideSelfTestService extends Service {
         android.util.Log.i("A11yHideProbe", "pid=" + myPid
                 + " amEnabled=" + amEnabled
                 + " enabledCount=" + enabledListCount
-                + " installedCount=" + installedListCount
                 + " secureInt=" + secureEnabledInt
                 + " secureStrLen=" + (secureServicesStr == null ? 0 : secureServicesStr.length())
                 + " pointHits={" + report.getString(RES_SELF_TEST_HITS, "") + "}");

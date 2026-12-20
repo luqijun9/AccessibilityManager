@@ -2,11 +2,9 @@ package com.accessibilitymanager.probe;
 
 import android.os.Binder;
 import android.os.Bundle;
-import android.os.Parcelable;
 import android.os.SystemClock;
 import android.provider.Settings;
 
-import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -39,21 +37,18 @@ import io.github.libxposed.api.XposedModule;
  *   <li><b>多用户/双开 UID 精确缓存</b>：以完整 {@code callingUid} 为键缓存 {@code String[]}，
  *       保留 userId（适配双开 user 999 / 工作资料），并限制 TTL 与最大条目数防止内存增长。</li>
  *   <li><b>跨 Android 9~17 与热重载兼容</b>：动态匹配 AMS 与 {@code ContentProvider$Transport}
- *       各版本重载，兼容 {@code List} / {@code ParceledListSlice} 返回值，并将所有 Hook ID 登记到
- *       {@code mountedHookIds} 以便热重载自动清理旧代残留句柄。</li>
+ *       各版本重载，并将所有 Hook ID 登记到 {@code mountedHookIds} 以便热重载自动清理旧代残留句柄。</li>
  * </ol>
  */
 final class AccessibilityHideGuard {
 
     static final String HOOK_ID_ADD_CLIENT = "a11y_hide_add_client";
     static final String HOOK_ID_ENABLED_LIST = "a11y_hide_enabled_list";
-    static final String HOOK_ID_INSTALLED_LIST = "a11y_hide_installed_list";
     static final String HOOK_ID_TRANSPORT_CALL_PREFIX = "a11y_hide_transport_call_";
 
     static final String AMS_CLASS = "com.android.server.accessibility.AccessibilityManagerService";
     static final String TRANSPORT_CLASS = "android.content.ContentProvider$Transport";
     static final String SETTINGS_PROVIDER_CLASS = "com.android.providers.settings.SettingsProvider";
-    static final String PARCELED_LIST_SLICE_CLASS = "android.content.pm.ParceledListSlice";
 
     static final String SETTINGS_AUTHORITY = "settings";
     static final String CALL_METHOD_GET_SECURE = "GET_secure";
@@ -105,15 +100,11 @@ final class AccessibilityHideGuard {
      */
     private static volatile int sSelfTestPid = -1;
     private static volatile long sSelfTestExpireAtMs = 0L;
-    private static volatile boolean sSelfTestHideInstalled = false;
     private static final ConcurrentHashMap<String, AtomicLong> sSelfTestPointHits =
             new ConcurrentHashMap<>();
     private static volatile Object sPackageManager;
     private static volatile Method sGetPackagesForUidMethod;
     private static volatile boolean sPackageManagerChecked;
-    private static volatile Constructor<?> sEmptyParceledListSliceCtor;
-    private static volatile Method sEmptyParceledListSliceFactory;
-    private static volatile boolean sParceledListSliceChecked;
     private static volatile java.lang.reflect.Field sTransportOuterField;
     private static volatile boolean sTransportOuterFieldChecked;
 
@@ -271,19 +262,18 @@ final class AccessibilityHideGuard {
     }
 
     /** 开启针对指定自检子进程 PID 的限时防检测模式（有效期 {@link #SELF_TEST_TTL_MS}）。 */
-    static void startSelfTest(int pid, boolean hideInstalled) {
-        startSelfTestAt(pid, hideInstalled, safeElapsedRealtime());
+    static void startSelfTest(int pid) {
+        startSelfTestAt(pid, safeElapsedRealtime());
     }
 
-    static void startSelfTestAt(int pid, boolean hideInstalled, long nowElapsedMs) {
+    static void startSelfTestAt(int pid, long nowElapsedMs) {
         if (pid <= 0) {
             return;
         }
         sSelfTestPointHits.clear();
-        sSelfTestHideInstalled = hideInstalled;
         sSelfTestExpireAtMs = nowElapsedMs + SELF_TEST_TTL_MS;
         sSelfTestPid = pid;
-        EventLogBuffer.log("[防检测] 已启动临时自检 pid=" + pid + " hideInstalled=" + hideInstalled);
+        EventLogBuffer.log("[防检测] 已启动临时自检 pid=" + pid);
     }
 
     /** 结束指定 PID 的限时自检并返回本次服务端各 Hook 点的命中摘要。 */
@@ -291,13 +281,11 @@ final class AccessibilityHideGuard {
         StringBuilder sb = new StringBuilder();
         appendSelfTestHit(sb, "addClient");
         appendSelfTestHit(sb, "getEnabledList");
-        appendSelfTestHit(sb, "getInstalledList");
         appendSelfTestHit(sb, "GET_secure(" + KEY_ACCESSIBILITY_ENABLED + ")");
         appendSelfTestHit(sb, "GET_secure(" + KEY_ENABLED_SERVICES + ")");
         if (pid <= 0 || sSelfTestPid == pid) {
             sSelfTestPid = -1;
             sSelfTestExpireAtMs = 0L;
-            sSelfTestHideInstalled = false;
         }
         sSelfTestPointHits.clear();
         String summary = sb.toString();
@@ -323,7 +311,6 @@ final class AccessibilityHideGuard {
         if (nowElapsedMs >= sSelfTestExpireAtMs) {
             sSelfTestPid = -1;
             sSelfTestExpireAtMs = 0L;
-            sSelfTestHideInstalled = false;
             return false;
         }
         return true;
@@ -341,16 +328,11 @@ final class AccessibilityHideGuard {
         }
     }
 
-    private static boolean shouldHideInstalledForCurrentCaller(boolean selfTestActive) {
-        return selfTestActive ? sSelfTestHideInstalled : ModuleConfigStore.isHideInstalledEnabled();
-    }
-
     /** 构造防检测自检状态诊断 Bundle（用于广播 ResultReceiver 毫秒级回传给设置页）。 */
     static Bundle buildSelfTestResultBundle(String pointHitsSummary) {
         Bundle b = new Bundle();
         b.putString("hooks", sMountedSummary.isEmpty() ? "未挂载" : sMountedSummary);
         b.putBoolean("hide_enabled", ModuleConfigStore.isHideEnabled());
-        b.putBoolean("hide_installed", ModuleConfigStore.isHideInstalledEnabled());
         Set<String> blocked = ModuleConfigStore.getHidePackagesSet();
         b.putInt("blocked_count", blocked == null ? 0 : blocked.size());
         b.putLong("queries", sQueries.get());
@@ -552,55 +534,6 @@ final class AccessibilityHideGuard {
         } else {
             EventLogBuffer.log("[防检测] 未找到 getEnabledAccessibilityServiceList 匹配重载");
         }
-
-        // 3. getInstalledAccessibilityServiceList(int userId) -> 可选深度隐藏，兼容 List / ParceledListSlice
-        Method getInstalledList = findGetInstalledListMethod(amsClass);
-        if (getInstalledList != null) {
-            final boolean returnsSlice = isParceledListSliceType(getInstalledList.getReturnType());
-            try {
-                module.hook(getInstalledList)
-                        .setId(HOOK_ID_INSTALLED_LIST)
-                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                        .intercept(chain -> {
-                            boolean selfTest = isCurrentCallerInSelfTest();
-                            if (shouldHideInstalledForCurrentCaller(selfTest)) {
-                                if (selfTest) {
-                                    Object emptyVal = returnsSlice
-                                            ? createEmptyParceledListSlice(classLoader)
-                                            : Collections.emptyList();
-                                    if (emptyVal != null) {
-                                        recordHit(SELF_TEST_CALLER_TAG, "getInstalledList", true);
-                                        return emptyVal;
-                                    }
-                                } else {
-                                    Set<String> blocked = getActiveBlockedPackages();
-                                    if (blocked != null) {
-                                        try {
-                                            String caller = matchBlockedCaller(blocked,
-                                                    AccessibilityHideGuard::resolveCallingPackages);
-                                            if (caller != null) {
-                                                Object emptyVal = returnsSlice
-                                                        ? createEmptyParceledListSlice(classLoader)
-                                                        : Collections.emptyList();
-                                                if (emptyVal != null) {
-                                                    recordHit(caller, "getInstalledList", false);
-                                                    return emptyVal;
-                                                }
-                                            }
-                                        } catch (Throwable t) {
-                                            logHookGuardFailure("getInstalledList", t);
-                                        }
-                                    }
-                                }
-                            }
-                            return chain.proceed();
-                        });
-                mountedHookIds.add(HOOK_ID_INSTALLED_LIST);
-                mounted.add("getInstalledList");
-            } catch (Throwable t) {
-                EventLogBuffer.log("[防检测] 挂载 getInstalledAccessibilityServiceList 失败: " + t);
-            }
-        }
     }
 
     private static void installTransportCallHooks(XposedModule module, ClassLoader classLoader,
@@ -726,71 +659,12 @@ final class AccessibilityHideGuard {
         return fallback;
     }
 
-    private static Method findGetInstalledListMethod(Class<?> amsClass) {
-        for (Method m : amsClass.getDeclaredMethods()) {
-            if (!"getInstalledAccessibilityServiceList".equals(m.getName())) {
-                continue;
-            }
-            Class<?>[] params = m.getParameterTypes();
-            if (params.length == 1 && isIntType(params[0])) {
-                Class<?> ret = m.getReturnType();
-                if (List.class.isAssignableFrom(ret) || isParceledListSliceType(ret)) {
-                    return m;
-                }
-            }
-        }
-        return null;
-    }
-
     private static boolean isIntType(Class<?> c) {
         return c == int.class || c == Integer.class;
     }
 
     private static boolean isLongType(Class<?> c) {
         return c == long.class || c == Long.class;
-    }
-
-    private static boolean isParceledListSliceType(Class<?> c) {
-        return c != null && PARCELED_LIST_SLICE_CLASS.equals(c.getName());
-    }
-
-    /** 构造空的 ParceledListSlice，兼容 Android 9~17（优先 emptyList() 工厂，回退 List 构造器）。 */
-    private static Object createEmptyParceledListSlice(ClassLoader classLoader) {
-        if (!sParceledListSliceChecked) {
-            synchronized (AccessibilityHideGuard.class) {
-                if (!sParceledListSliceChecked) {
-                    try {
-                        Class<?> sliceClass = classLoader.loadClass(PARCELED_LIST_SLICE_CLASS);
-                        try {
-                            Method emptyFactory = sliceClass.getMethod("emptyList");
-                            emptyFactory.setAccessible(true);
-                            sEmptyParceledListSliceFactory = emptyFactory;
-                        } catch (Throwable ignored) {
-                        }
-                        if (sEmptyParceledListSliceFactory == null) {
-                            Constructor<?> ctor = sliceClass.getConstructor(List.class);
-                            ctor.setAccessible(true);
-                            sEmptyParceledListSliceCtor = ctor;
-                        }
-                    } catch (Throwable t) {
-                        EventLogBuffer.log("[防检测] 解析 ParceledListSlice 失败: " + t);
-                    } finally {
-                        sParceledListSliceChecked = true;
-                    }
-                }
-            }
-        }
-        try {
-            if (sEmptyParceledListSliceFactory != null) {
-                return sEmptyParceledListSliceFactory.invoke(null);
-            }
-            if (sEmptyParceledListSliceCtor != null) {
-                return sEmptyParceledListSliceCtor.newInstance(Collections.<Parcelable>emptyList());
-            }
-        } catch (Throwable t) {
-            logHookGuardFailure("createEmptyParceledListSlice", t);
-        }
-        return null;
     }
 
     /** 仅 Android 9 及更早（4 参 Transport.call 无 authority）时检查外部 ContentProvider 是否为 SettingsProvider。 */
@@ -997,7 +871,6 @@ final class AccessibilityHideGuard {
         int count = blocked == null ? 0 : blocked.size();
         StringBuilder sb = new StringBuilder();
         sb.append("enabled=").append(ModuleConfigStore.isHideEnabled())
-                .append(" hideInstalled=").append(ModuleConfigStore.isHideInstalledEnabled())
                 .append(" blockedCount=").append(count)
                 .append(" queries=").append(sQueries.get())
                 .append(" hits=").append(sHits.get())
@@ -1047,15 +920,11 @@ final class AccessibilityHideGuard {
         sLastHitLogAt.clear();
         sSelfTestPid = -1;
         sSelfTestExpireAtMs = 0L;
-        sSelfTestHideInstalled = false;
         sSelfTestPointHits.clear();
         sMountedSummary = "";
         sPackageManager = null;
         sGetPackagesForUidMethod = null;
         sPackageManagerChecked = false;
-        sEmptyParceledListSliceCtor = null;
-        sEmptyParceledListSliceFactory = null;
-        sParceledListSliceChecked = false;
         sTransportOuterField = null;
         sTransportOuterFieldChecked = false;
     }

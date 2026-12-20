@@ -289,11 +289,9 @@ public final class ModuleConfig {
     public static final String KEY_PAUSE_IN_POWER_SAVE = "a11y_module_pause_power_save";
     public static final String KEY_ONE_KEY_SNAPSHOT = "a11y_module_one_key_snapshot";
     public static final String KEY_HIDE_ENABLE = "a11y_module_hide_enable";
-    public static final String KEY_HIDE_INSTALLED = "a11y_module_hide_installed";
     public static final String KEY_HIDE_PACKAGES = "a11y_module_hide_packages";
 
     public static final String PREF_HIDE_ENABLE = "lsposed_hide_accessibility_enable";
-    public static final String PREF_HIDE_INSTALLED = "lsposed_hide_installed_list";
     public static final String PREF_HIDE_PACKAGES = "lsposed_hide_accessibility_packages";
 
     private static volatile String sLastSyncedServices = null;
@@ -325,25 +323,18 @@ public final class ModuleConfig {
         return "1".equals(get(context, KEY_PAUSE_IN_POWER_SAVE));
     }
 
-    /** 原子同步防无障碍检测全部配置（总开关 + 是否隐藏已安装列表 + 隐藏目标包名列表）。 */
-    public static boolean setHideConfig(Context context, boolean enabled,
-            boolean hideInstalled, String packages) {
+    /** 原子同步防无障碍检测配置（总开关 + 隐藏目标包名列表）。 */
+    public static boolean setHideConfig(Context context, boolean enabled, String packages) {
         String normalizedPackages = formatHidePackages(parseHidePackages(packages));
         String enableVal = enabled ? "1" : "0";
-        String installedVal = hideInstalled ? "1" : "0";
         put(context, KEY_HIDE_ENABLE, enableVal);
-        put(context, KEY_HIDE_INSTALLED, installedVal);
         put(context, KEY_HIDE_PACKAGES, normalizedPackages);
         return sendServiceCommandPayload(context,
-                "sync_hide:" + enableVal + "|" + installedVal + "|" + normalizedPackages);
+                "sync_hide:" + enableVal + "|" + normalizedPackages);
     }
 
     public static boolean isHideEnabled(Context context) {
         return "1".equals(get(context, KEY_HIDE_ENABLE));
-    }
-
-    public static boolean isHideInstalled(Context context) {
-        return "1".equals(get(context, KEY_HIDE_INSTALLED));
     }
 
     public static String getHidePackages(Context context) {
@@ -427,7 +418,6 @@ public final class ModuleConfig {
         setPauseInPowerSave(context, sp.getBoolean("pause_in_power_save", false));
         setHideConfig(context,
                 sp.getBoolean(PREF_HIDE_ENABLE, false),
-                sp.getBoolean(PREF_HIDE_INSTALLED, false),
                 sp.getString(PREF_HIDE_PACKAGES, ""));
         triggerScan(context);
         startLogSync(context);
