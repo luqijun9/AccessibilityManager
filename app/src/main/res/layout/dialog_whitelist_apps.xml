@@ -12,7 +12,7 @@
         android:layout_marginStart="20dp"
         android:layout_marginEnd="20dp"
         android:layout_marginBottom="8dp"
-        android:text="新勾选的应用默认「关闭全部无障碍」；保存后可在列表中点击单个应用改为「仅关闭指定服务」。"
+        android:text="新勾选的应用将关闭全部无障碍；保存后可在列表中点击单个应用改为仅关闭指定服务。"
         android:textColor="@color/text_secondary"
         android:textSize="12sp" />
 

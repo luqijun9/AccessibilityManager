@@ -1,80 +1,68 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:orientation="vertical"
     android:paddingStart="20dp"
-    android:paddingTop="8dp"
+    android:paddingTop="10dp"
     android:paddingEnd="20dp"
     android:paddingBottom="4dp">
 
-    <TextView
-        android:id="@+id/tv_strategy_pkg"
+    <!-- 紧凑双态分段切换：仅占单行高度，把纵向空间留给下方服务列表 -->
+    <com.google.android.material.button.MaterialButtonToggleGroup
+        android:id="@+id/toggle_strategy_mode"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:paddingBottom="10dp"
+        app:selectionRequired="true"
+        app:singleSelection="true">
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btn_mode_all"
+            style="?attr/materialButtonOutlinedStyle"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="关闭全部"
+            android:textSize="13.5sp" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btn_mode_specific"
+            style="?attr/materialButtonOutlinedStyle"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="仅关指定"
+            android:textSize="13.5sp" />
+    </com.google.android.material.button.MaterialButtonToggleGroup>
+
+    <TextView
+        android:id="@+id/tv_strategy_hint"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:layout_marginBottom="4dp"
         android:textColor="@color/text_secondary"
         android:textSize="12sp" />
 
-    <RadioGroup
-        android:id="@+id/radio_group_strategy"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:orientation="vertical">
-
-        <RadioButton
-            android:id="@+id/radio_mode_all"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="关闭全部无障碍（默认推荐）"
-            android:textColor="@color/text_primary"
-            android:textSize="15sp" />
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:paddingStart="32dp"
-            android:paddingBottom="10dp"
-            android:text="进入此应用时自动关闭全部已启用的无障碍服务（含新安装服务），离开后恢复。"
-            android:textColor="@color/text_secondary"
-            android:textSize="12sp" />
-
-        <RadioButton
-            android:id="@+id/radio_mode_specific"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="仅关闭指定无障碍服务"
-            android:textColor="@color/text_primary"
-            android:textSize="15sp" />
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:paddingStart="32dp"
-            android:paddingBottom="8dp"
-            android:text="仅关闭下方勾选的服务，其余无障碍服务保持运行。"
-            android:textColor="@color/text_secondary"
-            android:textSize="12sp" />
-    </RadioGroup>
-
-    <LinearLayout
+    <FrameLayout
         android:id="@+id/specific_services_container"
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:orientation="vertical"
-        android:paddingTop="4dp"
+        android:layout_height="360dp"
+        android:layout_marginTop="6dp"
         android:visibility="gone">
 
-        <View
-            android:layout_width="match_parent"
-            android:layout_height="1dp"
-            android:layout_marginBottom="6dp"
-            android:background="@color/divider" />
+        <ProgressBar
+            android:id="@+id/progress_specific_services"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center"
+            android:visibility="gone" />
 
         <ListView
             android:id="@+id/list_specific_services"
             android:layout_width="match_parent"
-            android:layout_height="260dp"
+            android:layout_height="match_parent"
             android:divider="@null"
             android:scrollbars="vertical" />
 
@@ -82,11 +70,12 @@
             android:id="@+id/tv_no_services"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:layout_gravity="center"
             android:gravity="center"
             android:padding="20dp"
             android:text="未检测到已安装的第三方无障碍服务"
             android:textColor="@color/text_secondary"
             android:textSize="13sp"
             android:visibility="gone" />
-    </LinearLayout>
+    </FrameLayout>
 </LinearLayout>

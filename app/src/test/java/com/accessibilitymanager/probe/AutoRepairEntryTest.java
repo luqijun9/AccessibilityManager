@@ -1223,6 +1223,39 @@ public class AutoRepairEntryTest {
     }
 
     @Test
+    public void oneKeySnapshot_supportsPerServiceRemovalAndUnpausedManagedCheck() {
+        String snapshot = "li.songe.gkd/li.songe.gkd.GkdService:"
+                + "com.arlosoft.macrodroid/com.arlosoft.macrodroid.MacroSvc";
+        ComponentKey gkdShort = ComponentKey.parse("li.songe.gkd/.GkdService");
+        ComponentKey macroFull = ComponentKey.parse("com.arlosoft.macrodroid/com.arlosoft.macrodroid.MacroSvc");
+        ComponentKey other = ComponentKey.parse("com.other/.OtherSvc");
+
+        // 短类名与完整类名等价命中
+        assertTrue(RepairPolicy.isInOneKeySnapshot(snapshot, gkdShort));
+        assertTrue(RepairPolicy.isInOneKeySnapshot(snapshot, macroFull));
+        assertFalse(RepairPolicy.isInOneKeySnapshot(snapshot, other));
+
+        // 中途手动开启 GKD -> 仅把 GKD 移出快照，其余服务保持暂停
+        String afterRemoveGkd = RepairPolicy.removeFromOneKeySnapshot(snapshot, gkdShort);
+        assertEquals("com.arlosoft.macrodroid/com.arlosoft.macrodroid.MacroSvc", afterRemoveGkd);
+        assertFalse(RepairPolicy.isInOneKeySnapshot(afterRemoveGkd, gkdShort));
+        assertTrue(RepairPolicy.isInOneKeySnapshot(afterRemoveGkd, macroFull));
+
+        // 最后一个也手动开启 -> 快照自然归空
+        assertEquals("", RepairPolicy.removeFromOneKeySnapshot(afterRemoveGkd, macroFull));
+
+        // 全部锁定服务都在一键暂停快照内 -> 无活跃保活目标（不强拉 accessibility_enabled）
+        assertFalse(RepairPolicy.hasAnyUnpausedManagedService(snapshot, snapshot, Collections.<String>emptySet()));
+        // 移出 GKD 后 -> 存在活跃保活目标
+        assertTrue(RepairPolicy.hasAnyUnpausedManagedService(snapshot, afterRemoveGkd, Collections.<String>emptySet()));
+        // 若 GKD 同时被 userDisabled，则仍然无活跃目标
+        assertFalse(RepairPolicy.hasAnyUnpausedManagedService(
+                snapshot,
+                afterRemoveGkd,
+                Collections.singleton("li.songe.gkd/li.songe.gkd.GkdService")));
+    }
+
+    @Test
     public void planMultiConnectionSweep_clearsTwoThreeAndZombieConnections() {
         Object c0 = new Object();
         Object c1 = new Object();

@@ -1038,6 +1038,80 @@ public final class RepairPolicy {
     }
 
     /**
+     * 判断目标组件当前是否处于一键暂停快照中（支持短类名与完整类名等价匹配）。
+     *
+     * <p>1. 解决的真实场景：一键暂停从“全局停机”升级为“单服务粒度抑制”后，保活引擎仅跳过仍在快照内的
+     *    服务，用户在暂停期间手动重新开启或新加锁的其他服务可以立刻恢复正常保活与崩溃修复；
+     * <p>2. 前置假设与判断边界：空快照或空组件直接返回 {@code false}；
+     * <p>3. 兜底补偿策略：底层复用 {@link EnabledListDelta#contains} 的规范化解析，忽略脏 token。
+     */
+    static boolean isInOneKeySnapshot(String existingSnapshot, ComponentKey target) {
+        if (existingSnapshot == null || existingSnapshot.isEmpty() || target == null) {
+            return false;
+        }
+        return EnabledListDelta.contains(existingSnapshot, target);
+    }
+
+    /**
+     * 从一键暂停快照中移出单个组件（当用户在一键暂停期间手动重新开启该服务时调用）。
+     *
+     * <p>1. 解决的真实场景：用户在一键关闭多个服务后，中途决定临时单独开启其中一个服务（甚至加锁）；
+     *    若不把它移出快照，保活引擎会继续忽略它，且后续点击一键恢复时还会产生冗余记录；
+     * <p>2. 前置假设与判断边界：保持其余未移出服务的原始顺序并按规范形式去重；
+     * <p>3. 兜底补偿策略：移除后若快照变空则返回 {@code ""}，自然解除整机的一键暂停横幅状态。
+     */
+    static String removeFromOneKeySnapshot(String existingSnapshot, ComponentKey target) {
+        if (existingSnapshot == null || existingSnapshot.isEmpty()) {
+            return "";
+        }
+        if (target == null) {
+            return existingSnapshot;
+        }
+        StringBuilder sb = new StringBuilder();
+        Set<ComponentKey> seen = new LinkedHashSet<>();
+        for (ComponentKey item : EnabledListDelta.parse(existingSnapshot)) {
+            if (item == null || item.equals(target) || !seen.add(item)) {
+                continue;
+            }
+            if (sb.length() > 0) {
+                sb.append(':');
+            }
+            sb.append(item.flatten());
+        }
+        return sb.toString();
+    }
+
+    /**
+     * 判断锁定托管列表中是否至少存在一个未被一键暂停且未被手动禁用的服务。
+     *
+     * <p>1. 解决的真实场景：当所有锁定服务均已被一键关闭后，系统把 {@code accessibility_enabled} 置 0
+     *    属于预期行为；此时 {@code onAccessibilitySwitchChanged} 不能再强行把主开关拨回 1，而若用户中途
+     *    重开并锁定了某个服务，则必须恢复对总开关与退出省电后巡检的守护；
+     * <p>2. 前置假设与判断边界：托管列表为空时返回 {@code false}；
+     * <p>3. 兜底补偿策略：逐项按 {@link ComponentKey#flatten()} 比对，任意一个处于活跃守护态即返回 {@code true}。
+     */
+    static boolean hasAnyUnpausedManagedService(String managedRaw,
+            String oneKeySnapshotRaw, Set<String> userDisabledFlatKeys) {
+        if (managedRaw == null || managedRaw.isEmpty()) {
+            return false;
+        }
+        Set<ComponentKey> pausedSet = new LinkedHashSet<>(EnabledListDelta.parse(oneKeySnapshotRaw));
+        for (ComponentKey key : EnabledListDelta.parse(managedRaw)) {
+            if (key == null) {
+                continue;
+            }
+            if (pausedSet.contains(key)) {
+                continue;
+            }
+            if (userDisabledFlatKeys != null && userDisabledFlatKeys.contains(key.flatten())) {
+                continue;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    /**
      * 解析并白名单校验通过 ADB Settings 通道（{@code a11y_module_debug_cmd}）下发的调试命令。
      *
      * <p>1. 解决的真实场景：联调与排障时需要通过 {@code adb shell settings put secure} 直接触发

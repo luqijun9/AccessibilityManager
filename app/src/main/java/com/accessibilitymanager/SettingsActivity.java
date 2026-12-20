@@ -537,9 +537,6 @@ public class SettingsActivity extends AppCompatActivity {
             String hidePackages = sp.getString(ModuleConfig.PREF_HIDE_PACKAGES, "");
             ModuleConfig.setHideConfig(SettingsActivity.this, checked, hidePackages);
             refreshHideA11yUi();
-            if (checked && ModuleConfig.countHidePackages(hidePackages) == 0) {
-                showHideAccessibilityAppsDialog();
-            }
         };
         if (switchHideA11y != null) {
             switchHideA11y.setOnCheckedChangeListener(mHideA11yListener);

@@ -744,28 +744,56 @@ final class ModuleConfigStore {
         return !getOneKeySnapshot().isEmpty();
     }
 
+    /** 判断指定组件当前是否仍处于一键暂停快照中（单服务粒度抑制判定）。 */
+    static boolean isComponentOneKeyPaused(ComponentKey key) {
+        if (key == null) {
+            return false;
+        }
+        return RepairPolicy.isInOneKeySnapshot(getOneKeySnapshot(), key);
+    }
+
     /**
-     * 判断当前是否允许保活引擎生效：仅当模块总开关开启、未处于省电/超级省电暂停态、
-     * 且未处于「一键暂停」状态时才为 true。
+     * 若指定组件在一键暂停快照中，将其移出并同步写回 {@code KEY_ONE_KEY_SNAPSHOT}。
      *
-     * <p>将所有运行期暂停条件统一收敛于此，既避免直接修改用户开关 {@code KEY_ENABLE}
-     * 导致重启/异常后丢失用户偏好，也能保证状态机在恢复后无需外部配置重写即可自愈。
+     * <p>返回 {@code true} 表示快照确实发生了移除，通知管理器更新暂存计数并让该服务立即恢复保活。
+     */
+    static boolean removeFromOneKeySnapshotIfPresent(ComponentKey key) {
+        if (key == null) {
+            return false;
+        }
+        String current = getOneKeySnapshot();
+        if (current.isEmpty() || !RepairPolicy.isInOneKeySnapshot(current, key)) {
+            return false;
+        }
+        String next = RepairPolicy.removeFromOneKeySnapshot(current, key);
+        setOneKeySnapshotCache(next);
+        writeSecureSetting(AutoRepairEntry.KEY_ONE_KEY_SNAPSHOT, next);
+        return true;
+    }
+
+    /**
+     * 判断当前是否允许保活引擎运行：仅受全局暂停条件（模块总开关、省电/超级省电暂停）控制。
+     *
+     * <p>1. 解决的真实场景：此前把 {@code !isOneKeyPaused()} 放在全局门控里，导致用户在一键关闭期间
+     *    若中途单独开启或新加锁某个服务，该服务在一键恢复前完全得不到保活；
+     * <p>2. 前置边界：一键暂停改为单服务粒度抑制（通过 {@link #isComponentOneKeyPaused} 注入各服务快照的
+     *    {@code userDisabled}），快照内服务保持静默，快照外及中途重开的服务照常保活；
+     * <p>3. 兜底策略：省电/超级省电仍保持全局暂停，退出后按未暂停服务自动触发恢复巡检。
      */
     static boolean isKeepAliveEffective() {
         return isModuleEnabled()
-                && sPowerPauseReason == RepairPolicy.POWER_PAUSE_NONE
-                && !isOneKeyPaused();
+                && sPowerPauseReason == RepairPolicy.POWER_PAUSE_NONE;
     }
 
     static String getKeepAlivePauseReasonLabel() {
         if (!isModuleEnabled()) {
             return "module_disabled";
         }
-        if (isOneKeyPaused()) {
-            return "one_key";
-        }
         if (sPowerPauseReason != RepairPolicy.POWER_PAUSE_NONE) {
             return RepairPolicy.powerPauseLabel(sPowerPauseReason);
+        }
+        if (isOneKeyPaused()) {
+            return "one_key_partial";
         }
         return "active";
     }

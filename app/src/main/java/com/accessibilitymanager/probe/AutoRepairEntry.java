@@ -1943,10 +1943,11 @@ public class AutoRepairEntry extends XposedModule {
 
         if (RepairPolicy.shouldResumeCheckAfterPowerPause(prevReason, nextReason)) {
             boolean superExited = prevReason == RepairPolicy.POWER_PAUSE_SUPER;
-            if (ModuleConfigStore.isOneKeyPaused()) {
+            if (ModuleConfigStore.isOneKeyPaused()
+                    && !PackageRepairCoordinator.hasAnyUnpausedManagedService()) {
                 EventLogBuffer.event("省电",
                         (superExited ? "已退出超级省电模式" : "已关闭省电模式")
-                                + "（当前仍处于一键暂停，暂不恢复保活）",
+                                + "（锁定服务均处于一键暂停中，暂不恢复保活）",
                         "action=power_pause_exit_one_key_hold trigger=" + trigger
                                 + " from=" + RepairPolicy.powerPauseLabel(prevReason));
                 if (allowToast) {
@@ -2323,6 +2324,10 @@ public class AutoRepairEntry extends XposedModule {
             PackageRepairCoordinator.removeFromPackageRepair(target);
         } else {
             PackageRepairCoordinator.markUserDisabled(targetKey, false);
+            if (ModuleConfigStore.removeFromOneKeySnapshotIfPresent(targetKeyObj)) {
+                EventLogBuffer.event("保活",
+                        "手动开启暂停服务，已移出一键暂停快照并恢复保活: " + targetKey);
+            }
         }
 
         // 手动开关同样走 SettingsWriter 串行 delta 通道，与模块自动写回共享同一把短锁及自写识别

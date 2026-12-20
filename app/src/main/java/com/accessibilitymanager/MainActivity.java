@@ -2159,6 +2159,11 @@ public class MainActivity extends Activity {
                     toggleItem.setTitle(paused ? "一键恢复" : "一键关闭");
                 }
             }
+            // 普通模式显示「按应用关闭」；LSPosed 模式改由设置内「防无障碍检测」承接，直接隐藏顶栏入口避免功能交叉
+            MenuItem appDisableItem = mMenu.findItem(R.id.whitelist_mode);
+            if (appDisableItem != null) {
+                appDisableItem.setVisible(!lsposedMode && !mIsSearching);
+            }
         }
     }
 

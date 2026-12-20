@@ -397,6 +397,19 @@ final class PackageRepairCoordinator {
             if (prev != null && !current.equals(prev)) {
                 String removed = ModuleConfigStore.diffComponents(current, prev);
                 String added = ModuleConfigStore.diffComponents(prev, current);
+                // 单服务粒度一键暂停联动：若用户在一键关闭期间通过系统设置手动把某个已暂停服务
+                // 重新打开（出现在 added 中），立即把它移出一键暂停快照并清除 userDisabled，
+                // 让其立刻恢复正常保活，其余仍留在快照里的服务不受影响。
+                if (!added.isEmpty() && ModuleConfigStore.isOneKeyPaused()) {
+                    for (ComponentKey addedKey : EnabledListDelta.parse(added)) {
+                        if (ModuleConfigStore.removeFromOneKeySnapshotIfPresent(addedKey)) {
+                            sUserDisabledKeys.remove(addedKey.flatten());
+                            EventLogBuffer.event("保活",
+                                    "检测到暂停服务被手动重新开启，已移出一键暂停快照并恢复保活: "
+                                            + addedKey.flatten());
+                        }
+                    }
+                }
                 if (ModuleConfigStore.isIgnoreSystemEnabled()) {
                     removed = RepairPolicy.filterOutSystemComponents(
                             removed, true, ModuleConfigStore::isSystemPackage);
@@ -458,7 +471,10 @@ final class PackageRepairCoordinator {
                     ModuleConfigStore.getPowerStateSummary());
             if (enabled != 1 && ModuleConfigStore.isKeepAliveEffective()) {
                 String managed = ModuleConfigStore.readConfig(AutoRepairEntry.KEY_SERVICES);
-                if (managed != null && !managed.isEmpty()) {
+                // 仅当至少存在一个“未被一键暂停且未被手动关闭”的锁定服务时才强制拉回无障碍主开关；
+                // 若全部锁定服务都处于一键暂停中，允许系统把 accessibility_enabled 置 0。
+                if (RepairPolicy.hasAnyUnpausedManagedService(
+                        managed, ModuleConfigStore.getOneKeySnapshot(), sUserDisabledKeys)) {
                     ModuleConfigStore.ensureAccessibilitySwitchOn();
                 }
             }
@@ -545,7 +561,8 @@ final class PackageRepairCoordinator {
             snapshot.managed = env.isManagedCached(compKey)
                     && !env.shouldIgnoreSystemCached(component.getPackageName())
                     && env.isPackageUsableCached(component.getPackageName());
-            snapshot.userDisabled = sUserDisabledKeys.contains(flatKey);
+            snapshot.userDisabled = sUserDisabledKeys.contains(flatKey)
+                    || ModuleConfigStore.isComponentOneKeyPaused(compKey);
             snapshot.inEnabledList = env.enabledReadFailed
                     || EnabledListDelta.contains(env.enabledRaw, compKey);
             AmsInspector.BoundLookupResult lookup = env.amsSnapshot.lookupBound(component);
@@ -565,12 +582,13 @@ final class PackageRepairCoordinator {
         snapshot.managed = ModuleConfigStore.isManaged(component)
                 && !ModuleConfigStore.shouldIgnoreSystemApp(component.getPackageName())
                 && ModuleConfigStore.isPackageUsable(component.getPackageName());
-        snapshot.userDisabled = sUserDisabledKeys.contains(component.flattenToString());
+        ComponentKey compKey = ComponentKey.of(
+                component.getPackageName(), component.getClassName());
+        snapshot.userDisabled = sUserDisabledKeys.contains(component.flattenToString())
+                || ModuleConfigStore.isComponentOneKeyPaused(compKey);
 
         String enabled = ModuleConfigStore.readEnabled();
         boolean enabledReadFailed = enabled == null;
-        ComponentKey compKey = ComponentKey.of(
-                component.getPackageName(), component.getClassName());
         snapshot.inEnabledList = enabledReadFailed
                 || EnabledListDelta.contains(enabled, compKey);
 
@@ -1247,12 +1265,20 @@ final class PackageRepairCoordinator {
             if (!ModuleConfigStore.isManaged(component)) {
                 continue;
             }
-            if (sUserDisabledKeys.contains(key.flatten())) {
+            if (sUserDisabledKeys.contains(key.flatten())
+                    || ModuleConfigStore.isComponentOneKeyPaused(key)) {
                 continue;
             }
             add.add(key);
         }
         return add;
+    }
+
+    /** 当前是否存在至少一个未被一键暂停且未被手动禁用的锁定服务（供省电退出对账判断）。 */
+    static boolean hasAnyUnpausedManagedService() {
+        String managed = ModuleConfigStore.readConfig(AutoRepairEntry.KEY_SERVICES);
+        return RepairPolicy.hasAnyUnpausedManagedService(
+                managed, ModuleConfigStore.getOneKeySnapshot(), sUserDisabledKeys);
     }
 
     private static void failActivePackageRepair(String reason) {

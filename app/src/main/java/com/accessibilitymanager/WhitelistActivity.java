@@ -13,7 +13,6 @@ import android.graphics.drawable.Drawable;
 import android.os.Build;
 import android.os.Bundle;
 import android.text.Editable;
-import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.util.DisplayMetrics;
 import android.util.LruCache;
@@ -25,7 +24,6 @@ import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowManager;
 import android.view.accessibility.AccessibilityManager;
-import android.view.inputmethod.InputMethodManager;
 import android.widget.BaseAdapter;
 import android.widget.Button;
 import android.widget.CheckBox;
@@ -37,8 +35,6 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.ProgressBar;
-import android.widget.RadioButton;
-import android.widget.RadioGroup;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -50,6 +46,7 @@ import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 
 import com.google.android.material.button.MaterialButton;
+import com.google.android.material.button.MaterialButtonToggleGroup;
 import com.google.android.material.card.MaterialCardView;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.google.android.material.floatingactionbutton.ExtendedFloatingActionButton;
@@ -68,13 +65,13 @@ import java.util.Set;
 import rikka.shizuku.Shizuku;
 
 /**
- * 按应用局部关闭配置页（普通模式专属，强依赖 Shizuku 前台监测，彻底放弃自身无障碍服务）。
+ * 按应用关闭配置页（普通模式专属，强依赖 Shizuku 前台监测，彻底放弃自身无障碍服务）。
  *
  * <p>核心交互：
  * <ol>
  *   <li>以“目标应用”为主列表，点击右下角「添加应用」勾选进入时需要关闭无障碍的应用；</li>
- *   <li>每个新添加的应用默认策略为 {@link AppDisablePolicy.Mode#ALL}（关闭全部无障碍，真正归零）；</li>
- *   <li>点击列表中任意应用卡片，可切换为「关闭全部无障碍」或「仅关闭指定无障碍服务」；</li>
+ *   <li>新添加的应用采用 {@link AppDisablePolicy.Mode#ALL}（关闭全部无障碍，真正归零）；</li>
+ *   <li>点击列表中任意应用卡片即时弹出紧凑策略弹窗，可一键切换「关闭全部」或「仅关指定」；</li>
  *   <li>开启总开关前强校验 Android 10+、Shizuku 已运行并授权、以及 {@code WRITE_SECURE_SETTINGS}。</li>
  * </ol>
  */
@@ -103,16 +100,13 @@ public class WhitelistActivity extends AppCompatActivity {
     private boolean night;
     private int mColorPrimary;
 
-    // 搜索状态
-    private View mSearchView;
-    private EditText mSearchInput;
-    private boolean mIsSearching = false;
-    private String mSearchQuery = "";
-
-    // 规则与缓存
+    // 规则与后台异步缓存（避免点击卡片时在主线程同步查询全部无障碍服务造成弹窗卡顿）
     private Map<String, AppDisablePolicy.Rule> mRules = new LinkedHashMap<>();
     private final List<ConfiguredAppItem> mAllConfiguredItems = new ArrayList<>();
     private List<AppPickerItem> mCachedInstalledApps;
+    private volatile List<ServiceChoiceItem> mCachedServiceChoices;
+    private volatile boolean mLoadingServiceChoices = false;
+    private final List<Runnable> mServiceChoicesReadyCallbacks = new ArrayList<>();
     private final Map<String, String> mServiceLabelCache = new HashMap<>();
     private final LruCache<String, Drawable> mIconCache = new LruCache<>(60);
 
@@ -240,8 +234,9 @@ public class WhitelistActivity extends AppCompatActivity {
             }
         }
 
-        buildServiceLabelCache();
+        // 先展示列表，同时在后台异步预热第三方无障碍服务名称与选择列表，确保点击任意应用卡片 0 延迟弹窗
         reloadRulesAndDisplay();
+        preloadServiceChoicesAsync(null);
     }
 
     @Override
@@ -273,6 +268,7 @@ public class WhitelistActivity extends AppCompatActivity {
             }
         }
         mActiveEnableDialogRefresher = null;
+        mServiceChoicesReadyCallbacks.clear();
         mIconCache.evictAll();
         if (mCachedInstalledApps != null) {
             mCachedInstalledApps.clear();
@@ -336,20 +332,6 @@ public class WhitelistActivity extends AppCompatActivity {
         titleText.setTypeface(null, android.graphics.Typeface.BOLD);
         titleText.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
-        ImageView searchBtn = new ImageView(this);
-        searchBtn.setImageResource(R.drawable.ic_search);
-        searchBtn.setColorFilter(textColor, android.graphics.PorterDuff.Mode.SRC_IN);
-        TypedValue outValue = new TypedValue();
-        getTheme().resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, outValue, true);
-        searchBtn.setBackgroundResource(outValue.resourceId);
-        int padding = (int) (12 * getResources().getDisplayMetrics().density);
-        searchBtn.setPadding(padding, padding, padding, padding);
-        LinearLayout.LayoutParams searchParams = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        searchParams.setMarginEnd((int) (8 * getResources().getDisplayMetrics().density));
-        searchBtn.setLayoutParams(searchParams);
-        searchBtn.setOnClickListener(v -> enterSearchMode());
-
         mGlobalSwitch = new MaterialSwitch(this);
         LinearLayout.LayoutParams switchParams = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -379,7 +361,6 @@ public class WhitelistActivity extends AppCompatActivity {
         mGlobalSwitch.setOnCheckedChangeListener(mGlobalSwitchListener);
 
         layout.addView(titleText);
-        layout.addView(searchBtn);
         layout.addView(mGlobalSwitch);
 
         toolbar.addView(layout, new Toolbar.LayoutParams(
@@ -635,23 +616,67 @@ public class WhitelistActivity extends AppCompatActivity {
         }).start();
     }
 
-    private void buildServiceLabelCache() {
-        mServiceLabelCache.clear();
-        AccessibilityManager am = (AccessibilityManager) getSystemService(Context.ACCESSIBILITY_SERVICE);
-        if (am == null) {
+    /**
+     * 在后台线程异步加载已安装第三方无障碍服务列表与名称缓存。
+     * 解决此前点击应用卡片时在主线程遍历 AccessibilityManager / PackageManager / PinyinUtils
+     * 导致的弹窗明显延迟。
+     */
+    private void preloadServiceChoicesAsync(Runnable onReady) {
+        if (mCachedServiceChoices != null) {
+            if (onReady != null) {
+                onReady.run();
+            }
             return;
         }
-        PackageManager pm = getPackageManager();
-        try {
-            for (AccessibilityServiceInfo info : am.getInstalledAccessibilityServiceList()) {
-                String comp = AppDisablePolicy.normalizeComponent(info.getId());
-                if (comp.isEmpty()) {
-                    continue;
-                }
-                mServiceLabelCache.put(comp, resolveServiceDisplayLabel(pm, comp, info));
-            }
-        } catch (Throwable ignored) {
+        if (onReady != null) {
+            mServiceChoicesReadyCallbacks.add(onReady);
         }
+        if (mLoadingServiceChoices) {
+            return;
+        }
+        mLoadingServiceChoices = true;
+        final String selfPkg = getPackageName();
+        new Thread(() -> {
+            PackageManager pm = getPackageManager();
+            AccessibilityManager am = (AccessibilityManager) getSystemService(Context.ACCESSIBILITY_SERVICE);
+            List<ServiceChoiceItem> choices = new ArrayList<>();
+            Map<String, String> labels = new HashMap<>();
+            if (am != null) {
+                try {
+                    for (AccessibilityServiceInfo info : am.getInstalledAccessibilityServiceList()) {
+                        String comp = AppDisablePolicy.normalizeComponent(info.getId());
+                        if (comp.isEmpty()) {
+                            continue;
+                        }
+                        String svcPkg = AppDisablePolicy.packageOfComponent(comp);
+                        String display = resolveServiceDisplayLabel(pm, comp, info);
+                        labels.put(comp, display);
+                        if (!selfPkg.equals(svcPkg)) {
+                            choices.add(new ServiceChoiceItem(comp, svcPkg, display));
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            Collections.sort(choices, (a, b) ->
+                    PinyinUtils.getPinyin(a.displayLabel).compareToIgnoreCase(PinyinUtils.getPinyin(b.displayLabel)));
+
+            runOnUiThread(() -> {
+                mLoadingServiceChoices = false;
+                if (isFinishing() || isDestroyed()) {
+                    return;
+                }
+                mServiceLabelCache.clear();
+                mServiceLabelCache.putAll(labels);
+                mCachedServiceChoices = choices;
+                mAdapter.notifyDataSetChanged();
+                List<Runnable> pending = new ArrayList<>(mServiceChoicesReadyCallbacks);
+                mServiceChoicesReadyCallbacks.clear();
+                for (Runnable r : pending) {
+                    r.run();
+                }
+            });
+        }).start();
     }
 
     private String resolveServiceDisplayLabel(PackageManager pm, String componentId, AccessibilityServiceInfo info) {
@@ -713,51 +738,21 @@ public class WhitelistActivity extends AppCompatActivity {
             int c = pa.compareToIgnoreCase(pb);
             return c != 0 ? c : a.packageName.compareToIgnoreCase(b.packageName);
         });
-        applyFilterAndRefreshList();
+        mAdapter.setData(new ArrayList<>(mAllConfiguredItems));
         refreshStatusUi();
-    }
-
-    private void applyFilterAndRefreshList() {
-        List<ConfiguredAppItem> shown;
-        if (mSearchQuery == null || mSearchQuery.isEmpty()) {
-            shown = new ArrayList<>(mAllConfiguredItems);
-        } else {
-            String q = mSearchQuery.toLowerCase();
-            shown = new ArrayList<>();
-            for (ConfiguredAppItem item : mAllConfiguredItems) {
-                if (item.label.toLowerCase().contains(q)
-                        || item.packageName.toLowerCase().contains(q)
-                        || (item.labelPinyin != null && item.labelPinyin.toLowerCase().contains(q))) {
-                    shown.add(item);
-                }
-            }
-        }
-        mAdapter.setData(shown);
-        updateSummaryAndEmptyView();
     }
 
     private void updateSummaryAndEmptyView() {
         int total = mAllConfiguredItems.size();
-        int shownCount = mAdapter.getItemCount();
-
         if (total > 0) {
             mRuleSummaryText.setVisibility(View.VISIBLE);
             mRuleSummaryText.setText("已配置 " + total + " 个应用 · 点击应用可切换关闭全部或指定服务");
+            mEmptyView.setVisibility(View.GONE);
         } else {
             mRuleSummaryText.setVisibility(View.GONE);
-        }
-
-        if (shownCount == 0) {
             mEmptyView.setVisibility(View.VISIBLE);
-            if (mIsSearching && !TextUtils.isEmpty(mSearchQuery)) {
-                mEmptyTitle.setText("未找到匹配应用");
-                mEmptyDesc.setText("试试其他应用名称、包名或拼音关键字");
-            } else {
-                mEmptyTitle.setText("尚未添加应用");
-                mEmptyDesc.setText("点击右下角「添加应用」，进入所选应用时将自动关闭全部无障碍服务；点击已添加应用可切换为仅关闭指定服务。");
-            }
-        } else {
-            mEmptyView.setVisibility(View.GONE);
+            mEmptyTitle.setText("尚未添加应用");
+            mEmptyDesc.setText("点击右下角「添加应用」，进入所选应用时将自动关闭全部无障碍服务；点击已添加应用可切换为仅关闭指定服务。");
         }
     }
 
@@ -775,7 +770,6 @@ public class WhitelistActivity extends AppCompatActivity {
         boolean shouldRun = AppDisableRuleStore.shouldDaemonStayAlive(sp);
         boolean hasSnapshot = AppDisableRuleStore.loadPausedSnapshot(sp) != null;
         if (!shouldRun && !hasSnapshot) {
-            // 既没有保活服务也没有规则和快照，直接停止可能运行中的守护服务
             stopService(new Intent(this, daemonService.class));
             return;
         }
@@ -794,7 +788,7 @@ public class WhitelistActivity extends AppCompatActivity {
         }
     }
 
-    // ── 添加应用多选弹窗（新选应用默认关闭全部无障碍，已选应用保留原策略） ──
+    // ── 添加应用多选弹窗（保留弹窗内搜索，方便从全机应用快速定位） ──
 
     private void showAddAppsPickerDialog() {
         View dialogView = LayoutInflater.from(this).inflate(R.layout.dialog_whitelist_apps, null);
@@ -815,9 +809,9 @@ public class WhitelistActivity extends AppCompatActivity {
                     for (String pkg : selectedPkgs) {
                         AppDisablePolicy.Rule existing = mRules.get(pkg);
                         if (existing != null) {
-                            updated.put(pkg, existing); // 保留用户已为该应用定制的策略（ALL 或 SPECIFIC）
+                            updated.put(pkg, existing);
                         } else {
-                            updated.put(pkg, AppDisablePolicy.Rule.disableAll(pkg)); // 新添应用默认全关
+                            updated.put(pkg, AppDisablePolicy.Rule.disableAll(pkg));
                         }
                     }
                     mRules = updated;
@@ -845,7 +839,7 @@ public class WhitelistActivity extends AppCompatActivity {
                             && (info.flags & ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0;
                     if (isSystem && pm.getLaunchIntentForPackage(info.packageName) == null
                             && !selectedPkgs.contains(info.packageName)) {
-                        continue; // 过滤无桌面的纯后台系统组件，但保留已被选中的项
+                        continue;
                     }
                     String label = info.loadLabel(pm).toString();
                     loaded.add(new AppPickerItem(info, label, isSystem));
@@ -963,63 +957,58 @@ public class WhitelistActivity extends AppCompatActivity {
         }).start();
     }
 
-    // ── 单应用关闭策略弹窗：默认关闭全部无障碍 / 可选仅关闭指定服务 ──
+    // ── 单应用关闭策略弹窗：零延迟弹出 + 顶部紧凑分段切换 + 宽敞服务列表 ──
 
     private void showAppStrategyDialog(ConfiguredAppItem appItem) {
         View view = LayoutInflater.from(this).inflate(R.layout.dialog_app_rule_strategy, null);
-        TextView tvPkg = view.findViewById(R.id.tv_strategy_pkg);
-        RadioGroup radioGroup = view.findViewById(R.id.radio_group_strategy);
-        RadioButton radioAll = view.findViewById(R.id.radio_mode_all);
-        RadioButton radioSpecific = view.findViewById(R.id.radio_mode_specific);
+        MaterialButtonToggleGroup toggleGroup = view.findViewById(R.id.toggle_strategy_mode);
+        TextView tvHint = view.findViewById(R.id.tv_strategy_hint);
         View specificContainer = view.findViewById(R.id.specific_services_container);
+        ProgressBar progressServices = view.findViewById(R.id.progress_specific_services);
         ListView listServices = view.findViewById(R.id.list_specific_services);
         TextView tvNoServices = view.findViewById(R.id.tv_no_services);
 
-        tvPkg.setText(appItem.packageName);
-
-        // 收集已安装的无障碍服务（排除管理器自身无障碍服务）
-        PackageManager pm = getPackageManager();
-        AccessibilityManager am = (AccessibilityManager) getSystemService(Context.ACCESSIBILITY_SERVICE);
-        List<ServiceChoiceItem> serviceChoices = new ArrayList<>();
-        String selfPkg = getPackageName();
-        if (am != null) {
-            try {
-                for (AccessibilityServiceInfo info : am.getInstalledAccessibilityServiceList()) {
-                    String comp = AppDisablePolicy.normalizeComponent(info.getId());
-                    if (comp.isEmpty()) {
-                        continue;
-                    }
-                    String svcPkg = AppDisablePolicy.packageOfComponent(comp);
-                    if (selfPkg.equals(svcPkg)) {
-                        continue;
-                    }
-                    String display = resolveServiceDisplayLabel(pm, comp, info);
-                    mServiceLabelCache.put(comp, display);
-                    serviceChoices.add(new ServiceChoiceItem(comp, svcPkg, display));
-                }
-            } catch (Throwable ignored) {
-            }
-        }
-        Collections.sort(serviceChoices, (a, b) ->
-                PinyinUtils.getPinyin(a.displayLabel).compareToIgnoreCase(PinyinUtils.getPinyin(b.displayLabel)));
-
         final Set<String> checkedServices = new LinkedHashSet<>(appItem.rule.specificServices);
+        final boolean[] listBound = {false};
+        final PackageManager pm = getPackageManager();
 
-        if (serviceChoices.isEmpty()) {
-            listServices.setVisibility(View.GONE);
-            tvNoServices.setVisibility(View.VISIBLE);
-        } else {
-            listServices.setVisibility(View.VISIBLE);
+        Runnable updateHint = () -> {
+            if (toggleGroup.getCheckedButtonId() == R.id.btn_mode_specific) {
+                tvHint.setText("勾选要关闭的服务，其余服务保持运行（已选 " + checkedServices.size() + " 项）");
+            } else {
+                tvHint.setText("进入此应用时关闭全部无障碍，离开后自动恢复");
+            }
+        };
+
+        Runnable bindServicesList = () -> {
+            if (listBound[0]) {
+                return;
+            }
+            List<ServiceChoiceItem> choices = mCachedServiceChoices;
+            if (choices == null) {
+                progressServices.setVisibility(View.VISIBLE);
+                listServices.setVisibility(View.GONE);
+                tvNoServices.setVisibility(View.GONE);
+                return;
+            }
+            listBound[0] = true;
+            progressServices.setVisibility(View.GONE);
+            if (choices.isEmpty()) {
+                listServices.setVisibility(View.GONE);
+                tvNoServices.setVisibility(View.VISIBLE);
+                return;
+            }
             tvNoServices.setVisibility(View.GONE);
+            listServices.setVisibility(View.VISIBLE);
             listServices.setAdapter(new BaseAdapter() {
                 @Override
                 public int getCount() {
-                    return serviceChoices.size();
+                    return choices.size();
                 }
 
                 @Override
                 public ServiceChoiceItem getItem(int position) {
-                    return serviceChoices.get(position);
+                    return choices.get(position);
                 }
 
                 @Override
@@ -1060,19 +1049,17 @@ public class WhitelistActivity extends AppCompatActivity {
                         } else {
                             checkedServices.remove(item.componentId);
                         }
+                        updateHint.run();
                     });
                     return convertView;
                 }
             });
-        }
+        };
 
-        boolean isSpecific = appItem.rule.mode == AppDisablePolicy.Mode.SPECIFIC;
-        radioAll.setChecked(!isSpecific);
-        radioSpecific.setChecked(isSpecific);
-        specificContainer.setVisibility(isSpecific ? View.VISIBLE : View.GONE);
-
-        radioGroup.setOnCheckedChangeListener((group, checkedId) ->
-                specificContainer.setVisibility(checkedId == R.id.radio_mode_specific ? View.VISIBLE : View.GONE));
+        boolean initialSpecific = appItem.rule.mode == AppDisablePolicy.Mode.SPECIFIC;
+        toggleGroup.check(initialSpecific ? R.id.btn_mode_specific : R.id.btn_mode_all);
+        specificContainer.setVisibility(initialSpecific ? View.VISIBLE : View.GONE);
+        updateHint.run();
 
         AlertDialog dialog = new MaterialAlertDialogBuilder(this)
                 .setTitle(appItem.label)
@@ -1080,13 +1067,44 @@ public class WhitelistActivity extends AppCompatActivity {
                 .setPositiveButton("保存", null)
                 .setNegativeButton("取消", null)
                 .create();
+
+        toggleGroup.addOnButtonCheckedListener((group, checkedId, isChecked) -> {
+            if (!isChecked) {
+                return;
+            }
+            boolean isSpec = checkedId == R.id.btn_mode_specific;
+            specificContainer.setVisibility(isSpec ? View.VISIBLE : View.GONE);
+            updateHint.run();
+            if (isSpec) {
+                bindServicesList.run();
+                if (mCachedServiceChoices == null) {
+                    preloadServiceChoicesAsync(() -> {
+                        if (dialog.isShowing() && toggleGroup.getCheckedButtonId() == R.id.btn_mode_specific) {
+                            bindServicesList.run();
+                        }
+                    });
+                }
+            }
+        });
+
+        // 零阻塞立刻弹出，再按需绑定服务列表
         dialog.show();
 
-        // 自定义点击校验：选择“仅关闭指定服务”时不允许保存空列表
+        if (initialSpecific) {
+            bindServicesList.run();
+            if (mCachedServiceChoices == null) {
+                preloadServiceChoicesAsync(() -> {
+                    if (dialog.isShowing() && toggleGroup.getCheckedButtonId() == R.id.btn_mode_specific) {
+                        bindServicesList.run();
+                    }
+                });
+            }
+        }
+
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
-            if (radioSpecific.isChecked()) {
+            if (toggleGroup.getCheckedButtonId() == R.id.btn_mode_specific) {
                 if (checkedServices.isEmpty()) {
-                    Toast.makeText(this, "请至少勾选一项要关闭的无障碍服务，或切回「关闭全部无障碍」", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(this, "请至少勾选一项要关闭的无障碍服务，或切回「关闭全部」", Toast.LENGTH_SHORT).show();
                     return;
                 }
                 mRules.put(appItem.packageName,
@@ -1098,67 +1116,6 @@ public class WhitelistActivity extends AppCompatActivity {
             commitRulesAndNotify();
             Toast.makeText(this, "已更新 " + appItem.label + " 的关闭策略", Toast.LENGTH_SHORT).show();
         });
-    }
-
-    // ── 工具栏搜索模式 ──
-
-    private void enterSearchMode() {
-        if (mIsSearching) {
-            return;
-        }
-        mIsSearching = true;
-        for (int i = 0; i < toolbar.getChildCount(); i++) {
-            View child = toolbar.getChildAt(i);
-            if (child instanceof LinearLayout) {
-                child.setVisibility(View.GONE);
-            }
-        }
-        mSearchView = getLayoutInflater().inflate(R.layout.toolbar_search, null);
-        toolbar.addView(mSearchView, new Toolbar.LayoutParams(
-                Toolbar.LayoutParams.MATCH_PARENT, Toolbar.LayoutParams.MATCH_PARENT));
-
-        mSearchInput = mSearchView.findViewById(R.id.search_input);
-        ImageButton closeBtn = mSearchView.findViewById(R.id.search_close);
-        mSearchInput.addTextChangedListener(new TextWatcher() {
-            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
-            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
-            @Override
-            public void afterTextChanged(Editable s) {
-                mSearchQuery = s.toString().trim();
-                applyFilterAndRefreshList();
-            }
-        });
-        closeBtn.setOnClickListener(v -> exitSearchMode());
-
-        mSearchInput.requestFocus();
-        InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
-        if (imm != null) {
-            imm.showSoftInput(mSearchInput, 0);
-        }
-    }
-
-    private void exitSearchMode() {
-        if (!mIsSearching) {
-            return;
-        }
-        mIsSearching = false;
-        mSearchQuery = "";
-        if (mSearchView != null) {
-            toolbar.removeView(mSearchView);
-            mSearchView = null;
-            mSearchInput = null;
-        }
-        for (int i = 0; i < toolbar.getChildCount(); i++) {
-            View child = toolbar.getChildAt(i);
-            if (child instanceof LinearLayout) {
-                child.setVisibility(View.VISIBLE);
-            }
-        }
-        applyFilterAndRefreshList();
-        InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
-        if (imm != null) {
-            imm.hideSoftInputFromWindow(toolbar.getWindowToken(), 0);
-        }
     }
 
     private String formatSpecificRuleSummary(AppDisablePolicy.Rule rule) {
@@ -1222,7 +1179,7 @@ public class WhitelistActivity extends AppCompatActivity {
             holder.appName.setText(item.label);
 
             if (item.rule.mode == AppDisablePolicy.Mode.ALL) {
-                holder.modeDesc.setText("关闭全部无障碍（默认）");
+                holder.modeDesc.setText("关闭全部无障碍");
                 holder.modeDesc.setTextColor(mColorPrimary);
             } else {
                 holder.modeDesc.setText(formatSpecificRuleSummary(item.rule));
