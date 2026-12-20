@@ -45,6 +45,7 @@ final class ModuleConfigStore {
     private static volatile boolean sSuperPowerSaveActive;
     private static volatile boolean sNormalPowerSaveActive;
     private static volatile int sPowerPauseReason = RepairPolicy.POWER_PAUSE_NONE;
+    private static volatile Boolean sColorOsSuperPowerSupported;
 
     private static String sLastObservedEnabled;
     private static int sLastAccessibilityEnabled = -1;
@@ -151,13 +152,54 @@ final class ModuleConfigStore {
     }
 
     /**
-     * 注册普通省电与跨 ROM 超级省电精确键 URI 监听（零轮询）。
+     * 判断当前设备是否属于支持超级省电识别的 ColorOS 系设备（结果缓存，仅首次初始化采样一次）。
      *
-     * <p>1. 解决的真实场景与 OEM 行为：Android 无统一公开超级省电广播，各 OEM（ColorOS/MIUI/
-     *    OriginOS/EMUI/OneUI）分别把超级省电状态写入不同 Settings 表的私有键，且部分键在开机
-     *    初期尚未创建，直到用户首次开启超级省电才出现。
-     * <p>2. 前置假设与判断边界：逐个注册候选键的精确 URI，任一 ROM 不支持或抛安全异常时互不影响；
-     *    精确 URI 只在目标键真实变更时回调，平时零后台唤醒与零 IPC。
+     * <p>1. 解决的真实场景与 OEM 行为：超级省电并非所有 Android 设备都具备，目前仅对
+     *    ColorOS 系（OPPO / 一加 / 真我，含 ColorOS / RealmeUI / OxygenOS）做精确适配。
+     * <p>2. 前置假设与判断边界：在 {@code system_server} 中可通过 {@code SystemProperties}
+     *    直接读取 {@code ro.build.version.oplusrom}/{@code ro.build.version.opporom}，并结合
+     *    {@code ro.build.version.release} 判断系统属性是否可读，委托给
+     *    {@link RepairPolicy#isColorOsSuperPowerDevice} 计算。
+     * <p>3. 兜底补偿策略：反射异常时视为属性不可读并回退到 {@code Build.BRAND/MANUFACTURER}；
+     *    非 ColorOS 设备仅跳过超级省电私有键，标准普通省电监听照常生效。
+     */
+    static boolean isColorOsSuperPowerSupported() {
+        Boolean cached = sColorOsSuperPowerSupported;
+        if (cached != null) {
+            return cached;
+        }
+        String releaseProp = readSystemProperty("ro.build.version.release");
+        boolean propsReadable = !releaseProp.isEmpty();
+        String oplusRom = propsReadable ? readSystemProperty("ro.build.version.oplusrom") : "";
+        String oppoRom = propsReadable ? readSystemProperty("ro.build.version.opporom") : "";
+        boolean supported = RepairPolicy.isColorOsSuperPowerDevice(
+                Build.BRAND, Build.MANUFACTURER, oplusRom, oppoRom, propsReadable);
+        sColorOsSuperPowerSupported = supported;
+        return supported;
+    }
+
+    private static String readSystemProperty(String key) {
+        if (key == null || key.isEmpty()) {
+            return "";
+        }
+        try {
+            Class<?> clazz = Class.forName("android.os.SystemProperties");
+            Method get = clazz.getMethod("get", String.class);
+            Object val = get.invoke(null, key);
+            return val instanceof String ? ((String) val).trim() : "";
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    /**
+     * 注册标准普通省电与 ColorOS 系超级省电精确键 URI 监听（零轮询）。
+     *
+     * <p>1. 解决的真实场景与 OEM 行为：Android 标准普通省电通过 {@code Global.low_power} 与
+     *    {@code ACTION_POWER_SAVE_MODE_CHANGED} 全机型通用；超级省电无公开广播，目前仅在
+     *    ColorOS 系设备（OPPO / 一加 / 真我）上监听私有键，非 ColorOS 设备不再注册无关 URI。
+     * <p>2. 前置假设与判断边界：仅当 {@link #isColorOsSuperPowerSupported()} 为 true 时注册
+     *    {@link RepairPolicy#SUPER_POWER_KEY_SPECS}，任一键抛异常时互不影响。
      * <p>3. 兜底补偿策略：普通省电同时绑定标准 {@code PowerManager.ACTION_POWER_SAVE_MODE_CHANGED}
      *    广播与 {@code Global.low_power} URI，任一渠道先到达均可立即响应。
      */
@@ -172,6 +214,9 @@ final class ModuleConfigStore {
                     false, observer);
         } catch (Throwable t) {
             EventLogBuffer.log("register low_power observer failed: " + t);
+        }
+        if (!isColorOsSuperPowerSupported()) {
+            return;
         }
         for (RepairPolicy.SuperPowerKeySpec spec : RepairPolicy.SUPER_POWER_KEY_SPECS) {
             try {
@@ -844,11 +889,14 @@ final class ModuleConfigStore {
     }
 
     /**
-     * 按跨 ROM 候选表检测当前是否处于超级省电模式（仅在初始化或精确 URI 回调时调用，不做周期轮询）。
+     * 仅在 ColorOS 系设备上检测当前是否处于超级省电模式（仅在初始化或精确 URI 回调时调用，不做周期轮询）。
      *
-     * @return 命中的首个 {@code key=value} 描述；未开启超级省电或不可读时返回 null
+     * @return 命中的首个 {@code key=value} 描述；非 ColorOS 设备、未开启超级省电或不可读时返回 null
      */
     static String findActiveSuperPowerSaveKey() {
+        if (!isColorOsSuperPowerSupported()) {
+            return null;
+        }
         Context ctx = sContext != null ? sContext : getSystemContext();
         if (ctx == null) {
             return null;
@@ -1148,6 +1196,7 @@ final class ModuleConfigStore {
         sSuperPowerSaveActive = false;
         sNormalPowerSaveActive = false;
         sPowerPauseReason = RepairPolicy.POWER_PAUSE_NONE;
+        sColorOsSuperPowerSupported = null;
         sSettingsWriter = null;
     }
 

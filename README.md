@@ -139,6 +139,7 @@ adb shell "pm grant com.accessibilitymanager.pro android.permission.WRITE_SECURE
 ## 致谢
 
 - [WuDi-ZhanShen/AccessibilityManager](https://github.com/WuDi-ZhanShen/AccessibilityManager) —— 原项目
+- [GKD](https://github.com/gkd-kit/gkd) —— Shizuku 前台监听与多 ROM 兼容思路参考
 - [Shizuku](https://github.com/RikkaApps/Shizuku) —— 免 Root 权限方案
 - [LibXposed](https://github.com/LibXposed) —— Modern Xposed API
 

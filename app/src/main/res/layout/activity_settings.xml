@@ -524,9 +524,10 @@
                                         android:textSize="16sp" />
 
                                     <TextView
+                                        android:id="@+id/pause_in_power_save_desc"
                                         android:layout_width="wrap_content"
                                         android:layout_height="wrap_content"
-                                        android:text="开启普通省电时暂停自动保活，关闭后恢复并自动检查崩溃服务（超级省电默认自动暂停与恢复）"
+                                        android:text="开启省电模式时暂停自动保活，关闭后恢复并自动检查崩溃服务"
                                         android:textColor="@color/text_secondary"
                                         android:textSize="13sp"
                                         android:layout_marginTop="2dp" />

@@ -1112,29 +1112,60 @@ public class AutoRepairEntryTest {
     }
 
     @Test
-    public void superPowerSaveKeyRecognition_handlesCrossRomSemantics() {
+    public void superPowerSaveKeyRecognition_matchesColorOsFamilyOnly() {
         assertTrue(RepairPolicy.isSuperPowerSaveKey("super_powersave_mode_state"));
         assertTrue(RepairPolicy.isSuperPowerSaveKey("super_powersave_launcher_enter"));
-        assertTrue(RepairPolicy.isSuperPowerSaveKey("power_supersave_mode_open"));
-        assertTrue(RepairPolicy.isSuperPowerSaveKey("bbk_super_save_power_mode"));
-        assertTrue(RepairPolicy.isSuperPowerSaveKey("SmartModeStatus"));
-        assertTrue(RepairPolicy.isSuperPowerSaveKey("ultra_powersaving_mode"));
-        assertTrue(RepairPolicy.isSuperPowerSaveKey("EXTREME_POWER_MODE"));
+        // 非 ColorOS 私有键与普通省电键不应被识别为超级省电键
+        assertFalse(RepairPolicy.isSuperPowerSaveKey("power_supersave_mode_open"));
+        assertFalse(RepairPolicy.isSuperPowerSaveKey("bbk_super_save_power_mode"));
+        assertFalse(RepairPolicy.isSuperPowerSaveKey("SmartModeStatus"));
+        assertFalse(RepairPolicy.isSuperPowerSaveKey("ultra_powersaving_mode"));
+        assertFalse(RepairPolicy.isSuperPowerSaveKey("EXTREME_POWER_MODE"));
         assertFalse(RepairPolicy.isSuperPowerSaveKey("low_power"));
         assertFalse(RepairPolicy.isSuperPowerSaveKey(null));
 
-        // ColorOS / MIUI / vivo / 三星 / 类原生均以 "1" 或 "true" 表示超级省电开启
+        // ColorOS 超级省电键以 "1" 或 "true" 表示开启，非 ColorOS 键一律返回 false
         assertTrue(RepairPolicy.isSuperPowerSaveKeyActive("super_powersave_mode_state", "1"));
-        assertTrue(RepairPolicy.isSuperPowerSaveKeyActive("power_supersave_mode_open", "1"));
-        assertTrue(RepairPolicy.isSuperPowerSaveKeyActive("bbk_super_save_power_mode", "1"));
-        assertTrue(RepairPolicy.isSuperPowerSaveKeyActive("ultra_powersaving_mode", "true"));
+        assertTrue(RepairPolicy.isSuperPowerSaveKeyActive("super_powersave_launcher_enter", "true"));
         assertFalse(RepairPolicy.isSuperPowerSaveKeyActive("super_powersave_mode_state", "0"));
         assertFalse(RepairPolicy.isSuperPowerSaveKeyActive("super_powersave_mode_state", null));
+        assertFalse(RepairPolicy.isSuperPowerSaveKeyActive("power_supersave_mode_open", "1"));
+        assertFalse(RepairPolicy.isSuperPowerSaveKeyActive("SmartModeStatus", "3"));
+    }
 
-        // 华为 EMUI/HarmonyOS SmartModeStatus: 1=正常, 4=普通省电, 仅 3=超级省电
-        assertFalse(RepairPolicy.isSuperPowerSaveKeyActive("SmartModeStatus", "1"));
-        assertFalse(RepairPolicy.isSuperPowerSaveKeyActive("SmartModeStatus", "4"));
-        assertTrue(RepairPolicy.isSuperPowerSaveKeyActive("SmartModeStatus", "3"));
+    @Test
+    public void colorOsSuperPowerDeviceMatching_prefersRomPropsAndFallsBackToBrand() {
+        // 存在 ColorOS / Oplus ROM 属性时直接命中（含 OPPO / 一加 / 真我）
+        assertTrue(RepairPolicy.isColorOsSuperPowerDevice(
+                "OnePlus", "OnePlus", "V15.0.0", "", true));
+        assertTrue(RepairPolicy.isColorOsSuperPowerDevice(
+                "realme", "realme", "", "V14.0.0", true));
+        assertTrue(RepairPolicy.isColorOsSuperPowerDevice(
+                "OPPO", "OPPO", "V16.0.0", "V16.0.0", true));
+
+        // 系统属性可读但无 ColorOS 属性：即使品牌是一加/真我（如刷了类原生 ROM）也不命中
+        assertFalse(RepairPolicy.isColorOsSuperPowerDevice(
+                "OnePlus", "OnePlus", "", "", true));
+        assertFalse(RepairPolicy.isColorOsSuperPowerDevice(
+                "Xiaomi", "Xiaomi", "", "", true));
+        assertFalse(RepairPolicy.isColorOsSuperPowerDevice(
+                "google", "Google", "", "", true));
+
+        // 系统属性因隐藏 API 不可读时，回退匹配 OPPO / OnePlus / Realme 品牌与制造商
+        assertTrue(RepairPolicy.isColorOsSuperPowerDevice(
+                "OPPO", "OPPO", "", "", false));
+        assertTrue(RepairPolicy.isColorOsSuperPowerDevice(
+                "OnePlus", "OnePlus", "", "", false));
+        assertTrue(RepairPolicy.isColorOsSuperPowerDevice(
+                "realme", "realme", "", "", false));
+        assertTrue(RepairPolicy.isColorOsSuperPowerDevice(
+                "unknown", "OnePlus", "", "", false));
+        assertFalse(RepairPolicy.isColorOsSuperPowerDevice(
+                "Xiaomi", "Xiaomi", "", "", false));
+        assertFalse(RepairPolicy.isColorOsSuperPowerDevice(
+                "vivo", "vivo", "", "", false));
+        assertFalse(RepairPolicy.isColorOsSuperPowerDevice(
+                null, null, null, null, false));
     }
 
     @Test

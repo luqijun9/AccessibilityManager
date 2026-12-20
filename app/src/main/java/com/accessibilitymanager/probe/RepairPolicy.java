@@ -5,6 +5,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 
 /**
@@ -68,26 +69,23 @@ public final class RepairPolicy {
     }
 
     /**
-     * 主流 OEM 超级省电模式 Settings 键列表（Android 原生无公开超级省电 API，故按厂商规范表覆盖）：
-     * - ColorOS / RealmeUI / OxygenOS: System.super_powersave_mode_state / super_powersave_launcher_enter
-     * - MIUI / HyperOS: System/Secure.power_supersave_mode_open
-     * - OriginOS / FuntouchOS: System.bbk_super_save_power_mode
-     * - EMUI / HarmonyOS: System.SmartModeStatus（仅 "3" 为超级省电）、super_power_save_mode
-     * - OneUI: System.ultra_powersaving_mode / minimal_battery_use
-     * - 通用/类原生定制: Global/System.EXTREME_POWER_MODE
+     * ColorOS 系（OPPO / 一加 OnePlus / 真我 Realme，含 ColorOS / RealmeUI / OxygenOS）
+     * 超级省电模式 Settings 键列表：
+     * - System.super_powersave_mode_state：超级省电模式主状态（"1" 为开启）
+     * - System.super_powersave_launcher_enter：进入超级省电桌面标记（"1" 为开启）
+     *
+     * <p>1. 解决的真实场景与 OEM 行为：并非所有 Android 设备都有超级省电模式，且不同厂商的私有
+     *    Settings 键名与语义各异；当前仅在 ColorOS 体系设备（OPPO / 一加 / 真我）上实测确认了上述
+     *    两个键，故超级省电识别收窄至 ColorOS 系设备，避免在未实测品牌或类原生 ROM 上盲目监听私有键。
+     * <p>2. 前置假设与判断边界：注册监听与状态读取前必须先通过 {@link #isColorOsSuperPowerDevice}
+     *    校验当前设备/ROM；非 ColorOS 系设备不注册也不读取这些私有键。
+     * <p>3. 兜底补偿策略：普通省电暂停仍走 Android 标准 {@code PowerManager.isPowerSaveMode()} 与
+     *    {@code Global.low_power} 全机型通用；非 ColorOS 设备开启省电暂停开关后，若系统进入第三方
+     *    省电/超级省电时同步置位标准省电，仍会自动暂停并在关闭后恢复巡检。
      */
     static final SuperPowerKeySpec[] SUPER_POWER_KEY_SPECS = {
             new SuperPowerKeySpec(SETTINGS_TABLE_SYSTEM, "super_powersave_mode_state"),
-            new SuperPowerKeySpec(SETTINGS_TABLE_SYSTEM, "super_powersave_launcher_enter"),
-            new SuperPowerKeySpec(SETTINGS_TABLE_SYSTEM, "power_supersave_mode_open"),
-            new SuperPowerKeySpec(SETTINGS_TABLE_SECURE, "power_supersave_mode_open"),
-            new SuperPowerKeySpec(SETTINGS_TABLE_SYSTEM, "bbk_super_save_power_mode"),
-            new SuperPowerKeySpec(SETTINGS_TABLE_SYSTEM, "SmartModeStatus"),
-            new SuperPowerKeySpec(SETTINGS_TABLE_SYSTEM, "super_power_save_mode"),
-            new SuperPowerKeySpec(SETTINGS_TABLE_SYSTEM, "ultra_powersaving_mode"),
-            new SuperPowerKeySpec(SETTINGS_TABLE_SYSTEM, "minimal_battery_use"),
-            new SuperPowerKeySpec(SETTINGS_TABLE_GLOBAL, "EXTREME_POWER_MODE"),
-            new SuperPowerKeySpec(SETTINGS_TABLE_SYSTEM, "EXTREME_POWER_MODE")
+            new SuperPowerKeySpec(SETTINGS_TABLE_SYSTEM, "super_powersave_launcher_enter")
     };
 
     // ── 普通模式解冻保护 ──────────────────────────────────────────────
@@ -868,11 +866,53 @@ public final class RepairPolicy {
     }
 
     /**
-     * 判断 Settings 变更回调的 URI 尾段是否属于候选超级省电键。
+     * 判断当前设备是否属于支持超级省电自动暂停的 ColorOS 系设备（OPPO / 一加 / 真我）。
      *
-     * <p>1. 解决场景：Android 原生 {@code PowerManager.isPowerSaveMode()} 无法区分普通省电与各 OEM
-     *    超级省电，需要在 ContentObserver 中精准识别超级省电开关变更事件。
-     * <p>2. 前置条件与边界：仅匹配 {@link #SUPER_POWER_KEY_SPECS} 中的已知键名，大小写精确匹配。
+     * <p>1. 解决的真实场景与 OEM 行为：Android 并非所有设备都有超级省电模式，且不同 OEM 的超级
+     *    省电实现差异极大；目前仅在 ColorOS 系（OPPO / OnePlus / Realme 官方 ColorOS / RealmeUI /
+     *    OxygenOS）上实测确认了私有 Settings 键，其余品牌与类原生 ROM 不应盲目监听。
+     * <p>2. 前置假设与判断边界：
+     *    - 优先识别 ColorOS / Oplus ROM 系统属性（{@code ro.build.version.oplusrom}、
+     *      {@code ro.build.version.opporom}），任一非空即判定为 ColorOS 系 ROM；
+     *    - 若系统属性可读（{@code systemPropsReadable == true}）但两个属性均为空，说明当前是刷了
+     *      类原生/第三方 ROM 的设备（例如一加刷 LineageOS/PixelOS），返回 false 避免误判；
+     *    - 若应用层因隐藏 API 限制无法读取系统属性（{@code systemPropsReadable == false}），
+     *      保守回退到 {@code brand}/{@code manufacturer} 品牌匹配（{@code oppo} / {@code oneplus}
+     *      / {@code realme}，忽略大小写）。
+     * <p>3. 兜底补偿策略：返回 false 时仅关闭 ColorOS 超级省电私有键识别，普通省电暂停开关与
+     *    Android 标准省电模式广播监听不受任何影响。
+     */
+    public static boolean isColorOsSuperPowerDevice(String brand, String manufacturer,
+            String oplusRomVersion, String oppoRomVersion, boolean systemPropsReadable) {
+        if (hasNonEmptyText(oplusRomVersion) || hasNonEmptyText(oppoRomVersion)) {
+            return true;
+        }
+        if (systemPropsReadable) {
+            return false;
+        }
+        return isOplusFamilyBrand(brand) || isOplusFamilyBrand(manufacturer);
+    }
+
+    private static boolean hasNonEmptyText(String value) {
+        return value != null && !value.trim().isEmpty();
+    }
+
+    private static boolean isOplusFamilyBrand(String value) {
+        if (value == null) {
+            return false;
+        }
+        String normalized = value.trim().toLowerCase(Locale.ROOT);
+        return "oppo".equals(normalized)
+                || "oneplus".equals(normalized)
+                || "realme".equals(normalized);
+    }
+
+    /**
+     * 判断 Settings 变更回调的 URI 尾段是否属于 ColorOS 系超级省电键。
+     *
+     * <p>1. 解决场景：Android 原生 {@code PowerManager.isPowerSaveMode()} 无法区分普通省电与
+     *    ColorOS 超级省电，需要在 ContentObserver 中精准识别超级省电开关变更事件。
+     * <p>2. 前置条件与边界：仅匹配 {@link #SUPER_POWER_KEY_SPECS} 中的 ColorOS 键名，大小写精确匹配。
      * <p>3. 兜底策略：返回 false 时不会触发超级省电状态重算，避免无关系统设置写入引发高频 IPC。
      */
     static boolean isSuperPowerSaveKey(String key) {
@@ -888,25 +928,22 @@ public final class RepairPolicy {
     }
 
     /**
-     * 根据各 OEM 键值语义判断指定超级省电键当前是否处于开启状态。
+     * 判断指定 ColorOS 超级省电键当前是否处于开启状态。
      *
-     * <p>1. 解决的真实场景与 OEM 行为：
-     *    华为 EMUI/HarmonyOS 的 {@code SmartModeStatus} 正常模式为 {@code "1"}、普通省电为 {@code "4"}、
-     *    超级省电才为 {@code "3"}；而 ColorOS/MIUI/vivo/三星均以 {@code "1"}（或 {@code "true"}）
-     *    表示超级省电开启，若直接统一判断 {@code "1"} 会把华为正常态误判为超级省电。
-     * <p>2. 前置假设与判断边界：{@code rawValue} 允许前后空白；null 或空串视为未开启。
-     * <p>3. 兜底补偿策略：未识别的取值一律保守返回 false，绝不因异常取值误停保活。
+     * <p>1. 解决的真实场景与 OEM 行为：ColorOS / RealmeUI / OxygenOS 在进入超级省电时会将
+     *    {@code super_powersave_mode_state} 与 {@code super_powersave_launcher_enter} 置为 {@code "1"}，
+     *    退出时恢复为 {@code "0"}。
+     * <p>2. 前置假设与判断边界：仅认可 {@link #SUPER_POWER_KEY_SPECS} 内的键名；{@code rawValue}
+     *    允许前后空白，null 或空串视为未开启。
+     * <p>3. 兜底补偿策略：未识别的键名或异常取值一律保守返回 false，绝不因异常取值误停保活。
      */
     static boolean isSuperPowerSaveKeyActive(String key, String rawValue) {
-        if (key == null || key.isEmpty() || rawValue == null) {
+        if (!isSuperPowerSaveKey(key) || rawValue == null) {
             return false;
         }
         String val = rawValue.trim();
         if (val.isEmpty()) {
             return false;
-        }
-        if ("SmartModeStatus".equals(key)) {
-            return "3".equals(val);
         }
         return "1".equals(val) || "true".equalsIgnoreCase(val);
     }

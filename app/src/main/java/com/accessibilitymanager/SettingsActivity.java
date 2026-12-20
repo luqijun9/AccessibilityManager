@@ -66,7 +66,7 @@ public class SettingsActivity extends AppCompatActivity {
     private TextView ignoreSystemTitle, ignoreSystemDesc;
     private TextView lsposedModuleBadge, lsposedModuleStatus, lsposedSwitchHint,
             modeLsposedSelected, modeNormalSelected, fixmodeDesc, hideA11yDesc, hideA11yAppsDesc,
-            hideA11ySelfTestDesc;
+            hideA11ySelfTestDesc, pauseInPowerSaveDesc;
     private View debugToolsRow;
     private TextView debugToolsStatus;
     private android.widget.CompoundButton.OnCheckedChangeListener mCrashFixListener;
@@ -300,7 +300,13 @@ public class SettingsActivity extends AppCompatActivity {
         normalModeIgnoreSystemSlot = findViewById(R.id.normal_mode_ignore_system_slot);
         workModePowerSaveSlot = findViewById(R.id.work_mode_power_save_slot);
         pauseInPowerSaveRow = findViewById(R.id.pause_in_power_save_row);
+        pauseInPowerSaveDesc = findViewById(R.id.pause_in_power_save_desc);
         switchPauseInPowerSave = findViewById(R.id.pause_in_power_save);
+        if (pauseInPowerSaveDesc != null) {
+            pauseInPowerSaveDesc.setText(isColorOsSuperPowerDevice()
+                    ? "开启省电模式时暂停自动保活，关闭后恢复并自动检查崩溃服务（ColorOS 系超级省电默认自动暂停与恢复）"
+                    : "开启省电模式时暂停自动保活，关闭后恢复并自动检查崩溃服务");
+        }
         ignoreSystemWrapper = findViewById(R.id.ignore_system_wrapper);
         ignoreSystemTitle = findViewById(R.id.ignore_system_title);
         ignoreSystemDesc = findViewById(R.id.ignore_system_desc);
@@ -2627,6 +2633,45 @@ public class SettingsActivity extends AppCompatActivity {
                 .show();
     }
 
+    private boolean isColorOsSuperPowerDevice() {
+        String releaseProp = readSystemProperty("ro.build.version.release");
+        boolean propsReadable = !releaseProp.isEmpty();
+        String oplusRom = propsReadable ? readSystemProperty("ro.build.version.oplusrom") : "";
+        String oppoRom = propsReadable ? readSystemProperty("ro.build.version.opporom") : "";
+        return com.accessibilitymanager.probe.RepairPolicy.isColorOsSuperPowerDevice(
+                Build.BRAND, Build.MANUFACTURER, oplusRom, oppoRom, propsReadable);
+    }
+
+    private static String readSystemProperty(String key) {
+        if (key == null || key.isEmpty()) {
+            return "";
+        }
+        try {
+            Class<?> clazz = Class.forName("android.os.SystemProperties");
+            java.lang.reflect.Method get = clazz.getMethod("get", String.class);
+            Object value = get.invoke(null, key);
+            return value instanceof String ? ((String) value).trim() : "";
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private void openExternalUrl(String url) {
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+            startActivity(intent);
+        } catch (Exception e) {
+            android.content.ClipboardManager cm =
+                    (android.content.ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null) {
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("url", url));
+                Toast.makeText(this, "无法打开浏览器，已复制链接", Toast.LENGTH_SHORT).show();
+            } else {
+                Toast.makeText(this, "无法打开链接：" + url, Toast.LENGTH_SHORT).show();
+            }
+        }
+    }
+
     private void showAboutDialog() {
         View dialogView = getLayoutInflater().inflate(R.layout.dialog_about, null);
 
@@ -2655,6 +2700,17 @@ public class SettingsActivity extends AppCompatActivity {
             window.setAttributes(params);
         }
         dialog.show();
+
+        dialogView.findViewById(R.id.about_repo_row).setOnClickListener(v ->
+                openExternalUrl("https://github.com/luqijun9/AccessibilityManager"));
+        dialogView.findViewById(R.id.about_thanks_origin).setOnClickListener(v ->
+                openExternalUrl("https://github.com/WuDi-ZhanShen/AccessibilityManager"));
+        dialogView.findViewById(R.id.about_thanks_gkd).setOnClickListener(v ->
+                openExternalUrl("https://github.com/gkd-kit/gkd"));
+        dialogView.findViewById(R.id.about_thanks_shizuku).setOnClickListener(v ->
+                openExternalUrl("https://github.com/RikkaApps/Shizuku"));
+        dialogView.findViewById(R.id.about_thanks_libxposed).setOnClickListener(v ->
+                openExternalUrl("https://github.com/LibXposed"));
 
         dialogView.findViewById(R.id.about_copy_btn).setOnClickListener(v -> {
             try {

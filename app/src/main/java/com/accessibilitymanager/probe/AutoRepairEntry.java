@@ -1652,7 +1652,9 @@ public class AutoRepairEntry extends XposedModule {
                         ModuleConfigStore.refreshHidePackagesCache();
                         return;
                     }
-                    if (SETTING_LOW_POWER.equals(key) || RepairPolicy.isSuperPowerSaveKey(key)) {
+                    if (SETTING_LOW_POWER.equals(key)
+                            || (ModuleConfigStore.isColorOsSuperPowerSupported()
+                            && RepairPolicy.isSuperPowerSaveKey(key))) {
                         reevaluatePowerSavePause("setting:" + key);
                         return;
                     }
