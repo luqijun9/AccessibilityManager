@@ -91,6 +91,17 @@ final class AccessibilityHideGuard {
     private static volatile String sLastHitSummary = "";
     private static volatile String sMountedSummary = "";
     /**
+     * 挂载期异常与未匹配重载的诊断摘要（仅在开机/热重载挂载期写入一次，热路径零读取）。
+     *
+     * <p>1. 解决的真实场景：特定 ROM 或未来 Android 版本修改 AMS / {@code Transport.call} 签名导致
+     *    Hook 缺失时，仅看成功挂载列表无法知道是找不到类、参数签名变化还是框架 Hook 抛异常。
+     * <p>2. 边界与兜底：若目标方法未找到匹配重载，顺带采集该类同名方法的实际签名供远程排障；
+     *    若全部挂载成功则保持空字符串。
+     */
+    private static volatile String sMountIssues = "";
+    /** 最近一次运行时后处理或 PackageManager 绑定异常摘要（仅异常分支写入，热路径零开销）。 */
+    private static volatile String sLastErrorSummary = "";
+    /**
      * 临时自检隔离状态（仅按 callingPid 精准匹配，绝不影响管理器主进程或其他任何应用）。
      *
      * <p>1. 解决的真实场景：管理器主进程与 {@code :hide_probe} 子进程共享同一 UID/包名，
@@ -102,6 +113,21 @@ final class AccessibilityHideGuard {
     private static volatile long sSelfTestExpireAtMs = 0L;
     private static final ConcurrentHashMap<String, AtomicLong> sSelfTestPointHits =
             new ConcurrentHashMap<>();
+    /**
+     * 限时自检期间 {@code Transport.call} 的细粒度诊断追踪（仅在 {@code selfTest == true} 时写入）。
+     *
+     * <p>1. 解决的真实场景：当自检出现 {@code GET_secure=0} 时，需要明确区分“进程内缓存/独立进程
+     *    压根没进入 {@code system_server} 的 {@code Transport.call}”还是“已进入但在 authority/method/key/
+     *    非 Bundle 返回/重入保护/后处理异常处被过滤”。
+     * <p>2. 前置边界：严格限定在自检 PID 窗口内写入，且最多保留 {@link #MAX_SELF_TEST_TRACE_NOTES} 条，
+     *    生产热路径完全不触碰；{@code stopSelfTest} 时汇总为字符串并立即清空集合。
+     */
+    private static final int MAX_SELF_TEST_TRACE_NOTES = 8;
+    private static final AtomicLong sSelfTestTransportSeen = new AtomicLong();
+    private static final List<String> sSelfTestTraceNotes =
+            Collections.synchronizedList(new ArrayList<>());
+    private static volatile String sLastSelfTestStopState = "";
+    private static volatile String sLastSelfTestTraceSummary = "";
     private static volatile Object sPackageManager;
     private static volatile Method sGetPackagesForUidMethod;
     private static volatile boolean sPackageManagerChecked;
@@ -271,6 +297,10 @@ final class AccessibilityHideGuard {
             return;
         }
         sSelfTestPointHits.clear();
+        sSelfTestTransportSeen.set(0L);
+        sSelfTestTraceNotes.clear();
+        sLastSelfTestStopState = "";
+        sLastSelfTestTraceSummary = "";
         sSelfTestExpireAtMs = nowElapsedMs + SELF_TEST_TTL_MS;
         sSelfTestPid = pid;
         EventLogBuffer.log("[防检测] 已启动临时自检 pid=" + pid);
@@ -278,19 +308,80 @@ final class AccessibilityHideGuard {
 
     /** 结束指定 PID 的限时自检并返回本次服务端各 Hook 点的命中摘要。 */
     static String stopSelfTest(int pid) {
+        return stopSelfTestAt(pid, safeElapsedRealtime());
+    }
+
+    /**
+     * 带显式时钟参数的停检实现（便于单元测试直接验证窗口过期、PID 错配与正常收回状态）。
+     *
+     * <p>1. 解决场景：若系统卡顿超过 5 秒 TTL 或连续点击并发触发第二次自检，停检时直接返回空计数
+     *    容易误判为“Hook 失效”；记录停检瞬间的窗口状态（active / expired / pid_mismatch / already_cleared）
+     *    与 {@code Transport.call} 追踪摘要，排障时可一眼区分窗口异常与 Hook 异常。
+     * <p>2. 兜底边界：无论窗口是否过期，只要 {@code pid <= 0 || sSelfTestPid == pid} 即刻清零隔离状态，
+     *    避免残留 PID 污染后续进程；若 {@code pid} 不匹配当前活跃自检则仅回报状态、不误清正在运行的新自检。
+     */
+    static String stopSelfTestAt(int pid, long nowElapsedMs) {
+        int activePid = sSelfTestPid;
+        long expireAt = sSelfTestExpireAtMs;
+        final String stopState;
+        if (activePid <= 0) {
+            stopState = "already_cleared";
+        } else if (pid > 0 && activePid != pid) {
+            stopState = "pid_mismatch(active=" + activePid + ",req=" + pid + ")";
+        } else if (nowElapsedMs >= expireAt) {
+            stopState = "expired(over=" + (nowElapsedMs - expireAt) + "ms)";
+        } else {
+            stopState = "active";
+        }
+        sLastSelfTestStopState = stopState;
+
+        StringBuilder traceSb = new StringBuilder();
+        traceSb.append("transportSeen=").append(sSelfTestTransportSeen.get());
+        List<String> notesSnapshot;
+        synchronized (sSelfTestTraceNotes) {
+            notesSnapshot = sSelfTestTraceNotes.isEmpty()
+                    ? Collections.emptyList()
+                    : new ArrayList<>(sSelfTestTraceNotes);
+        }
+        if (!notesSnapshot.isEmpty()) {
+            traceSb.append("; notes=[");
+            for (int i = 0; i < notesSnapshot.size(); i++) {
+                if (i > 0) {
+                    traceSb.append(", ");
+                }
+                traceSb.append(notesSnapshot.get(i));
+            }
+            traceSb.append(']');
+        }
+        sLastSelfTestTraceSummary = traceSb.toString();
+
         StringBuilder sb = new StringBuilder();
         appendSelfTestHit(sb, "addClient");
         appendSelfTestHit(sb, "getEnabledList");
         appendSelfTestHit(sb, "GET_secure(" + KEY_ACCESSIBILITY_ENABLED + ")");
         appendSelfTestHit(sb, "GET_secure(" + KEY_ENABLED_SERVICES + ")");
-        if (pid <= 0 || sSelfTestPid == pid) {
+        if (pid <= 0 || activePid == pid) {
             sSelfTestPid = -1;
             sSelfTestExpireAtMs = 0L;
+            sSelfTestPointHits.clear();
+            sSelfTestTransportSeen.set(0L);
+            sSelfTestTraceNotes.clear();
         }
-        sSelfTestPointHits.clear();
         String summary = sb.toString();
-        EventLogBuffer.log("[防检测] 临时自检结束 pid=" + pid + " hits={" + summary + "}");
+        EventLogBuffer.log("[防检测] 临时自检结束 pid=" + pid + " state=" + stopState
+                + " hits={" + summary + "} trace={" + sLastSelfTestTraceSummary + "}");
         return summary;
+    }
+
+    private static void recordSelfTestTrace(String note) {
+        if (note == null || note.isEmpty()) {
+            return;
+        }
+        synchronized (sSelfTestTraceNotes) {
+            if (sSelfTestTraceNotes.size() < MAX_SELF_TEST_TRACE_NOTES) {
+                sSelfTestTraceNotes.add(note);
+            }
+        }
     }
 
     private static void appendSelfTestHit(StringBuilder sb, String point) {
@@ -332,6 +423,13 @@ final class AccessibilityHideGuard {
     static Bundle buildSelfTestResultBundle(String pointHitsSummary) {
         Bundle b = new Bundle();
         b.putString("hooks", sMountedSummary.isEmpty() ? "未挂载" : sMountedSummary);
+        b.putString("mount_issues", sMountIssues);
+        b.putString("last_error", sLastErrorSummary);
+        b.putString("self_test_state", sLastSelfTestStopState);
+        b.putString("self_test_trace", sLastSelfTestTraceSummary);
+        b.putBoolean("pm_bound", sPackageManager != null && sGetPackagesForUidMethod != null);
+        String modEnableCached = ModuleConfigStore.getModuleEnabledCache();
+        b.putString("module_enabled_cached", modEnableCached == null ? "<null>" : modEnableCached);
         b.putBoolean("hide_enabled", ModuleConfigStore.isHideEnabled());
         Set<String> blocked = ModuleConfigStore.getHidePackagesSet();
         b.putInt("blocked_count", blocked == null ? 0 : blocked.size());
@@ -340,6 +438,107 @@ final class AccessibilityHideGuard {
         b.putString("last_hit", sLastHitSummary);
         b.putString("self_test_hits", pointHitsSummary == null ? "" : pointHitsSummary);
         return b;
+    }
+
+    /**
+     * 诊断自检期间 {@code Transport.call} 收到调用但未命中伪装的具体过滤原因（纯方法，仅自检未命中时调用）。
+     *
+     * <p>1. 解决场景：若某 ROM 改了 {@code SettingsProvider} 的 authority、method 名或参数位置，
+     *    直接返回具体卡在哪个判断条件及当时拿到的关键实参，避免黑盒猜原因。
+     * <p>2. 前置边界：仅记录非敏感元数据（authority/method/key/类名），绝不记录用户设置值内容。
+     */
+    static String describeTransportCallMiss(
+            TransportCallLayout layout,
+            List<?> args,
+            Object transportObj) {
+        if (layout == null) {
+            return "nullLayout";
+        }
+        if (args == null) {
+            return "nullArgs";
+        }
+        int neededSize = layout.argIndex + 1;
+        if (args.size() < neededSize) {
+            return "argsShort(" + args.size() + "<" + neededSize + ")";
+        }
+        if (layout.hasAuthorityArg()) {
+            Object authority = args.get(layout.authorityIndex);
+            if (!SETTINGS_AUTHORITY.equals(authority)) {
+                return "auth=" + String.valueOf(authority);
+            }
+        } else if (!isSettingsProviderTransport(transportObj)) {
+            return "nonSettingsProvider";
+        }
+        Object method = args.get(layout.methodIndex);
+        if (!CALL_METHOD_GET_SECURE.equals(method)) {
+            return "method=" + String.valueOf(method);
+        }
+        Object keyObj = args.get(layout.argIndex);
+        if (!(keyObj instanceof String)) {
+            return "nonStringKey=" + (keyObj == null ? "null" : keyObj.getClass().getSimpleName());
+        }
+        String key = (String) keyObj;
+        if (replacementValueForSecureKey(key) == null) {
+            return "otherKey=" + key;
+        }
+        return "unmatched";
+    }
+
+    /**
+     * 格式化目标类上所有同名声明方法的简洁签名（用于 Hook 找不到匹配重载时的排障回传）。
+     *
+     * <p>边界保证：最多列举 8 个重载，参数与返回类型使用简洁类名，控制诊断文本长度。
+     */
+    static String describeDeclaredMethods(Class<?> targetClass, String methodName) {
+        if (targetClass == null || methodName == null || methodName.isEmpty()) {
+            return "<none>";
+        }
+        Method[] methods;
+        try {
+            methods = targetClass.getDeclaredMethods();
+        } catch (Throwable t) {
+            return "<err:" + formatShortThrowable(t) + ">";
+        }
+        StringBuilder sb = new StringBuilder();
+        int count = 0;
+        for (Method m : methods) {
+            if (!methodName.equals(m.getName())) {
+                continue;
+            }
+            if (count >= 8) {
+                sb.append(" | ...");
+                break;
+            }
+            if (count > 0) {
+                sb.append(" | ");
+            }
+            sb.append(methodName).append('(');
+            Class<?>[] params = m.getParameterTypes();
+            for (int i = 0; i < params.length; i++) {
+                if (i > 0) {
+                    sb.append(',');
+                }
+                sb.append(params[i].getSimpleName());
+            }
+            sb.append(")->").append(m.getReturnType().getSimpleName());
+            count++;
+        }
+        return count == 0 ? "<none>" : sb.toString();
+    }
+
+    static String formatShortThrowable(Throwable t) {
+        if (t == null) {
+            return "null";
+        }
+        String name = t.getClass().getSimpleName();
+        String msg = t.getMessage();
+        if (msg == null || msg.isEmpty()) {
+            return name;
+        }
+        if (msg.length() > 120) {
+            msg = msg.substring(0, 120) + "...";
+        }
+        return name + ": " + msg;
     }
 
     /**
@@ -440,23 +639,29 @@ final class AccessibilityHideGuard {
     static void installHooks(XposedModule module, ClassLoader classLoader,
             Set<String> mountedHookIds) {
         sMountedSummary = "";
+        sMountIssues = "";
         if (module == null || classLoader == null) {
+            sMountIssues = module == null ? "module=null" : "classLoader=null";
             return;
         }
         List<String> mounted = new ArrayList<>();
-        installAmsHideHooks(module, classLoader, mountedHookIds, mounted);
-        installTransportCallHooks(module, classLoader, mountedHookIds, mounted);
-        sMountedSummary = joinNames(mounted);
+        List<String> issues = new ArrayList<>();
+        installAmsHideHooks(module, classLoader, mountedHookIds, mounted, issues);
+        installTransportCallHooks(module, classLoader, mountedHookIds, mounted, issues);
+        sMountedSummary = joinNames(mounted, ",");
+        sMountIssues = joinNames(issues, "; ");
         EventLogBuffer.log("[防检测] 隐藏无障碍钩子挂载完成: "
-                + (sMountedSummary.isEmpty() ? "无" : sMountedSummary));
+                + (sMountedSummary.isEmpty() ? "无" : sMountedSummary)
+                + (sMountIssues.isEmpty() ? "" : " | issues=" + sMountIssues));
     }
 
     private static void installAmsHideHooks(XposedModule module, ClassLoader classLoader,
-            Set<String> mountedHookIds, List<String> mounted) {
+            Set<String> mountedHookIds, List<String> mounted, List<String> issues) {
         final Class<?> amsClass;
         try {
             amsClass = classLoader.loadClass(AMS_CLASS);
         } catch (Throwable t) {
+            issues.add("loadAms:" + formatShortThrowable(t));
             EventLogBuffer.log("[防检测] 加载 AccessibilityManagerService 失败: " + t);
             return;
         }
@@ -503,9 +708,12 @@ final class AccessibilityHideGuard {
                 mountedHookIds.add(HOOK_ID_ADD_CLIENT);
                 mounted.add("addClient");
             } catch (Throwable t) {
+                issues.add("hookAddClient:" + formatShortThrowable(t));
                 EventLogBuffer.log("[防检测] 挂载 addClient 失败: " + t);
             }
         } else {
+            issues.add("addClientNotFound(candidates="
+                    + describeDeclaredMethods(amsClass, "addClient") + ")");
             EventLogBuffer.log("[防检测] 未找到 addClient 匹配重载");
         }
 
@@ -551,19 +759,23 @@ final class AccessibilityHideGuard {
                 mountedHookIds.add(HOOK_ID_ENABLED_LIST);
                 mounted.add("getEnabledList");
             } catch (Throwable t) {
+                issues.add("hookGetEnabledList:" + formatShortThrowable(t));
                 EventLogBuffer.log("[防检测] 挂载 getEnabledAccessibilityServiceList 失败: " + t);
             }
         } else {
+            issues.add("getEnabledListNotFound(candidates="
+                    + describeDeclaredMethods(amsClass, "getEnabledAccessibilityServiceList") + ")");
             EventLogBuffer.log("[防检测] 未找到 getEnabledAccessibilityServiceList 匹配重载");
         }
     }
 
     private static void installTransportCallHooks(XposedModule module, ClassLoader classLoader,
-            Set<String> mountedHookIds, List<String> mounted) {
+            Set<String> mountedHookIds, List<String> mounted, List<String> issues) {
         final Class<?> transportClass;
         try {
             transportClass = classLoader.loadClass(TRANSPORT_CLASS);
         } catch (Throwable t) {
+            issues.add("loadTransport:" + formatShortThrowable(t));
             EventLogBuffer.log("[防检测] 加载 ContentProvider$Transport 失败: " + t);
             return;
         }
@@ -571,10 +783,12 @@ final class AccessibilityHideGuard {
         try {
             declared = transportClass.getDeclaredMethods();
         } catch (Throwable t) {
+            issues.add("listTransportMethods:" + formatShortThrowable(t));
             EventLogBuffer.log("[防检测] 枚举 Transport 方法失败: " + t);
             return;
         }
         int idx = 0;
+        int mountedTransportCount = 0;
         for (Method m : declared) {
             if (!"call".equals(m.getName()) || !Bundle.class.equals(m.getReturnType())) {
                 continue;
@@ -598,14 +812,24 @@ final class AccessibilityHideGuard {
                             long t0 = perf ? System.nanoTime() : 0L;
                             // 热路径快判优先于 ThreadLocal.get()：未开启防检测且不在自检窗口时零锁/零查表直接放行
                             boolean selfTest = isCurrentCallerInSelfTest();
+                            if (selfTest) {
+                                sSelfTestTransportSeen.incrementAndGet();
+                            }
                             Set<String> blocked = selfTest ? null : getActiveBlockedPackages();
                             if ((!selfTest && blocked == null) || !(result instanceof Bundle)) {
+                                if (selfTest && !(result instanceof Bundle)) {
+                                    recordSelfTestTrace("nonBundle:"
+                                            + (result == null ? "null" : result.getClass().getSimpleName()));
+                                }
                                 if (perf) {
                                     HookPerfStats.TRANSPORT_CALL.record(System.nanoTime() - t0, false);
                                 }
                                 return result;
                             }
                             if (Boolean.TRUE.equals(sTransportReentryGuard.get())) {
+                                if (selfTest) {
+                                    recordSelfTestTrace("reentry");
+                                }
                                 if (perf) {
                                     HookPerfStats.TRANSPORT_CALL.record(System.nanoTime() - t0, false);
                                 }
@@ -622,7 +846,14 @@ final class AccessibilityHideGuard {
                                         blocked,
                                         selfTest,
                                         AccessibilityHideGuard::resolveCallingPackages);
+                                if (selfTest && !matched) {
+                                    recordSelfTestTrace(describeTransportCallMiss(
+                                            layout, chain.getArgs(), chain.getThisObject()));
+                                }
                             } catch (Throwable t) {
+                                if (selfTest) {
+                                    recordSelfTestTrace("err:" + formatShortThrowable(t));
+                                }
                                 logHookGuardFailure("Transport.call", t);
                             } finally {
                                 sTransportReentryGuard.remove();
@@ -634,9 +865,16 @@ final class AccessibilityHideGuard {
                         });
                 mountedHookIds.add(hookId);
                 mounted.add("Transport.call(" + m.getParameterTypes().length + ")");
+                mountedTransportCount++;
             } catch (Throwable t) {
+                issues.add("hookTransportCall(" + m.getParameterTypes().length + "):"
+                        + formatShortThrowable(t));
                 EventLogBuffer.log("[防检测] 挂载 Transport.call 失败: " + t);
             }
+        }
+        if (mountedTransportCount == 0) {
+            issues.add("transportCallNotMounted(candidates="
+                    + describeDeclaredMethods(transportClass, "call") + ")");
         }
     }
 
@@ -826,6 +1064,7 @@ final class AccessibilityHideGuard {
                     sGetPackagesForUidMethod = m;
                     sPackageManagerChecked = true;
                 } catch (Throwable t) {
+                    sLastErrorSummary = "bindPM: " + formatShortThrowable(t);
                     EventLogBuffer.log("[防检测] 绑定 getPackagesForUid 失败: " + t);
                 }
             }
@@ -869,6 +1108,7 @@ final class AccessibilityHideGuard {
     }
 
     private static void logHookGuardFailure(String point, Throwable t) {
+        sLastErrorSummary = point + ": " + formatShortThrowable(t);
         long now = safeElapsedRealtime();
         String key = "err:" + point;
         Long last = sLastHitLogAt.get(key);
@@ -887,14 +1127,14 @@ final class AccessibilityHideGuard {
         }
     }
 
-    private static String joinNames(List<String> list) {
+    private static String joinNames(List<String> list, String sep) {
         if (list == null || list.isEmpty()) {
             return "";
         }
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < list.size(); i++) {
             if (i > 0) {
-                sb.append(',');
+                sb.append(sep);
             }
             sb.append(list.get(i));
         }
@@ -956,12 +1196,33 @@ final class AccessibilityHideGuard {
         sSelfTestPid = -1;
         sSelfTestExpireAtMs = 0L;
         sSelfTestPointHits.clear();
+        sSelfTestTransportSeen.set(0L);
+        sSelfTestTraceNotes.clear();
+        sLastSelfTestStopState = "";
+        sLastSelfTestTraceSummary = "";
         sMountedSummary = "";
+        sMountIssues = "";
+        sLastErrorSummary = "";
         sPackageManager = null;
         sGetPackagesForUidMethod = null;
         sPackageManagerChecked = false;
         sTransportOuterField = null;
         sTransportOuterFieldChecked = false;
+    }
+
+    static String getLastSelfTestStopStateForTesting() {
+        return sLastSelfTestStopState;
+    }
+
+    static String getLastSelfTestTraceSummaryForTesting() {
+        return sLastSelfTestTraceSummary;
+    }
+
+    static void recordSelfTestTransportEventForTesting(String missNote) {
+        sSelfTestTransportSeen.incrementAndGet();
+        if (missNote != null) {
+            recordSelfTestTrace(missNote);
+        }
     }
 
     static void resetForTesting() {

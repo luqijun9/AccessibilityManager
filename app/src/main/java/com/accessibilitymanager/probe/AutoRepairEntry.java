@@ -257,6 +257,57 @@ public class AutoRepairEntry extends XposedModule {
         }
     }
 
+    /**
+     * 向防无障碍检测自检回执附加 {@code system_server} 运行代身份信息。
+     *
+     * <p>1. 解决场景：用户升级 APK 后若未重启且未触发热重载，设置页与 {@code system_server}
+     *    实际运行着不同版本的探针代码；附带服务端指纹、版本、框架信息与热重载代数后，
+     *    复制一次诊断即可立即发现版本错配。
+     * <p>2. 兜底策略：所有框架属性查询独立捕获异常，绝不因 ROM/框架差异阻塞自检回执发送。
+     */
+    private static void appendServerIdentityToSelfTestBundle(Bundle b) {
+        if (b == null) {
+            return;
+        }
+        b.putString("server_fp", PROBE_FINGERPRINT);
+        b.putString("server_ver", BuildConfig.VERSION_NAME + "(" + BuildConfig.VERSION_CODE + ")");
+        b.putInt("hot_reload_count", sHotReloadCount);
+        b.putString("framework", safeFrameworkSummary());
+    }
+
+    private static String safeFrameworkSummary() {
+        AutoRepairEntry mod = sModuleInstance;
+        if (mod == null) {
+            return "<unknown>";
+        }
+        String name = "";
+        String ver = "";
+        int api = 102;
+        try {
+            name = mod.getFrameworkName();
+        } catch (Throwable ignored) {
+        }
+        try {
+            ver = mod.getFrameworkVersion();
+        } catch (Throwable ignored) {
+        }
+        try {
+            api = mod.getApiVersion();
+        } catch (Throwable ignored) {
+        }
+        StringBuilder sb = new StringBuilder();
+        if (name != null && !name.isEmpty()) {
+            sb.append(name);
+        } else {
+            sb.append("Xposed");
+        }
+        if (ver != null && !ver.isEmpty()) {
+            sb.append(' ').append(ver);
+        }
+        sb.append(" (API ").append(api).append(')');
+        return sb.toString();
+    }
+
     @Override
     public void onSystemServerStarting(SystemServerStartingParam param) {
         sIsSystemServer = true;
@@ -2370,6 +2421,7 @@ public class AutoRepairEntry extends XposedModule {
             }
             if (receiver != null) {
                 Bundle b = AccessibilityHideGuard.buildSelfTestResultBundle("");
+                appendServerIdentityToSelfTestBundle(b);
                 b.putBoolean("armed", pid > 0);
                 try {
                     receiver.send(0, b);
@@ -2388,6 +2440,7 @@ public class AutoRepairEntry extends XposedModule {
             String hitsSummary = AccessibilityHideGuard.stopSelfTest(pid);
             if (receiver != null) {
                 Bundle b = AccessibilityHideGuard.buildSelfTestResultBundle(hitsSummary);
+                appendServerIdentityToSelfTestBundle(b);
                 try {
                     receiver.send(0, b);
                 } catch (Throwable ignored) {

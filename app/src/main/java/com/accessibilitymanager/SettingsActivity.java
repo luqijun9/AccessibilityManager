@@ -1429,6 +1429,8 @@ public class SettingsActivity extends AppCompatActivity {
         // 读取主进程看到的真实系统状态作为对照基线（主进程 PID 不在自检范围内）
         int realEnabledCount = 0;
         boolean realAmEnabled = false;
+        int realSecureInt = -1;
+        int realSecureServiceCount = -1;
         try {
             AccessibilityManager am = (AccessibilityManager) getSystemService(Context.ACCESSIBILITY_SERVICE);
             if (am != null) {
@@ -1439,8 +1441,29 @@ public class SettingsActivity extends AppCompatActivity {
             }
         } catch (Throwable ignored) {
         }
+        try {
+            realSecureInt = Settings.Secure.getInt(
+                    getContentResolver(), Settings.Secure.ACCESSIBILITY_ENABLED, -1);
+            String rawSec = Settings.Secure.getString(
+                    getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+            if (rawSec == null || rawSec.trim().isEmpty()) {
+                realSecureServiceCount = 0;
+            } else {
+                int cnt = 0;
+                for (String s : rawSec.split(":")) {
+                    if (s != null && !s.trim().isEmpty()) {
+                        cnt++;
+                    }
+                }
+                realSecureServiceCount = cnt;
+            }
+        } catch (Throwable ignored) {
+        }
         final boolean baselineEnabled = realAmEnabled;
         final int baselineEnabledCount = realEnabledCount;
+        final int baselineSecureInt = realSecureInt;
+        final int baselineSecureServiceCount = realSecureServiceCount;
+        final long selfTestStartElapsedMs = android.os.SystemClock.elapsedRealtime();
 
         final AlertDialog loadingDialog = new MaterialAlertDialogBuilder(this)
                 .setTitle("防无障碍检测自检")
@@ -1458,10 +1481,20 @@ public class SettingsActivity extends AppCompatActivity {
             if (loadingDialog.isShowing()) {
                 loadingDialog.dismiss();
             }
+            long waitedMs = Math.max(0L, android.os.SystemClock.elapsedRealtime() - selfTestStartElapsedMs);
+            String msg = "未在 4 秒内收到自检结果，请确认 LSPosed 模块已激活且未限制本应用后台运行。";
+            StringBuilder diag = new StringBuilder();
+            diag.append("防检测自检超时\n").append(msg).append("\n\n--- 底层诊断信息 ---\n");
+            diag.append("stage=timeout_4000ms (waitedMs=").append(waitedMs).append(")\n");
+            appendHideSelfTestEnvDiag(diag, baselineEnabled, baselineEnabledCount,
+                    baselineSecureInt, baselineSecureServiceCount);
+            final String timeoutDiag = diag.toString();
             new MaterialAlertDialogBuilder(SettingsActivity.this)
                     .setTitle("自检超时")
-                    .setMessage("未在 4 秒内收到自检结果，请确认 LSPosed 模块已激活且未限制本应用后台运行。")
+                    .setMessage(msg)
                     .setPositiveButton("知道了", null)
+                    .setNeutralButton("复制诊断", (d, w) -> copyHideSelfTestDiag(timeoutDiag))
+                    .setNegativeButton("重新自检", (d, w) -> runHideAccessibilitySelfTest())
                     .show();
         };
         mainHandler.postDelayed(timeoutTask, 4000L);
@@ -1477,7 +1510,9 @@ public class SettingsActivity extends AppCompatActivity {
                 if (loadingDialog.isShowing()) {
                     loadingDialog.dismiss();
                 }
-                showHideSelfTestReportDialog(resultData, baselineEnabled, baselineEnabledCount);
+                long totalMs = Math.max(0L, android.os.SystemClock.elapsedRealtime() - selfTestStartElapsedMs);
+                showHideSelfTestReportDialog(resultData, baselineEnabled, baselineEnabledCount,
+                        baselineSecureInt, baselineSecureServiceCount, totalMs);
             }
         };
 
@@ -1491,19 +1526,57 @@ public class SettingsActivity extends AppCompatActivity {
             if (loadingDialog.isShowing()) {
                 loadingDialog.dismiss();
             }
-            Toast.makeText(this, "启动自检子进程失败: " + t.getMessage(), Toast.LENGTH_LONG).show();
+            String errMsg = "启动自检子进程失败: " + t.getClass().getSimpleName()
+                    + (t.getMessage() == null ? "" : ": " + t.getMessage());
+            StringBuilder diag = new StringBuilder();
+            diag.append("防检测自检启动失败\n").append(errMsg).append("\n\n--- 底层诊断信息 ---\n");
+            diag.append("stage=start_service_failed\n");
+            diag.append("exception=").append(t).append('\n');
+            appendHideSelfTestEnvDiag(diag, baselineEnabled, baselineEnabledCount,
+                    baselineSecureInt, baselineSecureServiceCount);
+            final String startErrDiag = diag.toString();
+            new MaterialAlertDialogBuilder(this)
+                    .setTitle("防检测自检失败")
+                    .setMessage(errMsg)
+                    .setPositiveButton("知道了", null)
+                    .setNeutralButton("复制诊断", (d, w) -> copyHideSelfTestDiag(startErrDiag))
+                    .setNegativeButton("重新自检", (d, w) -> runHideAccessibilitySelfTest())
+                    .show();
         }
     }
 
     private void showHideSelfTestReportDialog(Bundle data, boolean baselineEnabled,
-            int baselineEnabledCount) {
+            int baselineEnabledCount, int baselineSecureInt, int baselineSecureServiceCount,
+            long totalMs) {
         if (data == null || !data.getBoolean(HideSelfTestService.RES_ARMED, false)) {
             String err = data == null ? "未返回有效数据"
                     : data.getString(HideSelfTestService.RES_ERROR, "模块未响应自检指令");
+            StringBuilder diag = new StringBuilder();
+            diag.append("防检测自检失败\n").append(err).append("\n\n--- 底层诊断信息 ---\n");
+            diag.append("stage=arm_failed (totalMs=").append(totalMs).append(")\n");
+            if (data != null) {
+                diag.append("probePid=").append(data.getInt(HideSelfTestService.RES_PROBE_PID, -1))
+                        .append(", procAgeMs=").append(data.getLong(HideSelfTestService.RES_PROC_AGE_MS, -1L))
+                        .append(", armMs=").append(data.getLong(HideSelfTestService.RES_ARM_MS, -1L))
+                        .append('\n');
+                String serverFp = data.getString(HideSelfTestService.RES_SERVER_FP, "");
+                if (!serverFp.isEmpty()) {
+                    diag.append("server: ver=").append(data.getString(HideSelfTestService.RES_SERVER_VER, ""))
+                            .append(", fp=").append(serverFp)
+                            .append(", hotReload=").append(data.getInt(HideSelfTestService.RES_HOT_RELOAD_COUNT, -1))
+                            .append(", fw=").append(data.getString(HideSelfTestService.RES_FRAMEWORK, ""))
+                            .append('\n');
+                }
+            }
+            appendHideSelfTestEnvDiag(diag, baselineEnabled, baselineEnabledCount,
+                    baselineSecureInt, baselineSecureServiceCount);
+            final String armFailDiag = diag.toString();
             new MaterialAlertDialogBuilder(this)
                     .setTitle("防检测自检失败")
                     .setMessage(err)
                     .setPositiveButton("知道了", null)
+                    .setNeutralButton("复制诊断", (d, w) -> copyHideSelfTestDiag(armFailDiag))
+                    .setNegativeButton("重新自检", (d, w) -> runHideAccessibilitySelfTest())
                     .show();
             return;
         }
@@ -1513,6 +1586,16 @@ public class SettingsActivity extends AppCompatActivity {
         int secureInt = data.getInt(HideSelfTestService.RES_SECURE_ENABLED_INT, -1);
         String secureStr = data.getString(HideSelfTestService.RES_SECURE_SERVICES_STR, "");
         String hooks = data.getString(HideSelfTestService.RES_HOOKS, "未挂载");
+        String mountIssues = data.getString(HideSelfTestService.RES_MOUNT_ISSUES, "");
+        String lastError = data.getString(HideSelfTestService.RES_LAST_ERROR, "");
+        String selfTestState = data.getString(HideSelfTestService.RES_SELF_TEST_STATE, "");
+        String selfTestTrace = data.getString(HideSelfTestService.RES_SELF_TEST_TRACE, "");
+        boolean pmBound = data.getBoolean(HideSelfTestService.RES_PM_BOUND, false);
+        String moduleEnabledCached = data.getString(HideSelfTestService.RES_MODULE_ENABLED_CACHED, "");
+        String serverFp = data.getString(HideSelfTestService.RES_SERVER_FP, "");
+        String serverVer = data.getString(HideSelfTestService.RES_SERVER_VER, "");
+        int hotReloadCount = data.getInt(HideSelfTestService.RES_HOT_RELOAD_COUNT, -1);
+        String framework = data.getString(HideSelfTestService.RES_FRAMEWORK, "");
         String pointHitsRaw = data.getString(HideSelfTestService.RES_SELF_TEST_HITS, "");
         boolean hideEnabled = data.getBoolean(HideSelfTestService.RES_HIDE_ENABLED, false);
         int blockedCount = data.getInt(HideSelfTestService.RES_BLOCKED_COUNT, 0);
@@ -1520,6 +1603,11 @@ public class SettingsActivity extends AppCompatActivity {
         long hits = data.getLong(HideSelfTestService.RES_HITS, 0L);
         String lastHit = data.getString(HideSelfTestService.RES_LAST_HIT, "");
         int probePid = data.getInt(HideSelfTestService.RES_PROBE_PID, -1);
+        long procAgeMs = data.getLong(HideSelfTestService.RES_PROC_AGE_MS, -1L);
+        long armMs = data.getLong(HideSelfTestService.RES_ARM_MS, -1L);
+        boolean stopOk = data.getBoolean(HideSelfTestService.RES_STOP_OK, true);
+        long stopMs = data.getLong(HideSelfTestService.RES_STOP_MS, -1L);
+        String probeError = data.getString(HideSelfTestService.RES_ERROR, "");
 
         long hitAddClient = parseSelfTestPointHit(pointHitsRaw, "addClient");
         long hitEnabledList = parseSelfTestPointHit(pointHitsRaw, "getEnabledList");
@@ -1530,14 +1618,18 @@ public class SettingsActivity extends AppCompatActivity {
         boolean okEnabledList = enabledCount == 0 && hitEnabledList > 0;
         boolean okSecureFlag = secureInt == 0 && hitSecureFlag > 0;
         boolean okSecureList = (secureStr == null || secureStr.isEmpty()) && hitSecureList > 0;
-        boolean allPass = okAddClient && okEnabledList && okSecureFlag && okSecureList;
+        boolean allPass = stopOk && okAddClient && okEnabledList && okSecureFlag && okSecureList;
 
         // 面向用户的清晰中文结论（隐藏内部方法名与底层计数，避免阅读混乱）
         StringBuilder userReport = new StringBuilder();
-        userReport.append(allPass
-                        ? "✅ 防无障碍检测工作正常！"
-                        : "⚠️ 部分检测项未通过，建议点击「复制诊断」排查")
-                .append("\n\n");
+        if (allPass) {
+            userReport.append("✅ 防无障碍检测工作正常！");
+        } else if (!stopOk) {
+            userReport.append("⚠️ 结束自检回执超时，服务端命中统计未收回，建议点击「复制诊断」排查");
+        } else {
+            userReport.append("⚠️ 部分检测项未通过，建议点击「复制诊断」排查");
+        }
+        userReport.append("\n\n");
         userReport.append("模拟目标应用检测结果：\n");
         userReport.append(okAddClient
                 ? "✅ 无障碍总状态：未开启\n"
@@ -1582,15 +1674,45 @@ public class SettingsActivity extends AppCompatActivity {
         // 完整技术诊断文本仅放进「复制诊断」，方便排障反馈
         StringBuilder diagReport = new StringBuilder(userReport);
         diagReport.append("\n\n--- 底层诊断信息 ---\n");
-        diagReport.append("probePid=").append(probePid).append('\n');
+        appendHideSelfTestEnvDiag(diagReport, baselineEnabled, baselineEnabledCount,
+                baselineSecureInt, baselineSecureServiceCount);
+        boolean fpMismatch = !serverFp.isEmpty() && !BuildConfig.PROBE_FINGERPRINT.equals(serverFp);
+        diagReport.append("server: ver=").append(serverVer.isEmpty() ? "<legacy>" : serverVer)
+                .append(", fp=").append(serverFp.isEmpty() ? "<legacy>" : serverFp)
+                .append(fpMismatch ? " [MISMATCH! 升级后可能未重启/未热重载]" : "")
+                .append(", hotReload=").append(hotReloadCount)
+                .append(", fw=").append(framework.isEmpty() ? "<legacy>" : framework)
+                .append('\n');
+        diagReport.append("timing: totalMs=").append(totalMs)
+                .append(", probePid=").append(probePid)
+                .append(", procAgeMs=").append(procAgeMs)
+                .append(", armMs=").append(armMs)
+                .append(", stopOk=").append(stopOk)
+                .append(", stopMs=").append(stopMs)
+                .append('\n');
         diagReport.append("amEnabled=").append(amEnabled).append(" (addClient=").append(hitAddClient).append(")\n");
         diagReport.append("enabledListCount=").append(enabledCount).append(" (getEnabledList=").append(hitEnabledList).append(")\n");
         diagReport.append("secureEnabledInt=").append(secureInt).append(" (GET_secure_flag=").append(hitSecureFlag).append(")\n");
         diagReport.append("secureServices=").append((secureStr == null || secureStr.isEmpty()) ? "<empty>" : secureStr)
                 .append(" (GET_secure_list=").append(hitSecureList).append(")\n");
-        diagReport.append("baseline: isEnabled=").append(baselineEnabled)
-                .append(", enabledCount=").append(baselineEnabledCount).append('\n');
         diagReport.append("hooks=").append(hooks).append('\n');
+        if (!mountIssues.isEmpty()) {
+            diagReport.append("mountIssues=").append(mountIssues).append('\n');
+        }
+        if (!selfTestState.isEmpty() || !selfTestTrace.isEmpty()) {
+            diagReport.append("selfTest: state=").append(selfTestState.isEmpty() ? "<none>" : selfTestState)
+                    .append(", trace=").append(selfTestTrace.isEmpty() ? "<none>" : selfTestTrace)
+                    .append('\n');
+        }
+        if (!probeError.isEmpty()) {
+            diagReport.append("probeError=").append(probeError).append('\n');
+        }
+        if (!lastError.isEmpty()) {
+            diagReport.append("serverLastError=").append(lastError).append('\n');
+        }
+        diagReport.append("runtime: pmBound=").append(pmBound)
+                .append(", moduleEnabledCached=").append(moduleEnabledCached.isEmpty() ? "<legacy>" : moduleEnabledCached)
+                .append('\n');
         diagReport.append("config: hideEnabled=").append(hideEnabled)
                 .append(", blockedCount=").append(blockedCount)
                 .append(", queries=").append(queries)
@@ -1609,16 +1731,63 @@ public class SettingsActivity extends AppCompatActivity {
                 .setTitle(allPass ? "防检测自检通过" : "防检测自检异常")
                 .setMessage(finalUserReport)
                 .setPositiveButton("知道了", null)
-                .setNeutralButton("复制诊断", (d, w) -> {
-                    android.content.ClipboardManager cm =
-                            (android.content.ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-                    if (cm != null) {
-                        cm.setPrimaryClip(android.content.ClipData.newPlainText("hide_self_test", finalDiagReport));
-                        Toast.makeText(SettingsActivity.this, "详细诊断报告已复制", Toast.LENGTH_SHORT).show();
-                    }
-                })
+                .setNeutralButton("复制诊断", (d, w) -> copyHideSelfTestDiag(finalDiagReport))
                 .setNegativeButton("重新自检", (d, w) -> runHideAccessibilitySelfTest())
                 .show();
+    }
+
+    private void copyHideSelfTestDiag(String diagText) {
+        android.content.ClipboardManager cm =
+                (android.content.ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        if (cm != null) {
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("hide_self_test", diagText));
+            Toast.makeText(SettingsActivity.this, "详细诊断报告已复制", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    /**
+     * 拼接统一的设备/系统/版本/模块加载态/主进程对照基线，供全部自检分支（成功、异常、失败、超时）复用。
+     */
+    private void appendHideSelfTestEnvDiag(StringBuilder sb, boolean baselineEnabled,
+            int baselineEnabledCount, int baselineSecureInt, int baselineSecureServiceCount) {
+        int bootCount = -1;
+        String loadedRaw = "";
+        String remoteEnable = "";
+        try {
+            bootCount = Settings.Global.getInt(getContentResolver(), "boot_count", -1);
+        } catch (Throwable ignored) {
+        }
+        try {
+            String v = Settings.Secure.getString(getContentResolver(), ModuleConfig.KEY_LOADED);
+            loadedRaw = v == null ? "<null>" : v;
+        } catch (Throwable ignored) {
+            loadedRaw = "<err>";
+        }
+        try {
+            String v = Settings.Secure.getString(getContentResolver(), ModuleConfig.KEY_ENABLE);
+            remoteEnable = v == null ? "<null>" : v;
+        } catch (Throwable ignored) {
+            remoteEnable = "<err>";
+        }
+        sb.append("device=").append(Build.MANUFACTURER).append(' ').append(Build.MODEL)
+                .append(" (Android ").append(Build.VERSION.RELEASE)
+                .append(", SDK ").append(Build.VERSION.SDK_INT)
+                .append(", display=").append(Build.DISPLAY).append(")\n");
+        sb.append("app: ver=").append(BuildConfig.VERSION_NAME)
+                .append('(').append(BuildConfig.VERSION_CODE).append(')')
+                .append(", fp=").append(BuildConfig.PROBE_FINGERPRINT)
+                .append(", lsposedMode=").append(sp != null && sp.getBoolean("lsposed_mode", false))
+                .append('\n');
+        sb.append("module: loaded=").append(ModuleConfig.isModuleLoaded(this))
+                .append(", bootCount=").append(bootCount)
+                .append(", keyLoaded=").append(loadedRaw)
+                .append(", keyEnable=").append(remoteEnable)
+                .append('\n');
+        sb.append("baseline: isEnabled=").append(baselineEnabled)
+                .append(", enabledCount=").append(baselineEnabledCount)
+                .append(", secureInt=").append(baselineSecureInt)
+                .append(", secureServicesCount=").append(baselineSecureServiceCount)
+                .append('\n');
     }
 
     private static long parseSelfTestPointHit(String raw, String pointName) {

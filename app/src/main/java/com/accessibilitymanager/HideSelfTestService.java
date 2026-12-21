@@ -4,12 +4,14 @@ import android.accessibilityservice.AccessibilityServiceInfo;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.Process;
 import android.os.ResultReceiver;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.view.accessibility.AccessibilityManager;
 
@@ -32,7 +34,8 @@ import java.util.concurrent.TimeUnit;
  *    - 每次执行完毕后通过 {@link ResultReceiver} 回传全部客户端实测值与服务端命中证明，
  *      随后延迟 150ms 退出自身进程，保证下次自检仍是全新冷进程。
  * <p>3. 兜底策略：若向 {@code system_server} 申请限时自检超时（模块未加载或未响应），
- *    立刻回传 {@code armed=false}，绝不卡死设置页弹窗。
+ *    立刻回传 {@code armed=false}，绝不卡死设置页弹窗；同时显式记录 {@code arm/stop} 耗时、
+ *    进程年龄与停检回执成功标记，避免 {@code stopReply} 超时静默伪装为“4 项未拦截”。
  */
 public class HideSelfTestService extends Service {
 
@@ -40,11 +43,25 @@ public class HideSelfTestService extends Service {
 
     public static final String RES_ARMED = "armed";
     public static final String RES_PROBE_PID = "probe_pid";
+    public static final String RES_PROC_AGE_MS = "proc_age_ms";
+    public static final String RES_ARM_MS = "arm_ms";
+    public static final String RES_STOP_OK = "stop_ok";
+    public static final String RES_STOP_MS = "stop_ms";
     public static final String RES_AM_ENABLED = "am_enabled";
     public static final String RES_ENABLED_LIST_COUNT = "enabled_list_count";
     public static final String RES_SECURE_ENABLED_INT = "secure_enabled_int";
     public static final String RES_SECURE_SERVICES_STR = "secure_services_str";
     public static final String RES_HOOKS = "hooks";
+    public static final String RES_MOUNT_ISSUES = "mount_issues";
+    public static final String RES_LAST_ERROR = "last_error";
+    public static final String RES_SELF_TEST_STATE = "self_test_state";
+    public static final String RES_SELF_TEST_TRACE = "self_test_trace";
+    public static final String RES_PM_BOUND = "pm_bound";
+    public static final String RES_MODULE_ENABLED_CACHED = "module_enabled_cached";
+    public static final String RES_SERVER_FP = "server_fp";
+    public static final String RES_SERVER_VER = "server_ver";
+    public static final String RES_HOT_RELOAD_COUNT = "hot_reload_count";
+    public static final String RES_FRAMEWORK = "framework";
     public static final String RES_HIDE_ENABLED = "hide_enabled";
     public static final String RES_BLOCKED_COUNT = "blocked_count";
     public static final String RES_QUERIES = "queries";
@@ -85,13 +102,23 @@ public class HideSelfTestService extends Service {
         Bundle report = new Bundle();
         int myPid = Process.myPid();
         report.putInt(RES_PROBE_PID, myPid);
+        long procAgeMs = readProcessAgeMs();
+        report.putLong(RES_PROC_AGE_MS, procAgeMs);
 
         // 1. 先向 system_server 登记本子进程 PID 的限时自检窗口，收到回执后再触碰任何无障碍/Settings API
+        long armStart = SystemClock.elapsedRealtime();
         Bundle armReply = sendSyncCommand("hide_self_test_start:" + myPid);
+        long armMs = Math.max(0L, SystemClock.elapsedRealtime() - armStart);
+        report.putLong(RES_ARM_MS, armMs);
         boolean armed = armReply != null && armReply.getBoolean("armed", false);
         report.putBoolean(RES_ARMED, armed);
         if (!armed) {
-            report.putString(RES_ERROR, "未收到 system_server 模块回执，请确认模块已激活且在本次开机加载");
+            if (armReply != null) {
+                copyServerDiagFields(armReply, report);
+            }
+            report.putString(RES_ERROR, armReply == null
+                    ? "未收到 system_server 模块回执（arm 等待 " + armMs + "ms 超时），请确认模块已激活且在本次开机加载"
+                    : "system_server 拒绝启动自检（armed=false, pid=" + myPid + "）");
             return report;
         }
 
@@ -108,9 +135,11 @@ public class HideSelfTestService extends Service {
                 List<AccessibilityServiceInfo> enabledList = am.getEnabledAccessibilityServiceList(
                         AccessibilityServiceInfo.FEEDBACK_ALL_MASK);
                 enabledListCount = enabledList == null ? 0 : enabledList.size();
+            } else {
+                appendReportError(report, "AccessibilityManager 为 null");
             }
         } catch (Throwable t) {
-            report.putString(RES_ERROR, "AccessibilityManager 查询异常: " + t);
+            appendReportError(report, "AccessibilityManager 查询异常: " + t);
         }
 
         try {
@@ -120,9 +149,7 @@ public class HideSelfTestService extends Service {
                     getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
             secureServicesStr = val == null ? "" : val;
         } catch (Throwable t) {
-            String prev = report.getString(RES_ERROR, "");
-            report.putString(RES_ERROR, (prev.isEmpty() ? "" : prev + "\n")
-                    + "Settings.Secure 查询异常: " + t);
+            appendReportError(report, "Settings.Secure 查询异常: " + t);
         }
 
         report.putBoolean(RES_AM_ENABLED, amEnabled);
@@ -131,24 +158,69 @@ public class HideSelfTestService extends Service {
         report.putString(RES_SECURE_SERVICES_STR, secureServicesStr);
 
         // 3. 通知 system_server 立刻结束本 PID 自检，并收回服务端各 Hook 点的真实命中证明与全局统计
+        long stopStart = SystemClock.elapsedRealtime();
         Bundle stopReply = sendSyncCommand("hide_self_test_stop:" + myPid);
-        Bundle diag = stopReply != null ? stopReply : armReply;
+        long stopMs = Math.max(0L, SystemClock.elapsedRealtime() - stopStart);
+        boolean stopOk = stopReply != null;
+        report.putBoolean(RES_STOP_OK, stopOk);
+        report.putLong(RES_STOP_MS, stopMs);
+        if (!stopOk) {
+            appendReportError(report, "hide_self_test_stop 回执超时(" + stopMs
+                    + "ms)，服务端命中计数未收回（已回退 arm 快照）");
+        }
+        Bundle diag = stopOk ? stopReply : armReply;
         if (diag != null) {
-            report.putString(RES_HOOKS, diag.getString("hooks", ""));
-            report.putBoolean(RES_HIDE_ENABLED, diag.getBoolean("hide_enabled", false));
-            report.putInt(RES_BLOCKED_COUNT, diag.getInt("blocked_count", 0));
-            report.putLong(RES_QUERIES, diag.getLong("queries", 0L));
-            report.putLong(RES_HITS, diag.getLong("hits", 0L));
-            report.putString(RES_LAST_HIT, diag.getString("last_hit", ""));
-            report.putString(RES_SELF_TEST_HITS, diag.getString("self_test_hits", ""));
+            copyServerDiagFields(diag, report);
         }
         android.util.Log.i("A11yHideProbe", "pid=" + myPid
+                + " procAgeMs=" + procAgeMs
+                + " armMs=" + armMs
+                + " stopOk=" + stopOk
+                + " stopMs=" + stopMs
                 + " amEnabled=" + amEnabled
                 + " enabledCount=" + enabledListCount
                 + " secureInt=" + secureEnabledInt
                 + " secureStrLen=" + (secureServicesStr == null ? 0 : secureServicesStr.length())
                 + " pointHits={" + report.getString(RES_SELF_TEST_HITS, "") + "}");
         return report;
+    }
+
+    private static void copyServerDiagFields(Bundle src, Bundle dst) {
+        dst.putString(RES_HOOKS, src.getString("hooks", ""));
+        dst.putString(RES_MOUNT_ISSUES, src.getString("mount_issues", ""));
+        dst.putString(RES_LAST_ERROR, src.getString("last_error", ""));
+        dst.putString(RES_SELF_TEST_STATE, src.getString("self_test_state", ""));
+        dst.putString(RES_SELF_TEST_TRACE, src.getString("self_test_trace", ""));
+        dst.putBoolean(RES_PM_BOUND, src.getBoolean("pm_bound", false));
+        dst.putString(RES_MODULE_ENABLED_CACHED, src.getString("module_enabled_cached", ""));
+        dst.putString(RES_SERVER_FP, src.getString("server_fp", ""));
+        dst.putString(RES_SERVER_VER, src.getString("server_ver", ""));
+        dst.putInt(RES_HOT_RELOAD_COUNT, src.getInt("hot_reload_count", -1));
+        dst.putString(RES_FRAMEWORK, src.getString("framework", ""));
+        dst.putBoolean(RES_HIDE_ENABLED, src.getBoolean("hide_enabled", false));
+        dst.putInt(RES_BLOCKED_COUNT, src.getInt("blocked_count", 0));
+        dst.putLong(RES_QUERIES, src.getLong("queries", 0L));
+        dst.putLong(RES_HITS, src.getLong("hits", 0L));
+        dst.putString(RES_LAST_HIT, src.getString("last_hit", ""));
+        dst.putString(RES_SELF_TEST_HITS, src.getString("self_test_hits", ""));
+    }
+
+    private static void appendReportError(Bundle report, String msg) {
+        if (report == null || msg == null || msg.isEmpty()) {
+            return;
+        }
+        String prev = report.getString(RES_ERROR, "");
+        report.putString(RES_ERROR, prev.isEmpty() ? msg : prev + " | " + msg);
+    }
+
+    private static long readProcessAgeMs() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            try {
+                return Math.max(0L, SystemClock.elapsedRealtime() - Process.getStartElapsedRealtime());
+            } catch (Throwable ignored) {
+            }
+        }
+        return -1L;
     }
 
     private Bundle sendSyncCommand(String payload) {

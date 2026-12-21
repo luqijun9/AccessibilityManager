@@ -278,4 +278,74 @@ public class AccessibilityHideGuardTest {
         assertFalse(AccessibilityHideGuard.isSelfTestPidActive(
                 probePid, t0 + AccessibilityHideGuard.SELF_TEST_TTL_MS));
     }
+
+    @Test
+    public void stopSelfTestAt_reportsWindowStatesAndDoesNotClearForeignActiveSession() {
+        long t0 = 50_000L;
+        int activePid = 11111;
+        int otherPid = 22222;
+
+        // 1. 未启动时停检 -> already_cleared
+        AccessibilityHideGuard.stopSelfTestAt(activePid, t0);
+        assertEquals("already_cleared", AccessibilityHideGuard.getLastSelfTestStopStateForTesting());
+
+        // 2. 正常窗口内停检并附带 Transport 追踪摘要 -> active
+        AccessibilityHideGuard.startSelfTestAt(activePid, t0);
+        AccessibilityHideGuard.recordSelfTestTransportEventForTesting("method=GET_global");
+        AccessibilityHideGuard.recordSelfTestTransportEventForTesting(null);
+        AccessibilityHideGuard.stopSelfTestAt(activePid, t0 + 300L);
+        assertEquals("active", AccessibilityHideGuard.getLastSelfTestStopStateForTesting());
+        assertEquals("transportSeen=2; notes=[method=GET_global]",
+                AccessibilityHideGuard.getLastSelfTestTraceSummaryForTesting());
+
+        // 3. 并发另一个 PID 误停检 -> pid_mismatch 且绝不能清掉当前活跃 PID
+        AccessibilityHideGuard.startSelfTestAt(activePid, t0);
+        AccessibilityHideGuard.stopSelfTestAt(otherPid, t0 + 100L);
+        assertEquals("pid_mismatch(active=11111,req=22222)",
+                AccessibilityHideGuard.getLastSelfTestStopStateForTesting());
+        assertTrue(AccessibilityHideGuard.isSelfTestPidActive(activePid, t0 + 200L));
+
+        // 4. 超过 5s TTL 才停检 -> expired(over=...) 并完成清理
+        AccessibilityHideGuard.stopSelfTestAt(activePid,
+                t0 + AccessibilityHideGuard.SELF_TEST_TTL_MS + 250L);
+        assertEquals("expired(over=250ms)",
+                AccessibilityHideGuard.getLastSelfTestStopStateForTesting());
+        assertFalse(AccessibilityHideGuard.isSelfTestPidActive(activePid, t0 + 100L));
+    }
+
+    @Test
+    public void describeTransportCallMiss_pinpointsExactFilterReason() {
+        AccessibilityHideGuard.TransportCallLayout layout =
+                new AccessibilityHideGuard.TransportCallLayout(1, 2, 3);
+
+        assertEquals("argsShort(2<4)", AccessibilityHideGuard.describeTransportCallMiss(
+                layout, Arrays.asList("a", "b"), null));
+        assertEquals("auth=media", AccessibilityHideGuard.describeTransportCallMiss(
+                layout, Arrays.asList(new Object(), "media", "GET_secure",
+                        AccessibilityHideGuard.KEY_ENABLED_SERVICES, null), null));
+        assertEquals("method=GET_global", AccessibilityHideGuard.describeTransportCallMiss(
+                layout, Arrays.asList(new Object(), "settings", "GET_global",
+                        AccessibilityHideGuard.KEY_ENABLED_SERVICES, null), null));
+        assertEquals("otherKey=android_id", AccessibilityHideGuard.describeTransportCallMiss(
+                layout, Arrays.asList(new Object(), "settings", "GET_secure",
+                        "android_id", null), null));
+        assertEquals("nonStringKey=Integer", AccessibilityHideGuard.describeTransportCallMiss(
+                layout, Arrays.asList(new Object(), "settings", "GET_secure",
+                        123, null), null));
+    }
+
+    private static final class DummyTarget {
+        @SuppressWarnings("unused")
+        long addClient(Object client, int userId, int flags) {
+            return 0L;
+        }
+    }
+
+    @Test
+    public void describeDeclaredMethods_formatsOverloadSignaturesForDiagnostics() {
+        assertEquals("addClient(Object,int,int)->long",
+                AccessibilityHideGuard.describeDeclaredMethods(DummyTarget.class, "addClient"));
+        assertEquals("<none>",
+                AccessibilityHideGuard.describeDeclaredMethods(DummyTarget.class, "nonExistent"));
+    }
 }
