@@ -438,6 +438,37 @@ public final class AppDisablePolicy {
         return false;
     }
 
+    /**
+     * Shizuku 管理器候选包名列表（按优先级排序）。
+     *
+     * <p>1. 场景：官方 Shizuku（含 Play/GitHub/v13+，对应 {@code ShizukuProvider.MANAGER_APPLICATION_ID}）
+     *    的实际包名为 {@code moe.shizuku.privileged.api}；此前误写成 {@code moe.shizuku.manager}，
+     *    导致用户已安装 Shizuku 但未启动服务时，误报“当前设备未安装 Shizuku”且无法跳转打开 Shizuku；
+     * 2. 边界：优先匹配官方包名，其次兜底极少数第三方改包版本；
+     * 3. 兜底：当设备运行 Sui（Magisk/KernelSU 模块，无独立管理器 App）时，上层会先判断
+     *    {@code shizukuRunning}，在线即直接放行，不会误判为未安装。
+     */
+    public static final java.util.List<String> SHIZUKU_MANAGER_PACKAGES = Collections.unmodifiableList(
+            Arrays.asList(
+                    "moe.shizuku.privileged.api",
+                    "moe.shizuku.manager"
+            ));
+
+    /**
+     * 从已安装候选包名集合中按优先级挑出 Shizuku 管理器包名（纯逻辑，供单测直接覆盖）。
+     */
+    public static String selectInstalledShizukuPackage(Collection<String> installedPackages) {
+        if (installedPackages == null || installedPackages.isEmpty()) {
+            return null;
+        }
+        for (String candidate : SHIZUKU_MANAGER_PACKAGES) {
+            if (installedPackages.contains(candidate)) {
+                return candidate;
+            }
+        }
+        return null;
+    }
+
     /** 非 LSPosed 模式下「按应用关闭」缺少前置条件时的告警类型。 */
     public enum ShizukuAlertType {
         /** 前置条件满足，或当前无需监测（LSPosed 模式 / 开关关闭 / 未配置应用）。 */

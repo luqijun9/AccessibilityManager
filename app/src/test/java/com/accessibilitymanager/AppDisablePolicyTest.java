@@ -269,4 +269,22 @@ public class AppDisablePolicyTest {
         assertFalse(AppDisablePolicy.shouldNotifyBackgroundShizukuLost(true, false, 2, false));
         assertFalse(AppDisablePolicy.shouldNotifyBackgroundShizukuLost(true, true, 0, false));
     }
+
+    @Test
+    public void selectInstalledShizukuPackage_prefersOfficialPrivilegedApiPackage() {
+        assertEquals("moe.shizuku.privileged.api", AppDisablePolicy.SHIZUKU_MANAGER_PACKAGES.get(0));
+        assertEquals("moe.shizuku.privileged.api",
+                AppDisablePolicy.selectInstalledShizukuPackage(
+                        Arrays.asList("moe.shizuku.manager", "moe.shizuku.privileged.api")));
+        assertEquals("moe.shizuku.privileged.api",
+                AppDisablePolicy.selectInstalledShizukuPackage(
+                        Collections.singletonList("moe.shizuku.privileged.api")));
+        assertEquals("moe.shizuku.manager",
+                AppDisablePolicy.selectInstalledShizukuPackage(
+                        Collections.singletonList("moe.shizuku.manager")));
+        assertNull(AppDisablePolicy.selectInstalledShizukuPackage(
+                Collections.singletonList("com.example.unrelated")));
+        assertNull(AppDisablePolicy.selectInstalledShizukuPackage(Collections.emptyList()));
+        assertNull(AppDisablePolicy.selectInstalledShizukuPackage(null));
+    }
 }

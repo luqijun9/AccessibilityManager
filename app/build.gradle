@@ -130,6 +130,7 @@ dependencies {
     implementation "com.google.android.material:material:1.11.0"
     implementation "dev.rikka.shizuku:api:13.1.0"
     implementation "dev.rikka.shizuku:provider:13.1.0"
+    implementation "org.lsposed.hiddenapibypass:hiddenapibypass:6.1"
     implementation "androidx.core:core:1.12.0"
     implementation 'com.belerweb:pinyin4j:2.5.1'
     compileOnly project(':hidden_api')

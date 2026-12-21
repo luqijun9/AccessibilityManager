@@ -6,6 +6,7 @@
 #   http://developer.android.com/guide/developing/tools/proguard.html
 
 -keep class rikka.shizuku.** { *; }
+-keep class org.lsposed.hiddenapibypass.** { *; }
 
 # Shizuku 前台监测依赖运行时 framework bootclasspath 提供的隐藏 Binder 接口
 -dontwarn android.app.IActivityTaskManager

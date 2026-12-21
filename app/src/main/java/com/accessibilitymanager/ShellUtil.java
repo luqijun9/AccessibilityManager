@@ -137,8 +137,12 @@ public class ShellUtil {
 
     private static String shizukuManagerVersion(android.content.Context ctx) {
         try {
+            String pkg = TaskStackMonitor.resolveShizukuPackage(ctx);
+            if (pkg == null) {
+                return "未安装";
+            }
             android.content.pm.PackageInfo pi = ctx.getPackageManager()
-                    .getPackageInfo("moe.shizuku.manager", 0);
+                    .getPackageInfo(pkg, 0);
             return "已安装(" + pi.versionName + ")";
         } catch (Throwable t) {
             return "未安装";

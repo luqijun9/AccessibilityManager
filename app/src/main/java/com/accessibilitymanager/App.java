@@ -3,6 +3,7 @@ package com.accessibilitymanager;
 import android.app.Activity;
 import android.app.Application;
 import android.content.ComponentCallbacks2;
+import android.content.Context;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.PowerManager;
@@ -10,6 +11,20 @@ import com.google.android.material.color.DynamicColors;
 import rikka.shizuku.Shizuku;
 
 public class App extends Application {
+    @Override
+    protected void attachBaseContext(Context base) {
+        super.attachBaseContext(base);
+        // 1. 场景：targetSdk=35 在 Android 9+（API 28+）会启用 ART 隐藏 API 限制，直接调用
+        //    android.app.IActivityTaskManager$Stub.asInterface 等系统隐藏接口将抛出 NoSuchMethodError，
+        //    导致 Shizuku 前台任务栈监听无法启动、“按应用关闭”整条链路失效。
+        // 2. 边界：在 attachBaseContext 阶段尽早完成主进程豁免；:hide_probe 为防无障碍检测自检子进程，
+        //    保持纯净不注入隐藏 API 豁免。
+        // 3. 兜底：TaskStackMonitor.start() 启动前也会再次幂等调用 ensureHiddenApiExemptions()。
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && !isHideProbeProcess()) {
+            TaskStackMonitor.ensureHiddenApiExemptions();
+        }
+    }
+
     @Override
     public void onCreate() {
         super.onCreate();

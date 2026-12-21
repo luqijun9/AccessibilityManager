@@ -117,6 +117,10 @@ public class WhitelistActivity extends AppCompatActivity {
                 ShellUtil.reset();
                 if (requestCode == SHIZUKU_PERM_REQ_CODE && grantResult == PackageManager.PERMISSION_GRANTED) {
                     Toast.makeText(this, "Shizuku 授权成功", Toast.LENGTH_SHORT).show();
+                    // 若用户此前已开启按应用关闭总开关，授权成功后立即通知守护服务启动/重连前台监听
+                    if (AppDisableRuleStore.isEnabled(sp)) {
+                        daemonService.notifyShizukuReconnected(this);
+                    }
                 }
                 refreshStatusUi();
                 if (mActiveEnableDialogRefresher != null) {
@@ -553,7 +557,7 @@ public class WhitelistActivity extends AppCompatActivity {
     }
 
     private void openShizukuApp() {
-        Intent launch = getPackageManager().getLaunchIntentForPackage("moe.shizuku.manager");
+        Intent launch = TaskStackMonitor.createLaunchShizukuIntent(this);
         if (launch != null) {
             startActivity(launch);
         } else {

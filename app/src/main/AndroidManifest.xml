@@ -20,7 +20,12 @@
         android:protectionLevel="signature" />
     <uses-permission android:name="com.accessibilitymanager.permission.SEND_MODULE_CMD" />
 
-    <uses-sdk tools:overrideLibrary="rikka.shizuku.provider,rikka.shizuku.api,rikka.shizuku.shared,rikka.shizuku.aidl,io.github.libxposed.service,io.github.libxposed.service.interfaces" />
+    <uses-sdk tools:overrideLibrary="rikka.shizuku.provider,rikka.shizuku.api,rikka.shizuku.shared,rikka.shizuku.aidl,org.lsposed.hiddenapibypass,io.github.libxposed.service,io.github.libxposed.service.interfaces" />
+
+    <queries>
+        <package android:name="moe.shizuku.privileged.api" />
+        <package android:name="moe.shizuku.manager" />
+    </queries>
 
     <application
         android:name=".App"

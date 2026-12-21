@@ -4,11 +4,14 @@ import android.app.ActivityManager;
 import android.app.IActivityTaskManager;
 import android.app.ITaskStackListener;
 import android.content.Context;
+import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.Parcel;
 import android.util.Log;
+
+import org.lsposed.hiddenapibypass.HiddenApiBypass;
 
 import java.util.List;
 
@@ -46,6 +49,7 @@ public final class TaskStackMonitor {
     private static final int GET_TASKS_UNAVAILABLE = -1;
 
     private static volatile TaskStackMonitor sInstance;
+    private static volatile boolean sHiddenApiExempted = false;
 
     public static synchronized TaskStackMonitor getInstance() {
         if (sInstance == null) {
@@ -98,16 +102,76 @@ public final class TaskStackMonitor {
         }
     }
 
-    /** 检查设备上是否已安装 Shizuku 管理器应用。 */
-    public static boolean isShizukuInstalled(Context context) {
-        if (context == null) {
-            return false;
+    /**
+     * 在 Android 9+（API 28+）上向 ART 注册隐藏 API 全局豁免前缀 {@code "L"}。
+     *
+     * <p>1. 解决的真实场景：本应用 {@code targetSdk=35}，在 Android 10~17 上直接调用
+     *    {@code IActivityTaskManager.Stub.asInterface}、{@code registerTaskStackListener}、
+     *    {@code getTasks} 或继承 {@code ITaskStackListener.Stub} 时，若未豁免非 SDK 接口限制，
+     *    ART 会拦截并抛出 {@code NoSuchMethodError}，导致 Shizuku 按应用关闭完全失效；
+     * 2. 前置假设与边界：仅在 API 28+ 执行，幂等调用；主进程在 {@link App#attachBaseContext}
+     *    最先触发，{@link #start} 前再做一次兜底确保生效；
+     * 3. 兜底策略：若极端 ROM 豁免失败则记告警不崩溃，由 {@link #start} 捕获异常并输出诊断日志。
+     */
+    public static void ensureHiddenApiExemptions() {
+        if (sHiddenApiExempted || Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+            return;
         }
         try {
-            context.getPackageManager().getPackageInfo("moe.shizuku.manager", 0);
-            return true;
+            boolean ok = HiddenApiBypass.addHiddenApiExemptions("L");
+            if (ok) {
+                sHiddenApiExempted = true;
+            } else {
+                Log.w(TAG, "HiddenApiBypass.addHiddenApiExemptions(\"L\") returned false");
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "HiddenApiBypass.addHiddenApiExemptions failed", t);
+        }
+    }
+
+    /**
+     * 解析设备上实际安装的 Shizuku 管理器包名（优先官方 {@code moe.shizuku.privileged.api}）。
+     *
+     * <p>1. 场景：解决此前写死 {@code moe.shizuku.manager} 导致已安装官方 Shizuku 却误报“未安装”的缺陷；
+     * 2. 边界：按 {@link AppDisablePolicy#SHIZUKU_MANAGER_PACKAGES} 顺序检查 {@code PackageManager}；
+     * 3. 兜底：未找到任何候选包名时返回 {@code null}。
+     */
+    public static String resolveShizukuPackage(Context context) {
+        if (context == null) {
+            return null;
+        }
+        PackageManager pm = context.getPackageManager();
+        if (pm == null) {
+            return null;
+        }
+        for (String pkg : AppDisablePolicy.SHIZUKU_MANAGER_PACKAGES) {
+            try {
+                pm.getPackageInfo(pkg, 0);
+                return pkg;
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+
+    /** 检查设备上是否已安装 Shizuku 管理器应用。 */
+    public static boolean isShizukuInstalled(Context context) {
+        return resolveShizukuPackage(context) != null;
+    }
+
+    /** 构建打开 Shizuku 管理器的启动 Intent；未安装或无启动入口时返回 {@code null}。 */
+    public static Intent createLaunchShizukuIntent(Context context) {
+        if (context == null) {
+            return null;
+        }
+        String pkg = resolveShizukuPackage(context);
+        if (pkg == null) {
+            return null;
+        }
+        try {
+            return context.getPackageManager().getLaunchIntentForPackage(pkg);
         } catch (Throwable ignored) {
-            return false;
+            return null;
         }
     }
 
@@ -156,6 +220,9 @@ public final class TaskStackMonitor {
             LogUtil.log(mContext, "[按应用关闭] Shizuku 未运行或未授权，前台监听未启动");
             return false;
         }
+
+        // 启动隐藏接口代理前兜底确保 ART 已豁免非 SDK 接口限制
+        ensureHiddenApiExemptions();
 
         try {
             IBinder rawBinder = SystemServiceHelper.getSystemService(ACTIVITY_TASK_SERVICE);
@@ -248,10 +315,24 @@ public final class TaskStackMonitor {
             return null;
         }
         ActivityManager.RunningTaskInfo top = tasks.get(0);
-        if (top == null || top.topActivity == null) {
+        return extractTaskPackageName(top);
+    }
+
+    /** 从 RunningTaskInfo 提取最可靠的前台包名（topActivity 为空时依次回退 baseActivity / baseIntent）。 */
+    private static String extractTaskPackageName(ActivityManager.RunningTaskInfo taskInfo) {
+        if (taskInfo == null) {
             return null;
         }
-        return top.topActivity.getPackageName();
+        if (taskInfo.topActivity != null) {
+            return taskInfo.topActivity.getPackageName();
+        }
+        if (taskInfo.baseActivity != null) {
+            return taskInfo.baseActivity.getPackageName();
+        }
+        if (taskInfo.baseIntent != null && taskInfo.baseIntent.getComponent() != null) {
+            return taskInfo.baseIntent.getComponent().getPackageName();
+        }
+        return null;
     }
 
     private void cleanupInternal(boolean tryUnregister) {
@@ -366,6 +447,11 @@ public final class TaskStackMonitor {
         public boolean onTransact(int code, Parcel data, Parcel reply, int flags) {
             try {
                 return super.onTransact(code, data, reply, flags);
+            } catch (AbstractMethodError ignored) {
+                // ITaskStackListener 在 Android 10~17 与各 OEM ROM 中包含数十个非核心回调，
+                // 编译时 Stub 仅实现本项目需要的 onTaskMovedToFront / onTaskStackChanged，
+                // 其余回调触发 AbstractMethodError 属于预期，静默消费避免日志刷屏。
+                return true;
             } catch (Throwable t) {
                 Log.w(TAG, "onTransact swallowed code=" + code + ": " + t.getClass().getSimpleName());
                 return true;
@@ -375,10 +461,11 @@ public final class TaskStackMonitor {
         @Override
         public void onTaskMovedToFront(ActivityManager.RunningTaskInfo taskInfo) {
             try {
-                if (taskInfo == null || taskInfo.topActivity == null) {
+                String pkg = extractTaskPackageName(taskInfo);
+                if (pkg == null || pkg.isEmpty()) {
                     return;
                 }
-                dispatchForeground(taskInfo.topActivity.getPackageName(), false);
+                dispatchForeground(pkg, false);
             } catch (Throwable t) {
                 Log.w(TAG, "onTaskMovedToFront(taskInfo) failed", t);
             }

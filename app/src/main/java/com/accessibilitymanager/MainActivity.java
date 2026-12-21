@@ -2036,7 +2036,7 @@ public class MainActivity extends Activity {
                 builder.setTitle("按应用关闭已暂停")
                         .setMessage("Shizuku 服务当前未运行，前台应用监测已自动暂停（如有被暂停的无障碍服务已安全恢复）。\n\n启动 Shizuku 后将自动恢复监测，无需重新配置。")
                         .setPositiveButton("打开 Shizuku", (d, w) -> {
-                            Intent launch = getPackageManager().getLaunchIntentForPackage("moe.shizuku.manager");
+                            Intent launch = TaskStackMonitor.createLaunchShizukuIntent(MainActivity.this);
                             if (launch != null) {
                                 startActivity(launch);
                             } else {
