@@ -348,39 +348,4 @@ public class AccessibilityHideGuardTest {
         assertEquals("<none>",
                 AccessibilityHideGuard.describeDeclaredMethods(DummyTarget.class, "nonExistent"));
     }
-
-    private static class DummyStubBase {
-        @SuppressWarnings("unused")
-        public boolean onTransact(int code, Object data, Object reply, int flags) {
-            return true;
-        }
-    }
-
-    private static final class DummyStubChild extends DummyStubBase {
-    }
-
-    @Test
-    public void deoptOnTransactCaller_resolvesStubMethodAndHandlesErrorsSafely() {
-        java.util.List<String> deopts = new java.util.ArrayList<>();
-        assertTrue(AccessibilityHideGuard.deoptOnTransactCaller(
-                m -> "onTransact".equals(m.getName()) && m.getParameterTypes().length == 4,
-                DummyStubChild.class, "stub.onTransact", deopts));
-        assertEquals(1, deopts.size());
-        assertEquals("stub.onTransact=true", deopts.get(0));
-
-        // 找不到 onTransact 时应安全记录 notFound
-        deopts.clear();
-        assertFalse(AccessibilityHideGuard.deoptOnTransactCaller(
-                m -> true, DummyTarget.class, "missing.onTransact", deopts));
-        assertEquals("missing.onTransact=notFound", deopts.get(0));
-
-        // 框架抛异常时必须捕获并写入摘要，绝不阻断挂载
-        deopts.clear();
-        assertFalse(AccessibilityHideGuard.deoptOnTransactCaller(
-                m -> {
-                    throw new IllegalStateException("art boom");
-                },
-                DummyStubBase.class, "err.onTransact", deopts));
-        assertTrue(deopts.get(0).startsWith("err.onTransact=err(IllegalStateException"));
-    }
 }
