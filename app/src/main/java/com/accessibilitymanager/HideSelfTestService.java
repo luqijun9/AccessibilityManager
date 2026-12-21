@@ -52,6 +52,10 @@ public class HideSelfTestService extends Service {
     public static final String RES_SECURE_ENABLED_INT = "secure_enabled_int";
     public static final String RES_SECURE_SERVICES_STR = "secure_services_str";
     public static final String RES_HOOKS = "hooks";
+    public static final String RES_DEOPT = "deopt";
+    public static final String RES_RAW_ADD_CLIENT = "raw_add_client";
+    public static final String RES_RAW_ENABLED_LIST = "raw_enabled_list";
+    public static final String RES_RAW_TRANSPORT = "raw_transport";
     public static final String RES_MOUNT_ISSUES = "mount_issues";
     public static final String RES_LAST_ERROR = "last_error";
     public static final String RES_SELF_TEST_STATE = "self_test_state";
@@ -187,6 +191,10 @@ public class HideSelfTestService extends Service {
 
     private static void copyServerDiagFields(Bundle src, Bundle dst) {
         dst.putString(RES_HOOKS, src.getString("hooks", ""));
+        dst.putString(RES_DEOPT, src.getString("deopt", ""));
+        dst.putLong(RES_RAW_ADD_CLIENT, src.getLong("raw_add_client", -1L));
+        dst.putLong(RES_RAW_ENABLED_LIST, src.getLong("raw_enabled_list", -1L));
+        dst.putLong(RES_RAW_TRANSPORT, src.getLong("raw_transport", -1L));
         dst.putString(RES_MOUNT_ISSUES, src.getString("mount_issues", ""));
         dst.putString(RES_LAST_ERROR, src.getString("last_error", ""));
         dst.putString(RES_SELF_TEST_STATE, src.getString("self_test_state", ""));

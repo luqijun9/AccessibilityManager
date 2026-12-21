@@ -88,8 +88,30 @@ final class AccessibilityHideGuard {
     private static final ThreadLocal<Boolean> sTransportReentryGuard = new ThreadLocal<>();
     private static final AtomicLong sQueries = new AtomicLong();
     private static final AtomicLong sHits = new AtomicLong();
+    /**
+     * 当前运行代 3 个防检测钩子的原始进入次数（在拦截器首行无条件递增）。
+     *
+     * <p>1. 解决场景：Android 17 实测发现同进程内 {@code initializeService} 正常触发但 3 个防检测钩子
+     *    {@code queries=0}；无条件计数可在不开启调试日志的情况下，一秒区分“ART 压根没进入钩子”与
+     *    “已进入钩子但在业务条件/缓存判断中被短路”。
+     * <p>2. 性能与边界：单次 {@code AtomicLong.incrementAndGet()} 约 5ns，零锁零分配；热重载清零以反映本代状态。
+     */
+    private static final AtomicLong sRawAddClientCalls = new AtomicLong();
+    private static final AtomicLong sRawEnabledListCalls = new AtomicLong();
+    private static final AtomicLong sRawTransportCalls = new AtomicLong();
     private static volatile String sLastHitSummary = "";
     private static volatile String sMountedSummary = "";
+    /**
+     * 挂载期对 {@code Binder Stub.onTransact} 调用方执行 {@code deoptimize} 的结果摘要。
+     *
+     * <p>1. 解决场景与 Android 17 / ART 行为：{@code IAccessibilityManager$Stub.onTransact} 与
+     *    {@code ContentProviderNative.onTransact} 均位于预编译 {@code boot-framework.oat} 镜像中，
+     *    Android 17（SDK 37）下可能因 AOT 内联或分发优化绕过被 Hook 的目标方法。
+     *    挂载成功后主动反优化调用方 {@code onTransact}，强制 ART 回到标准解释/可拦截路径。
+     * <p>2. 前置边界：仅反优化调用方 {@code onTransact}，绝不反优化已 Hook 的目标方法本身以免干扰 trampoline。
+     * <p>3. 兜底策略：若框架不支持或目标类找不到，捕获异常记录原因并继续，绝不影响主链路。
+     */
+    private static volatile String sDeoptSummary = "";
     /**
      * 挂载期异常与未匹配重载的诊断摘要（仅在开机/热重载挂载期写入一次，热路径零读取）。
      *
@@ -423,6 +445,10 @@ final class AccessibilityHideGuard {
     static Bundle buildSelfTestResultBundle(String pointHitsSummary) {
         Bundle b = new Bundle();
         b.putString("hooks", sMountedSummary.isEmpty() ? "未挂载" : sMountedSummary);
+        b.putString("deopt", sDeoptSummary);
+        b.putLong("raw_add_client", sRawAddClientCalls.get());
+        b.putLong("raw_enabled_list", sRawEnabledListCalls.get());
+        b.putLong("raw_transport", sRawTransportCalls.get());
         b.putString("mount_issues", sMountIssues);
         b.putString("last_error", sLastErrorSummary);
         b.putString("self_test_state", sLastSelfTestStopState);
@@ -640,23 +666,28 @@ final class AccessibilityHideGuard {
             Set<String> mountedHookIds) {
         sMountedSummary = "";
         sMountIssues = "";
+        sDeoptSummary = "";
         if (module == null || classLoader == null) {
             sMountIssues = module == null ? "module=null" : "classLoader=null";
             return;
         }
         List<String> mounted = new ArrayList<>();
         List<String> issues = new ArrayList<>();
-        installAmsHideHooks(module, classLoader, mountedHookIds, mounted, issues);
-        installTransportCallHooks(module, classLoader, mountedHookIds, mounted, issues);
+        List<String> deopts = new ArrayList<>();
+        installAmsHideHooks(module, classLoader, mountedHookIds, mounted, issues, deopts);
+        installTransportCallHooks(module, classLoader, mountedHookIds, mounted, issues, deopts);
         sMountedSummary = joinNames(mounted, ",");
         sMountIssues = joinNames(issues, "; ");
+        sDeoptSummary = joinNames(deopts, ",");
         EventLogBuffer.log("[防检测] 隐藏无障碍钩子挂载完成: "
                 + (sMountedSummary.isEmpty() ? "无" : sMountedSummary)
+                + (sDeoptSummary.isEmpty() ? "" : " | deopt={" + sDeoptSummary + "}")
                 + (sMountIssues.isEmpty() ? "" : " | issues=" + sMountIssues));
     }
 
     private static void installAmsHideHooks(XposedModule module, ClassLoader classLoader,
-            Set<String> mountedHookIds, List<String> mounted, List<String> issues) {
+            Set<String> mountedHookIds, List<String> mounted, List<String> issues,
+            List<String> deopts) {
         final Class<?> amsClass;
         try {
             amsClass = classLoader.loadClass(AMS_CLASS);
@@ -666,6 +697,7 @@ final class AccessibilityHideGuard {
             return;
         }
 
+        boolean amsMountedAny = false;
         // 1. addClient(IAccessibilityManagerClient, int userId) -> 返回 0L 表示无障碍关闭/无服务
         Method addClient = findAddClientMethod(amsClass);
         if (addClient != null) {
@@ -674,6 +706,7 @@ final class AccessibilityHideGuard {
                         .setId(HOOK_ID_ADD_CLIENT)
                         .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                         .intercept(chain -> {
+                            sRawAddClientCalls.incrementAndGet();
                             boolean perf = HookPerfStats.isEnabled();
                             long t0 = perf ? System.nanoTime() : 0L;
                             boolean selfTest = isCurrentCallerInSelfTest();
@@ -707,6 +740,7 @@ final class AccessibilityHideGuard {
                         });
                 mountedHookIds.add(HOOK_ID_ADD_CLIENT);
                 mounted.add("addClient");
+                amsMountedAny = true;
             } catch (Throwable t) {
                 issues.add("hookAddClient:" + formatShortThrowable(t));
                 EventLogBuffer.log("[防检测] 挂载 addClient 失败: " + t);
@@ -725,6 +759,7 @@ final class AccessibilityHideGuard {
                         .setId(HOOK_ID_ENABLED_LIST)
                         .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                         .intercept(chain -> {
+                            sRawEnabledListCalls.incrementAndGet();
                             boolean perf = HookPerfStats.isEnabled();
                             long t0 = perf ? System.nanoTime() : 0L;
                             boolean selfTest = isCurrentCallerInSelfTest();
@@ -758,6 +793,7 @@ final class AccessibilityHideGuard {
                         });
                 mountedHookIds.add(HOOK_ID_ENABLED_LIST);
                 mounted.add("getEnabledList");
+                amsMountedAny = true;
             } catch (Throwable t) {
                 issues.add("hookGetEnabledList:" + formatShortThrowable(t));
                 EventLogBuffer.log("[防检测] 挂载 getEnabledAccessibilityServiceList 失败: " + t);
@@ -767,10 +803,15 @@ final class AccessibilityHideGuard {
                     + describeDeclaredMethods(amsClass, "getEnabledAccessibilityServiceList") + ")");
             EventLogBuffer.log("[防检测] 未找到 getEnabledAccessibilityServiceList 匹配重载");
         }
+
+        if (amsMountedAny) {
+            deoptOnTransactCaller(module::deoptimize, amsClass.getSuperclass(), "amsStub.onTransact", deopts);
+        }
     }
 
     private static void installTransportCallHooks(XposedModule module, ClassLoader classLoader,
-            Set<String> mountedHookIds, List<String> mounted, List<String> issues) {
+            Set<String> mountedHookIds, List<String> mounted, List<String> issues,
+            List<String> deopts) {
         final Class<?> transportClass;
         try {
             transportClass = classLoader.loadClass(TRANSPORT_CLASS);
@@ -804,6 +845,7 @@ final class AccessibilityHideGuard {
                         .setId(hookId)
                         .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                         .intercept(chain -> {
+                            sRawTransportCalls.incrementAndGet();
                             // 关键防御：先执行原方法且不包进 try/catch。
                             // 系统 SettingsProvider.call 因权限不足抛出的 SecurityException 等异常
                             // 必须原样透传给调用方，绝不能误判为 Hook 失败，更严禁二次调用 chain.proceed()。
@@ -875,7 +917,66 @@ final class AccessibilityHideGuard {
         if (mountedTransportCount == 0) {
             issues.add("transportCallNotMounted(candidates="
                     + describeDeclaredMethods(transportClass, "call") + ")");
+        } else {
+            deoptOnTransactCaller(module::deoptimize, transportClass.getSuperclass(),
+                    "cpNative.onTransact", deopts);
         }
+    }
+
+    /**
+     * 对给定 Binder Stub 基类上的 {@code onTransact(int, Parcel, Parcel, int)} 执行反优化。
+     *
+     * <p>1. 解决的真实场景：Android 17（SDK 37）上 {@code IAccessibilityManager$Stub.onTransact} 与
+     *    {@code ContentProviderNative.onTransact} 位于 {@code boot-framework.oat}，可能因 AOT/内联优化
+     *    绕过目标方法 Hook；反优化调用方 {@code onTransact} 可强制走标准派发路径进入 Hook。
+     * <p>2. 前置边界：仅向上查找直接实现 {@code onTransact} 且停在 {@code android.os.Binder} 之前
+     *    （避免反优化全局 {@code Binder.onTransact} 影响无关 IPC）。
+     * <p>3. 兜底策略：未找到方法或框架抛出异常时仅写入诊断摘要，绝不阻断挂载流程。
+     */
+    static boolean deoptOnTransactCaller(
+            java.util.function.Predicate<Method> deoptimizer,
+            Class<?> startClass,
+            String label,
+            List<String> deopts) {
+        if (deoptimizer == null || startClass == null) {
+            if (deopts != null) {
+                deopts.add(label + "=skip(null)");
+            }
+            return false;
+        }
+        Method onTransact = findStubOnTransactMethod(startClass);
+        if (onTransact == null) {
+            if (deopts != null) {
+                deopts.add(label + "=notFound");
+            }
+            return false;
+        }
+        try {
+            boolean ok = deoptimizer.test(onTransact);
+            if (deopts != null) {
+                deopts.add(label + "=" + ok);
+            }
+            return ok;
+        } catch (Throwable t) {
+            if (deopts != null) {
+                deopts.add(label + "=err(" + formatShortThrowable(t) + ")");
+            }
+            EventLogBuffer.log("[防检测] 反优化 " + label + " 失败: " + t);
+            return false;
+        }
+    }
+
+    static Method findStubOnTransactMethod(Class<?> startClass) {
+        Class<?> cur = startClass;
+        while (cur != null && cur != Object.class && !"android.os.Binder".equals(cur.getName())) {
+            for (Method m : cur.getDeclaredMethods()) {
+                if ("onTransact".equals(m.getName()) && m.getParameterTypes().length == 4) {
+                    return m;
+                }
+            }
+            cur = cur.getSuperclass();
+        }
+        return null;
     }
 
     /**
@@ -1149,7 +1250,13 @@ final class AccessibilityHideGuard {
                 .append(" blockedCount=").append(count)
                 .append(" queries=").append(sQueries.get())
                 .append(" hits=").append(sHits.get())
+                .append(" raw=(").append(sRawAddClientCalls.get())
+                .append(',').append(sRawEnabledListCalls.get())
+                .append(',').append(sRawTransportCalls.get()).append(')')
                 .append(" hooks=").append(sMountedSummary.isEmpty() ? "未挂载" : sMountedSummary);
+        if (!sDeoptSummary.isEmpty()) {
+            sb.append(" deopt={").append(sDeoptSummary).append('}');
+        }
         if (!sLastHitSummary.isEmpty()) {
             sb.append(" lastHit=").append(sLastHitSummary);
         }
@@ -1202,7 +1309,11 @@ final class AccessibilityHideGuard {
         sLastSelfTestTraceSummary = "";
         sMountedSummary = "";
         sMountIssues = "";
+        sDeoptSummary = "";
         sLastErrorSummary = "";
+        sRawAddClientCalls.set(0L);
+        sRawEnabledListCalls.set(0L);
+        sRawTransportCalls.set(0L);
         sPackageManager = null;
         sGetPackagesForUidMethod = null;
         sPackageManagerChecked = false;

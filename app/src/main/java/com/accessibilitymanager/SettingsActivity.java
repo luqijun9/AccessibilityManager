@@ -1586,6 +1586,10 @@ public class SettingsActivity extends AppCompatActivity {
         int secureInt = data.getInt(HideSelfTestService.RES_SECURE_ENABLED_INT, -1);
         String secureStr = data.getString(HideSelfTestService.RES_SECURE_SERVICES_STR, "");
         String hooks = data.getString(HideSelfTestService.RES_HOOKS, "未挂载");
+        String deopt = data.getString(HideSelfTestService.RES_DEOPT, "");
+        long rawAddClient = data.getLong(HideSelfTestService.RES_RAW_ADD_CLIENT, -1L);
+        long rawEnabledList = data.getLong(HideSelfTestService.RES_RAW_ENABLED_LIST, -1L);
+        long rawTransport = data.getLong(HideSelfTestService.RES_RAW_TRANSPORT, -1L);
         String mountIssues = data.getString(HideSelfTestService.RES_MOUNT_ISSUES, "");
         String lastError = data.getString(HideSelfTestService.RES_LAST_ERROR, "");
         String selfTestState = data.getString(HideSelfTestService.RES_SELF_TEST_STATE, "");
@@ -1696,6 +1700,15 @@ public class SettingsActivity extends AppCompatActivity {
         diagReport.append("secureServices=").append((secureStr == null || secureStr.isEmpty()) ? "<empty>" : secureStr)
                 .append(" (GET_secure_list=").append(hitSecureList).append(")\n");
         diagReport.append("hooks=").append(hooks).append('\n');
+        if (!deopt.isEmpty()) {
+            diagReport.append("deopt=").append(deopt).append('\n');
+        }
+        if (rawAddClient >= 0L || rawEnabledList >= 0L || rawTransport >= 0L) {
+            diagReport.append("rawCalls: addClient=").append(rawAddClient)
+                    .append(", getEnabledList=").append(rawEnabledList)
+                    .append(", transportCall=").append(rawTransport)
+                    .append('\n');
+        }
         if (!mountIssues.isEmpty()) {
             diagReport.append("mountIssues=").append(mountIssues).append('\n');
         }
