@@ -51,8 +51,8 @@ android {
         applicationId "com.accessibilitymanager.pro"
         minSdk 21
         targetSdk 35
-        versionCode 59
-        versionName "18.7.6"
+        versionCode 60
+        versionName "18.7.6.1"
 
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         resConfigs "zh"
