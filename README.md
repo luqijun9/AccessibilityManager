@@ -8,6 +8,7 @@
 [![总下载量](https://img.shields.io/github/downloads/luqijun9/AccessibilityManager/total)](https://github.com/luqijun9/AccessibilityManager/releases)
 ![Android](https://img.shields.io/badge/Android-5.0%2B-3DDC84?logo=android&logoColor=white)
 ![LSPosed](https://img.shields.io/badge/LSPosed-API%20102-6E4AFF)
+[![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
 </div>
 
@@ -142,6 +143,10 @@ adb shell "pm grant com.accessibilitymanager.pro android.permission.WRITE_SECURE
 - [GKD](https://github.com/gkd-kit/gkd) —— Shizuku 前台监听与多 ROM 兼容思路参考
 - [Shizuku](https://github.com/RikkaApps/Shizuku) —— 免 Root 权限方案
 - [LibXposed](https://github.com/LibXposed) —— Modern Xposed API
+
+## 开源协议
+
+本项目基于 [Apache License 2.0](LICENSE) 开源。
 
 ## 免责声明
 
