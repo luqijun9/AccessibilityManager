@@ -1485,6 +1485,113 @@ public class AutoRepairEntryTest {
         assertEquals(0L, HookPerfStats.TRANSPORT_CALL.getTotalNs());
     }
 
+    @Test
+    public void normalizeEnabledServicesRead_distinguishesMissingSettingFromRealReadFailure() {
+        // HyperOS 3 等 ROM 删除 enabled_accessibility_services 键时正常返回 null 且无异常，应等价空列表 ""
+        assertEquals("", RepairPolicy.normalizeEnabledServicesRead(true, null, false));
+        assertEquals("", RepairPolicy.normalizeEnabledServicesRead(true, "", false));
+        assertEquals("com.omarea.vtools/com.omarea.vtools.AccessibilitySceneMode",
+                RepairPolicy.normalizeEnabledServicesRead(
+                        true,
+                        "com.omarea.vtools/com.omarea.vtools.AccessibilitySceneMode",
+                        false));
+
+        // 系统上下文未就绪或查询抛异常属于真实不可读，必须返回 null 禁止降级为空串
+        assertNull(RepairPolicy.normalizeEnabledServicesRead(false, null, false));
+        assertNull(RepairPolicy.normalizeEnabledServicesRead(false, "com.a/.S", false));
+        assertNull(RepairPolicy.normalizeEnabledServicesRead(true, null, true));
+        assertNull(RepairPolicy.normalizeEnabledServicesRead(true, "com.a/.S", true));
+    }
+
+    @Test
+    public void formatEnabledReadFailureReason_describesErrorAndUnavailableContext() {
+        RuntimeException err = new RuntimeException("provider died");
+        assertTrue(RepairPolicy.formatEnabledReadFailureReason(true, err)
+                .contains("启用列表读取异常"));
+        assertTrue(RepairPolicy.formatEnabledReadFailureReason(true, err)
+                .contains("provider died"));
+        assertEquals("系统上下文未就绪",
+                RepairPolicy.formatEnabledReadFailureReason(false, null));
+        assertEquals("启用列表读取失败",
+                RepairPolicy.formatEnabledReadFailureReason(true, null));
+    }
+
+    @Test
+    public void missingEnabledSetting_hyperOsSingleServiceRemoved_triggersRestoreAndWritesBack() {
+        ComponentKey scene = ComponentKey.parse(
+                "com.omarea.vtools/com.omarea.vtools.AccessibilitySceneMode");
+        assertNotNull(scene);
+
+        // 模拟 HyperOS 3 杀掉唯一服务并删除 enabled_accessibility_services（无异常返回 null）
+        String normalized = RepairPolicy.normalizeEnabledServicesRead(true, null, false);
+        assertEquals("", normalized);
+        boolean enabledReadFailed = normalized == null;
+        assertFalse(enabledReadFailed);
+
+        ServiceRepairStateMachine machine = new ServiceRepairStateMachine();
+        ServiceRepairStateMachine.Snapshot boundSnap = new ServiceRepairStateMachine.Snapshot();
+        boundSnap.now = 10_000L;
+        boundSnap.managed = true;
+        boundSnap.moduleEnabled = true;
+        boundSnap.inEnabledList = true;
+        boundSnap.bound = true;
+        boundSnap.bindCheckAvailable = true;
+        assertEquals(ServiceRepairStateMachine.State.BOUND,
+                machine.handle(ServiceRepairStateMachine.Event.initialized(true), boundSnap)
+                        .getTo());
+
+        ServiceRepairStateMachine.Snapshot removedSnap = new ServiceRepairStateMachine.Snapshot();
+        removedSnap.now = 12_000L;
+        removedSnap.managed = true;
+        removedSnap.moduleEnabled = true;
+        removedSnap.inEnabledList = EnabledListDelta.contains(normalized, scene);
+        removedSnap.bound = false;
+        removedSnap.bindCheckAvailable = !enabledReadFailed;
+        ServiceRepairStateMachine.Transition tr = machine.handle(
+                ServiceRepairStateMachine.Event.enabledListChanged(), removedSnap);
+        assertEquals(ServiceRepairStateMachine.State.RESTORING, tr.getTo());
+        assertTrue(tr.hasEffect(ServiceRepairStateMachine.ActionType.REQUEST_RESTORE));
+
+        // SettingsWriter 面对“设置项不存在（null 无异常）”时可正常补回，面对真实异常时拒绝写入
+        final String[] db = new String[]{null};
+        final boolean[] simulateError = new boolean[]{false};
+        SettingsWriter writer = new SettingsWriter(new SettingsWriter.Store() {
+            @Override
+            public String read() {
+                if (simulateError[0]) {
+                    throw new IllegalStateException("settings provider crashed");
+                }
+                return RepairPolicy.normalizeEnabledServicesRead(true, db[0], false);
+            }
+
+            @Override
+            public boolean write(String value) {
+                db[0] = value;
+                return true;
+            }
+        });
+
+        SettingsWriter.WriteResult ok = writer.applyDelta(
+                Collections.singletonList(scene), Collections.<ComponentKey>emptyList());
+        assertTrue(ok.isWritten());
+        assertEquals(scene.flatten(), db[0]);
+
+        simulateError[0] = true;
+        SettingsWriter.WriteResult fail = writer.applyDelta(
+                Collections.<ComponentKey>emptyList(), Collections.singletonList(scene));
+        assertEquals(SettingsWriter.Status.READ_FAILED, fail.getStatus());
+        assertEquals(scene.flatten(), db[0]);
+
+        // 回归验证：ModuleConfigStore 在 sContext == null 时绝不可伪装成空列表
+        assertNull(ModuleConfigStore.readEnabled());
+        assertEquals("系统上下文未就绪", ModuleConfigStore.enabledReadSkipReason());
+        assertEquals(SettingsWriter.Status.READ_FAILED,
+                ModuleConfigStore.settingsWriter()
+                        .applyDelta(Collections.singletonList(scene),
+                                Collections.<ComponentKey>emptyList())
+                        .getStatus());
+    }
+
     private static final class FakeHookHandle implements XposedInterface.HookHandle {
         private final String id;
         private final boolean throwOnUnhook;

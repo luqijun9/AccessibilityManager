@@ -1217,5 +1217,52 @@ public final class RepairPolicy {
         }
         return !running.equals(installed);
     }
+
+    /**
+     * 规范化 {@code Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES} 的读取结果，
+     * 严格区分“真实读取失败”与“设置项不存在（等价于空列表）”。
+     *
+     * <p>1. 解决的真实场景与 OEM 行为：
+     *    小米 HyperOS 3（Android 15）等 ROM 在最后一个已启用的无障碍服务崩溃或被关闭时，
+     *    会直接删除 {@code enabled_accessibility_services} 设置项并将 {@code accessibility_enabled}
+     *    置 0；此时 {@code Settings.Secure.getString} 正常返回 {@code null} 且不抛异常。
+     *    若将此 {@code null} 直接当作“读取失败”，会导致 {@code onEnabledListChanged}、
+     *    {@code syncMachines}、状态快照、{@code flushPendingRestores} 与一键暂停全线跳过，
+     *    单服务场景下锁定服务被系统杀掉后无法自动补回。
+     * <p>2. 前置假设与判断边界：
+     *    - {@code contextAvailable == false}（系统上下文尚未就绪）或 {@code readFailed == true}
+     *      （{@code ContentResolver} 读取抛出异常）：属于真实不可读，必须返回 {@code null}，
+     *      绝不降级为空串，防止 {@code SettingsProvider} 异常时把现有服务误清空。
+     *    - {@code contextAvailable == true && !readFailed && rawValue == null}：代表查询正常完成且
+     *      该键在数据库中不存在，规范化返回空字符串 {@code ""}，与 {@link SettingsWriter} 契约一致。
+     *    - 其余情况原样返回 {@code rawValue}。
+     * <p>3. 兜底补偿策略：
+     *    当本方法返回 {@code null} 时，{@link SettingsWriter} 拒绝写入（{@code READ_FAILED}），
+     *    {@link PackageRepairCoordinator} 跳过本次写入并保留延迟重试（如 {@code flushPendingRestores}
+     *    重试队列与 {@code repair_read_failed} 3 秒延迟同步），待系统恢复可读后自动补偿。
+     */
+    static String normalizeEnabledServicesRead(boolean contextAvailable,
+            String rawValue, boolean readFailed) {
+        if (!contextAvailable || readFailed) {
+            return null;
+        }
+        return rawValue == null ? "" : rawValue;
+    }
+
+    /**
+     * 格式化 {@code ENABLED_ACCESSIBILITY_SERVICES} 读取失败时的可读日志原因。
+     *
+     * <p>仅在 {@link #normalizeEnabledServicesRead} 返回 {@code null} 时调用，
+     * 清晰区分“查询抛出异常”与“系统上下文尚未就绪”，便于排障时一眼识别失败根因。
+     */
+    static String formatEnabledReadFailureReason(boolean contextAvailable, Throwable readError) {
+        if (readError != null) {
+            return "启用列表读取异常: " + readError;
+        }
+        if (!contextAvailable) {
+            return "系统上下文未就绪";
+        }
+        return "启用列表读取失败";
+    }
 }
 

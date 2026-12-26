@@ -513,7 +513,10 @@ final class ModuleConfigStore {
                             throw new IllegalStateException("enabled read failed",
                                     sLastEnabledReadError);
                         }
-                        return "";
+                        // readEnabled() 在“设置项不存在”时已统一规范化为 ""；
+                        // 若此处仍为 null（例如 sContext == null），属于真实不可读，
+                        // 必须透传 null 给 SettingsWriter 触发 READ_FAILED，严禁误当作空列表写回。
+                        return null;
                     }
                     return value;
                 }
@@ -527,28 +530,43 @@ final class ModuleConfigStore {
         return sSettingsWriter;
     }
 
-    /** 读取启用列表：返回 null 时原因见 sLastEnabledReadError，避免把“设置项不存在”误判成读取失败。 */
+    /**
+     * 读取 {@code ENABLED_ACCESSIBILITY_SERVICES} 并规范化结果。
+     *
+     * <p>1. 解决的真实场景与 OEM 行为：
+     *    小米 HyperOS 3（Android 15）等 ROM 在最后一个无障碍服务关闭/崩溃后，会直接删除
+     *    {@code enabled_accessibility_services} 键（{@code Settings.Secure.getString} 正常返回
+     *    {@code null} 且无异常）。若此处原样返回 {@code null}，{@link PackageRepairCoordinator}
+     *    会把“列表为空”误判为“读取失败”而跳过自动补回与状态机迁移。
+     * <p>2. 前置假设与判断边界：
+     *    - {@code sContext == null} 或 {@code getString} 抛异常：真实读取失败，返回 {@code null}
+     *      （异常记录于 {@code sLastEnabledReadError}）；
+     *    - {@code sContext != null} 且查询正常返回 {@code null}：设置项不存在，由
+     *      {@link RepairPolicy#normalizeEnabledServicesRead} 规范化为空串 {@code ""}。
+     * <p>3. 兜底补偿策略：
+     *    真实失败返回 {@code null} 时，调用方均拒绝清空/覆盖列表，并由补回重试队列或延迟同步在恢复可读后补偿。
+     */
     static String readEnabled() {
         Context context = sContext;
         if (context == null) {
             sLastEnabledReadError = null;
-            return null;
+            return RepairPolicy.normalizeEnabledServicesRead(false, null, false);
         }
         try {
             sLastEnabledReadError = null;
-            return Settings.Secure.getString(context.getContentResolver(),
+            String raw = Settings.Secure.getString(context.getContentResolver(),
                     AutoRepairEntry.SETTING_ENABLED);
+            return RepairPolicy.normalizeEnabledServicesRead(true, raw, false);
         } catch (Throwable t) {
             sLastEnabledReadError = t;
             EventLogBuffer.log("read enabled failed: " + t);
-            return null;
+            return RepairPolicy.normalizeEnabledServicesRead(true, null, true);
         }
     }
 
     static String enabledReadSkipReason() {
-        return sLastEnabledReadError != null
-                ? "启用列表读取异常: " + sLastEnabledReadError
-                : "启用列表设置项不存在";
+        return RepairPolicy.formatEnabledReadFailureReason(
+                sContext != null, sLastEnabledReadError);
     }
 
     static boolean writeEnabled(String value) {
@@ -1205,6 +1223,7 @@ final class ModuleConfigStore {
         sPowerPauseReason = RepairPolicy.POWER_PAUSE_NONE;
         sColorOsSuperPowerSupported = null;
         sSettingsWriter = null;
+        sLastEnabledReadError = null;
     }
 
     static void resetForTesting() {
