@@ -581,9 +581,17 @@ final class EventLogBuffer {
             sb.append("\n--- AMS mBoundServices 实时明细 ---\n");
             sb.append(AmsInspector.dumpBoundServicesDetail());
 
+            String installedSection = "\n--- AMS mInstalledServices 实时明细 ---\n"
+                    + AmsInspector.dumpInstalledServicesDetail();
+
             String header = sb.toString();
-            StringBuilder fullSb = new StringBuilder(header);
-            String secureDump = header;
+            StringBuilder fullSb = new StringBuilder(header).append(installedSection);
+            // KEY_DUMP 兜底通道受 Settings.Secure 20KB 上限约束：仅在不会挤压核心轨迹预算（预留 4KB）
+            // 时才附带 mInstalledServices，完整明细始终通过 Binder ResultReceiver 全量回传。
+            String secureBase = (header.length() + installedSection.length() <= SECURE_MAX_CHARS - 4096)
+                    ? (header + installedSection)
+                    : header;
+            String secureDump = secureBase;
             synchronized (sEventLock) {
                 if (!sRawTraceLines.isEmpty()) {
                     String traceHeader = "\n--- 模块底层原始轨迹 (最近 "
@@ -592,11 +600,11 @@ final class EventLogBuffer {
                     for (String traceLine : sRawTraceLines) {
                         fullSb.append(traceLine).append('\n');
                     }
-                    int remainingBudget = SECURE_MAX_CHARS - header.length() - traceHeader.length() - 16;
+                    int remainingBudget = SECURE_MAX_CHARS - secureBase.length() - traceHeader.length() - 16;
                     if (remainingBudget > 128) {
                         String tailTrace = buildTailWithinCharLimit(sRawTraceLines, remainingBudget);
                         if (!tailTrace.isEmpty()) {
-                            secureDump = header + traceHeader + tailTrace;
+                            secureDump = secureBase + traceHeader + tailTrace;
                         }
                     }
                 }

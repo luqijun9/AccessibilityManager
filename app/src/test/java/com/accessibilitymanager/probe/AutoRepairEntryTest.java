@@ -1592,6 +1592,45 @@ public class AutoRepairEntryTest {
                         .getStatus());
     }
 
+    @Test
+    public void dumpInstalledServicesForEntries_listsInstalledServicesAndHandlesMissingField() {
+        class FakeInstalledInfo {
+            final String id;
+            final boolean crashed;
+
+            FakeInstalledInfo(String id, boolean crashed) {
+                this.id = id;
+                this.crashed = crashed;
+            }
+
+            @SuppressWarnings("unused")
+            public String getId() {
+                return id;
+            }
+        }
+        class FakeUserState {
+            final int mUserId = 0;
+            final List<Object> mInstalledServices = Arrays.<Object>asList(
+                    new FakeInstalledInfo("com.omarea.vtools/.AccessibilitySceneMode", false),
+                    new FakeInstalledInfo("com.lele.llpower/.service.KeepAliveAccessibilityService", true));
+        }
+        class FakeUnreadableUserState {
+            final int mUserId = 999;
+        }
+
+        AmsInspector.UserStateEntry entry0 = new AmsInspector.UserStateEntry(
+                new FakeUserState(), new Object(), null);
+        AmsInspector.UserStateEntry entry1 = new AmsInspector.UserStateEntry(
+                new FakeUnreadableUserState(), null, null);
+
+        String dump = AmsInspector.dumpInstalledServicesForEntries(Arrays.asList(entry0, entry1));
+
+        assertTrue(dump.contains("[UserState #0 userId=0 installedCount=2]"));
+        assertTrue(dump.contains("- com.omarea.vtools/.AccessibilitySceneMode"));
+        assertTrue(dump.contains("- com.lele.llpower/.service.KeepAliveAccessibilityService [crashed]"));
+        assertTrue(dump.contains("[UserState #1 userId=999 mInstalledServices 不可读]"));
+    }
+
     private static final class FakeHookHandle implements XposedInterface.HookHandle {
         private final String id;
         private final boolean throwOnUnhook;

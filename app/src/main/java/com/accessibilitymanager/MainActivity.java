@@ -664,21 +664,8 @@ public class MainActivity extends Activity {
         for (AccessibilityServiceInfo info : l) {
             if (userOnly && !isUserApp(info)) continue;
             tmp.add(info);
-            // 预加载应用信息到缓存
-            String sid = normalizeServiceId(info.getId());
-            if (!mServiceCache.containsKey(sid)) {
-                String[] parts = Pattern.compile("/").split(sid);
-                if (parts.length >= 2) {
-                    try {
-                        CharSequence pkgLabel = pm.getApplicationLabel(pm.getApplicationInfo(parts[0], PackageManager.GET_META_DATA));
-                        String packagelabel = pkgLabel != null ? pkgLabel.toString() : parts[0];
-                        String svcLabel = pm.getServiceInfo(new ComponentName(parts[0], parts[1]), PackageManager.MATCH_DEFAULT_ONLY).loadLabel(pm).toString();
-                        String desc = info.loadDescription(pm);
-                        mServiceCache.put(sid, new ServiceCache(packagelabel, svcLabel, desc));
-                    } catch (Exception ignored) {
-                    }
-                }
-            }
+            // 预加载应用信息到缓存（优先复用 AccessibilityServiceInfo.getResolveInfo()，避免重复 IPC 及标签丢失）
+            getOrResolveServiceCache(info);
         }
         final String currentSetting = Settings.Secure.getString(getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
 
@@ -737,7 +724,95 @@ public class MainActivity extends Activity {
         }
     }
 
+    /**
+     * 统一解析并缓存无障碍服务的应用名、服务显示名与描述。
+     *
+     * <p>1. 解决场景：此前分散在 Sort / onBindViewHolder / 收藏弹窗 / 搜索四处各自调用
+     *    {@code pm.getServiceInfo(..., MATCH_DEFAULT_ONLY)}，遇到冻结/直启服务或短类名时会抛出
+     *    {@code NameNotFoundException}，导致缓存缺失、排序错位、搜索漏匹配，甚至在渲染阶段因
+     *    {@code Packagelabel == null} 触发空指针崩溃。
+     * <p>2. 优先级与兜底：优先复用 AMS 下发的 {@code AccessibilityServiceInfo.getResolveInfo()}，
+     *    缺失时再以兼容标志（含禁用与直启组件）回查 {@code PackageManager}，最终保证非空兜底到包名。
+     */
+    private ServiceCache getOrResolveServiceCache(AccessibilityServiceInfo info) {
+        String sid = normalizeServiceId(info.getId());
+        ServiceCache cached = mServiceCache.get(sid);
+        if (cached != null) {
+            return cached;
+        }
+        ComponentName cn = ComponentName.unflattenFromString(sid);
+        String pkg = cn != null ? cn.getPackageName() : ServiceListDiagnostics.extractPackageName(sid);
+        String cls = cn != null ? cn.getClassName() : ServiceListDiagnostics.extractClassName(sid);
+
+        android.content.pm.ResolveInfo ri = null;
+        try {
+            ri = info.getResolveInfo();
+        } catch (Throwable ignored) {
+        }
+        android.content.pm.ServiceInfo si = ri != null ? ri.serviceInfo : null;
+        ApplicationInfo ai = si != null ? si.applicationInfo : null;
+
+        if (ai == null && pkg != null && !pkg.isEmpty()) {
+            try {
+                ai = pm.getApplicationInfo(pkg, PackageManager.GET_META_DATA);
+            } catch (Throwable ignored) {
+            }
+        }
+        String packageLabel = null;
+        if (ai != null) {
+            try {
+                CharSequence cs = pm.getApplicationLabel(ai);
+                if (cs != null && cs.length() > 0) {
+                    packageLabel = cs.toString();
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (packageLabel == null || packageLabel.isEmpty()) {
+            packageLabel = (pkg != null && !pkg.isEmpty()) ? pkg : sid;
+        }
+
+        if (si == null && cn != null) {
+            try {
+                si = pm.getServiceInfo(cn, ServiceListDiagnostics.getServiceInfoCompatFlags());
+            } catch (Throwable ignored) {
+            }
+        }
+        String serviceLabel = null;
+        if (si != null) {
+            try {
+                CharSequence cs = si.loadLabel(pm);
+                if (cs != null && cs.length() > 0) {
+                    serviceLabel = cs.toString();
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (serviceLabel == null || serviceLabel.isEmpty()) {
+            serviceLabel = packageLabel;
+        }
+
+        String desc = null;
+        try {
+            desc = info.loadDescription(pm);
+        } catch (Throwable ignored) {
+        }
+
+        ServiceCache resolved = new ServiceCache(packageLabel, serviceLabel, desc);
+        if (sid != null && !sid.isEmpty()) {
+            mServiceCache.put(sid, resolved);
+        }
+        return resolved;
+    }
+
     private boolean isUserApp(AccessibilityServiceInfo info) {
+        try {
+            android.content.pm.ResolveInfo ri = info.getResolveInfo();
+            if (ri != null && ri.serviceInfo != null && ri.serviceInfo.applicationInfo != null) {
+                return (ri.serviceInfo.applicationInfo.flags & ApplicationInfo.FLAG_SYSTEM) == 0;
+            }
+        } catch (Throwable ignored) {
+        }
         try {
             String[] parts = Pattern.compile("/").split(info.getId());
             if (parts.length < 1) return true;
@@ -823,6 +898,7 @@ public class MainActivity extends Activity {
                 Context.ACCESSIBILITY_SERVICE)).getInstalledAccessibilityServiceList();
         l = new ArrayList<>(fresh == null ? Collections.<AccessibilityServiceInfo>emptyList() : fresh);
         appendFrozenLockedServices(l);
+        mServiceCache.clear();
         top = sp.getString("top", "");
         Sort();
     }
@@ -1096,24 +1172,10 @@ public class MainActivity extends Activity {
         for (int i = 0; i < tmp.size(); i++) {
             AccessibilityServiceInfo info = tmp.get(i);
             String rawName = normalizeServiceId(info.getId());
-            String[] parts = rawName.split("/");
-            String label;
-            try {
-                String packageName = parts[0];
-                String serviceName = parts.length > 1 ? parts[1] : "";
-                String appLabel = String.valueOf(pm.getApplicationLabel(pm.getApplicationInfo(packageName, 0)));
-                if (!serviceName.isEmpty()) {
-                    android.content.pm.ServiceInfo si = pm.getServiceInfo(
-                            new ComponentName(packageName, serviceName),
-                            PackageManager.MATCH_DEFAULT_ONLY);
-                    String svcLabel = si.loadLabel(pm).toString();
-                    label = appLabel.equals(svcLabel) ? appLabel : appLabel + "/" + svcLabel;
-                } else {
-                    label = appLabel;
-                }
-            } catch (Exception e) {
-                label = parts.length > 1 ? parts[1] : parts[0];
-            }
+            ServiceCache cache = getOrResolveServiceCache(info);
+            String appLabel = cache.packageLabel;
+            String svcLabel = cache.serviceLabel;
+            String label = appLabel.equals(svcLabel) ? appLabel : appLabel + "/" + svcLabel;
             allItems.add(new FavItem(rawName, label, isServiceFavorite(rawName)));
         }
 
@@ -2352,46 +2414,12 @@ public class MainActivity extends Activity {
         }
 
         mFilteredList = new ArrayList<>();
-        String lowerQuery = query.toLowerCase();
-
         for (AccessibilityServiceInfo info : source) {
-            String rawName = info.getId();
-            String[] parts = rawName.split("/");
-            if (parts.length < 1) continue;
-
-            String packageName = parts[0];
-            String serviceName = parts.length > 1 ? parts[1] : "";
-
-            //匹配包名
-            if (packageName != null && packageName.toLowerCase().contains(lowerQuery)) {
+            ServiceCache cache = getOrResolveServiceCache(info);
+            if (ServiceListDiagnostics.matchesSearchQuery(
+                    query, info.getId(), cache.packageLabel, cache.serviceLabel)) {
                 mFilteredList.add(info);
-                continue;
             }
-            //匹配服务名
-            if (serviceName.toLowerCase().contains(lowerQuery)) {
-                mFilteredList.add(info);
-                continue;
-            }
-            //匹配应用名
-            try {
-                ApplicationInfo appInfo = pm.getApplicationInfo(packageName, 0);
-                String appLabel = pm.getApplicationLabel(appInfo).toString();
-                if (appLabel.toLowerCase().contains(lowerQuery)) {
-                    mFilteredList.add(info);
-                    continue;
-                }
-            } catch (Exception ignored) {}
-
-            //匹配服务显示名称
-            try {
-                android.content.pm.ServiceInfo si = pm.getServiceInfo(
-                        new ComponentName(packageName, serviceName),
-                        PackageManager.MATCH_DEFAULT_ONLY);
-                String svcLabel = si.loadLabel(pm).toString();
-                if (svcLabel.toLowerCase().contains(lowerQuery)) {
-                    mFilteredList.add(info);
-                }
-            } catch (Exception ignored) {}
         }
 
         updateAdapter(mFilteredList);
@@ -2577,21 +2605,10 @@ public class MainActivity extends Activity {
             ComponentName serviceComponent = ComponentName.unflattenFromString(serviceName);
             String[] packageName = Pattern.compile("/").split(serviceName);
             Drawable icon = mIconCache.get(packageName[0]);
-            String Packagelabel = null;
-            String ServiceLabel = null;
-            String Description = null;
-            ServiceCache cache = mServiceCache.get(serviceName);
-            if (cache != null) {
-                Packagelabel = cache.packageLabel;
-                ServiceLabel = cache.serviceLabel;
-                Description = cache.description;
-            } else {
-                try {
-                    Packagelabel = String.valueOf(pm.getApplicationLabel(pm.getApplicationInfo(packageName[0], PackageManager.GET_META_DATA)));
-                    ServiceLabel = pm.getServiceInfo(new ComponentName(packageName[0], packageName[1]), PackageManager.MATCH_DEFAULT_ONLY).loadLabel(pm).toString();
-                    Description = info.loadDescription(pm);
-                } catch (PackageManager.NameNotFoundException ignored) {}
-            }
+            ServiceCache cache = getOrResolveServiceCache(info);
+            String Packagelabel = cache.packageLabel;
+            String ServiceLabel = cache.serviceLabel;
+            String Description = cache.description;
             if (icon == null) {
                 try {
                     icon = pm.getApplicationIcon(packageName[0]);
@@ -2599,7 +2616,6 @@ public class MainActivity extends Activity {
                 } catch (PackageManager.NameNotFoundException ignored) {}
             }
             if (ServiceLabel == null) ServiceLabel = Packagelabel;
-            final String finalPackageLabel = Packagelabel;
             holder.imageView.setImageDrawable(icon);
             holder.textb.setText(Packagelabel.equals(ServiceLabel) ? ServiceLabel : String.format("%s/%s", Packagelabel, ServiceLabel));
             holder.texta.setText(Description == null || Description.length() == 0 ? "该服务没有描述" : Description);

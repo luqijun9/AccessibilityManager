@@ -869,6 +869,110 @@ final class AmsInspector {
     }
 
     /**
+     * 采集所有可见 UserState 的 {@code mInstalledServices} 实时明细，供 {@code dump_info} 对照定位
+     * 「系统 AMS 是否已收录目标无障碍服务，抑或在 IPC 返回给管理器前被包可见性/HMA 过滤」。
+     *
+     * <p>1. 解决的真实场景与 OEM 行为：Android {@code dumpsys accessibility} 仅打印
+     *    {@code installedServiceCount=N} 而不输出具体组件名；当 Android 17 / ColorOS 17 或 HMA 等
+     *    机制导致某应用无障碍服务在管理器中不显示时，直接读取 {@code system_server} 内部真值
+     *    {@code mInstalledServices} 可一锤定音区分“AMS 未收录”与“跨进程返回被过滤”。
+     * <p>2. 前置假设与判断边界：在 {@code entry.lock} 内仅对 {@code mInstalledServices} 做浅拷贝，
+     *    释放锁后再反射提取组件名与崩溃标记，严禁持锁做字符串拼接或外部调用。
+     * <p>3. 兜底补偿策略：若特定 ROM 改名导致 {@code mInstalledServices} 字段不存在或非可迭代集合，
+     *    仅输出可读提示而不抛异常，绝不影响其余诊断字段与保活主链路。
+     */
+    static String dumpInstalledServicesDetail() {
+        return dumpInstalledServicesForEntries(collectUniqueUserStateEntries());
+    }
+
+    static String dumpInstalledServicesForEntries(List<UserStateEntry> entries) {
+        if (entries == null || entries.isEmpty()) {
+            return "  (无可用 UserState)\n";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int idx = 0; idx < entries.size(); idx++) {
+            UserStateEntry entry = entries.get(idx);
+            if (entry == null || entry.userState == null) {
+                continue;
+            }
+            final List<Object> installedCopy = new ArrayList<>();
+            final boolean[] fieldReadable = new boolean[] { false };
+            final Object[] userIdHolder = new Object[1];
+            Runnable reader = () -> {
+                userIdHolder[0] = getFieldValue(entry.userState, "mUserId");
+                Object installed = getFieldValue(entry.userState, "mInstalledServices");
+                if (installed instanceof Iterable) {
+                    fieldReadable[0] = true;
+                    for (Object item : (Iterable<?>) installed) {
+                        if (item != null) {
+                            installedCopy.add(item);
+                        }
+                    }
+                }
+            };
+            if (entry.lock != null) {
+                synchronized (entry.lock) {
+                    reader.run();
+                }
+            } else {
+                reader.run();
+            }
+
+            if (!fieldReadable[0]) {
+                sb.append("  [UserState #").append(idx).append(" userId=").append(userIdHolder[0])
+                        .append(" mInstalledServices 不可读]\n");
+                continue;
+            }
+            List<String> lines = new ArrayList<>(installedCopy.size());
+            for (Object info : installedCopy) {
+                String id = extractAccessibilityServiceInfoId(info);
+                Object crashed = getFieldValue(info, "crashed");
+                String suffix = Boolean.TRUE.equals(crashed) ? " [crashed]" : "";
+                lines.add((id == null || id.isEmpty() ? String.valueOf(info) : id) + suffix);
+            }
+            java.util.Collections.sort(lines);
+            sb.append("  [UserState #").append(idx).append(" userId=").append(userIdHolder[0])
+                    .append(" installedCount=").append(lines.size()).append("]\n");
+            for (String line : lines) {
+                sb.append("  - ").append(line).append('\n');
+            }
+        }
+        return sb.toString();
+    }
+
+    private static String extractAccessibilityServiceInfoId(Object info) {
+        if (info == null) {
+            return "";
+        }
+        try {
+            Method getComponentName = findMethod(info.getClass(), "getComponentName");
+            if (getComponentName != null) {
+                Object cn = getComponentName.invoke(info);
+                if (cn instanceof ComponentName) {
+                    return ((ComponentName) cn).flattenToShortString();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            Method getId = findMethod(info.getClass(), "getId");
+            if (getId != null) {
+                Object id = getId.invoke(info);
+                if (id instanceof String && !((String) id).isEmpty()) {
+                    return (String) id;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        Object cnField = getFieldValue(info, "mComponentName");
+        if (cnField instanceof ComponentName) {
+            return ((ComponentName) cnField).flattenToShortString();
+        }
+        Object idField = getFieldValue(info, "mId");
+        return idField instanceof String ? (String) idField : "";
+    }
+
+    /**
      * 在连接自身的 {@code mLock} 同步保护下探测绑定状态。
      */
     static ConnectionBindProbe.Result probeWithConnectionLock(Object connection) {

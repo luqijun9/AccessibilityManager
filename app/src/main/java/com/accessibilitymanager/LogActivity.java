@@ -761,6 +761,7 @@ public class LogActivity extends AppCompatActivity {
         }
 
         String accessibilityInfo = getAccessibilityServiceInfo();
+        String serviceListDiag = ServiceListDiagnostics.collectAndFormat(this);
 
         StringBuilder fullLog = new StringBuilder();
         fullLog.append("=============== Device & Environment ===============\n\n");
@@ -770,6 +771,10 @@ public class LogActivity extends AppCompatActivity {
         fullLog.append("MyAccessibilityService Enabled: ").append(isAccessibilityServiceEnabled()).append("\n\n");
         fullLog.append(getSharedPreferencesDump());
         fullLog.append("\n\n");
+
+        fullLog.append("=============== Installed Accessibility Services Diagnostics ===============\n\n");
+        fullLog.append(serviceListDiag);
+        fullLog.append("\n");
 
         fullLog.append("=============== Accessibility Service Info ===============\n\n");
         fullLog.append(accessibilityInfo);
