@@ -497,4 +497,56 @@ public class AccessibilityHideGuardTest {
         assertTrue(ModuleConfigStore.getHideSpoofPackagesSet().contains("com.flutter.app"));
         assertNotNull(AccessibilityHideGuard.getActiveSpoofPackages());
     }
+
+    @Test
+    public void selectSpoofTargetWithPrimaryUserFallback_recoversUserZeroReaderForDualApp() {
+        AccessibilityHideGuard.SpoofReaderTarget user0Select =
+                new AccessibilityHideGuard.SpoofReaderTarget(
+                        new Object(), "com.google.android.marvin.talkback/.SelectToSpeakService",
+                        "随选朗读", 1, 1000, 100L);
+        AccessibilityHideGuard.SpoofReaderTarget user999Low =
+                new AccessibilityHideGuard.SpoofReaderTarget(
+                        new Object(), "com.oem.assist/.MenuService",
+                        "无障碍菜单", 16, 200, 100L);
+
+        // 1. 双开空间(999)查不到任何读屏 -> 自动回退主空间(0)
+        AtomicInteger calls1 = new AtomicInteger();
+        AccessibilityHideGuard.SpoofReaderTarget res1 =
+                AccessibilityHideGuard.selectSpoofTargetWithPrimaryUserFallback(999, uid -> {
+                    calls1.incrementAndGet();
+                    return uid == 0 ? user0Select : null;
+                });
+        assertEquals(2, calls1.get());
+        assertEquals(user0Select, res1);
+
+        // 2. 双开空间(999)仅查到低分系统杂项(200) -> 回退主空间(0)并择优采用随选朗读(1000)
+        AtomicInteger calls2 = new AtomicInteger();
+        AccessibilityHideGuard.SpoofReaderTarget res2 =
+                AccessibilityHideGuard.selectSpoofTargetWithPrimaryUserFallback(999, uid -> {
+                    calls2.incrementAndGet();
+                    return uid == 0 ? user0Select : user999Low;
+                });
+        assertEquals(2, calls2.get());
+        assertEquals(user0Select, res2);
+
+        // 3. 主空间(0)查询 -> 仅查一次，绝不重复查询
+        AtomicInteger calls3 = new AtomicInteger();
+        AccessibilityHideGuard.SpoofReaderTarget res3 =
+                AccessibilityHideGuard.selectSpoofTargetWithPrimaryUserFallback(0, uid -> {
+                    calls3.incrementAndGet();
+                    return user0Select;
+                });
+        assertEquals(1, calls3.get());
+        assertEquals(user0Select, res3);
+
+        // 4. 双开空间(999)本身已安装高优随选朗读(1000) -> 短路不再回退主空间
+        AtomicInteger calls4 = new AtomicInteger();
+        AccessibilityHideGuard.SpoofReaderTarget res4 =
+                AccessibilityHideGuard.selectSpoofTargetWithPrimaryUserFallback(999, uid -> {
+                    calls4.incrementAndGet();
+                    return user0Select;
+                });
+        assertEquals(1, calls4.get());
+        assertEquals(user0Select, res4);
+    }
 }

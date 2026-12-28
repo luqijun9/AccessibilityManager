@@ -1879,7 +1879,7 @@ public class SettingsActivity extends AppCompatActivity {
 
         if (tvHint != null) {
             if (spoofMode) {
-                tvHint.setText("勾选的应用仅能看到系统读屏（优先随选朗读），可解决微信等应用限制读取页面并隐藏第三方服务。与「完全隐藏应用」互斥，重开目标应用生效。");
+                tvHint.setText("勾选的应用仅能看到本机已安装的系统读屏（优先随选朗读，无需实际开启），可解决微信等应用限制读取页面并隐藏第三方服务。与「完全隐藏应用」互斥，重开目标应用生效。");
             } else {
                 tvHint.setText("勾选的应用将无法检测到无障碍服务，无障碍工具在其中也可能无法读取页面或生效；若仍需读取页面，请改用「系统读屏伪装」。重开目标应用生效。");
             }

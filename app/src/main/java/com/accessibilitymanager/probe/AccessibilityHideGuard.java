@@ -205,14 +205,16 @@ final class AccessibilityHideGuard {
         final String componentName;
         final String label;
         final int feedbackType;
+        final int score;
         final long cachedAtElapsedMs;
 
         SpoofReaderTarget(Object serviceInfo, String componentName, String label,
-                int feedbackType, long cachedAtElapsedMs) {
+                int feedbackType, int score, long cachedAtElapsedMs) {
             this.serviceInfo = serviceInfo;
             this.componentName = componentName;
             this.label = label;
             this.feedbackType = feedbackType;
+            this.score = score;
             this.cachedAtElapsedMs = cachedAtElapsedMs;
         }
     }
@@ -1304,13 +1306,20 @@ final class AccessibilityHideGuard {
     }
 
     /**
-     * 解析并缓存本机已安装的最佳系统读屏目标（60s TTL + 重入哨兵保护）。
+     * 解析并缓存本机已安装的最佳系统读屏目标（60s TTL + 重入哨兵 + 副用户回退主用户）。
      *
-     * <p>1. 优先通过已捕获的 {@code AMS.getInstalledAccessibilityServiceList(userId)} 获取真实
-     *    {@link AccessibilityServiceInfo}；若尚未捕获 AMS 实例，则回退通过系统 {@link Context}
-     *    的 {@link AccessibilityManager#getInstalledAccessibilityServiceList()} 查询。
-     * <p>2. 严禁在 {@code Transport.call} 钩子线程中调用本方法；仅允许在 {@code sHandler} 或
+     * <p>1. 解决的真实场景与 OEM 行为：
+     *    国产系统应用双开（userId=999）或工作资料（userId=10）中的应用调用
+     *    {@code getEnabledAccessibilityServiceList(feedbackType, userId)} 时，Google 无障碍套件
+     *    （随选朗读 / TalkBack）通常仅安装在主空间（userId=0）。若直接用分身 {@code userId} 刷新
+     *    全局缓存，可能查到空列表冲空缓存，或仅命中低分系统杂项覆盖主空间随选朗读。
+     * <p>2. 前置假设与判断边界：
+     *    严禁在 {@code Transport.call} 钩子线程中调用本方法；仅允许在 {@code sHandler} 或
      *    {@code getEnabledAccessibilityServiceList} 锁外拦截器中调用。
+     * <p>3. 兜底补偿策略：
+     *    当 {@code userId != 0} 且当前空间查不到结果或未命中高优读屏套件（score &lt; 900）时，
+     *    由 {@link #selectSpoofTargetWithPrimaryUserFallback} 自动回退查询主用户 {@code userId=0}
+     *    并取更高分候选，确保双开微信等分身应用稳定复用主空间已安装的随选朗读。
      */
     private static SpoofReaderTarget resolveSpoofTarget(Object amsObj, int userId) {
         long now = safeElapsedRealtime();
@@ -1323,13 +1332,15 @@ final class AccessibilityHideGuard {
         }
         sSpoofResolveReentryGuard.set(Boolean.TRUE);
         try {
-            List<?> installed = queryInstalledAccessibilityServices(amsObj, userId);
-            SpoofReaderTarget picked = selectBestSpoofReaderTarget(installed, now);
+            SpoofReaderTarget picked = selectSpoofTargetWithPrimaryUserFallback(
+                    userId,
+                    uid -> selectBestSpoofReaderTarget(
+                            queryInstalledAccessibilityServices(amsObj, uid), now));
             if (picked != null) {
                 sCachedSpoofTarget = picked;
                 return picked;
             }
-            // 本机确实未安装任何可用系统无障碍套件时清空过期缓存，避免继续返回已卸载服务
+            // 本机主/副空间均未安装任何可用系统无障碍服务时清空过期缓存，避免继续返回已卸载服务
             sCachedSpoofTarget = null;
             return null;
         } catch (Throwable t) {
@@ -1338,6 +1349,32 @@ final class AccessibilityHideGuard {
         } finally {
             sSpoofResolveReentryGuard.remove();
         }
+    }
+
+    /**
+     * 副用户/双开空间查询系统读屏时的主用户（{@code userId=0}）回退择优纯逻辑。
+     *
+     * <p>规则：
+     * <ul>
+     *   <li>{@code userId == 0}：仅查主用户一次；</li>
+     *   <li>{@code userId != 0} 且当前用户已命中高优读屏（score &gt;= 900，即随选朗读/TalkBack）：直接返回；</li>
+     *   <li>否则回退查询 {@code userId = 0}，返回分值更高的候选（防止分身空列表或低分杂项冲掉主空间随选朗读）。</li>
+     * </ul>
+     */
+    static SpoofReaderTarget selectSpoofTargetWithPrimaryUserFallback(
+            int userId, java.util.function.IntFunction<SpoofReaderTarget> resolver) {
+        if (resolver == null) {
+            return null;
+        }
+        SpoofReaderTarget primary = resolver.apply(userId);
+        if (userId == 0 || (primary != null && primary.score >= 900)) {
+            return primary;
+        }
+        SpoofReaderTarget userZero = resolver.apply(0);
+        if (userZero != null && (primary == null || userZero.score > primary.score)) {
+            return userZero;
+        }
+        return primary;
     }
 
     private static List<?> queryInstalledAccessibilityServices(Object amsObj, int userId) {
@@ -1445,7 +1482,7 @@ final class AccessibilityHideGuard {
         if (bestInfo == null || bestComponent == null) {
             return null;
         }
-        return new SpoofReaderTarget(bestInfo, bestComponent, bestLabel, bestFeedback, nowMs);
+        return new SpoofReaderTarget(bestInfo, bestComponent, bestLabel, bestFeedback, bestScore, nowMs);
     }
 
     private static boolean safeIsAccessibilityTool(AccessibilityServiceInfo info) {
