@@ -47,6 +47,22 @@ def computeSystemProbeFingerprint = { File moduleDir, String appId ->
 android {
     compileSdk 36
 
+    def localProps = new Properties()
+    def localPropsFile = project.rootProject.file('local.properties')
+    if (localPropsFile.exists()) {
+        localPropsFile.withInputStream { localProps.load(it) }
+    }
+    def resolveSigningValue = { String key ->
+        def envVal = System.getenv(key)
+        if (envVal != null && !envVal.trim().isEmpty()) {
+            return envVal.trim()
+        }
+        def propVal = localProps.getProperty(key)
+        return (propVal != null && !propVal.trim().isEmpty()) ? propVal.trim() : null
+    }
+    def releaseKeystorePath = resolveSigningValue("KEYSTORE_PATH")
+    def hasReleaseSigning = releaseKeystorePath != null
+
     defaultConfig {
         applicationId "com.accessibilitymanager.pro"
         minSdk 21
@@ -61,21 +77,16 @@ android {
         buildConfigField "String", "PROBE_FINGERPRINT", "\"${probeFingerprint}\""
         manifestPlaceholders = [probeFingerprint: probeFingerprint]
 
-        Properties properties = new Properties()
-        if (project.rootProject.file('local.properties').exists()) {
-            properties.load(project.rootProject.file('local.properties').newDataInputStream())
-        }
-        buildConfigField "String", "GITEE_REPO_URL", "\"${properties.getProperty('GITEE_REPO_URL', '')}\""
-        buildConfigField "String", "GITEE_ACCESS_TOKEN", "\"${properties.getProperty('GITEE_ACCESS_TOKEN', '')}\""
+        buildConfigField "String", "GITEE_REPO_URL", "\"${localProps.getProperty('GITEE_REPO_URL', '')}\""
+        buildConfigField "String", "GITEE_ACCESS_TOKEN", "\"${localProps.getProperty('GITEE_ACCESS_TOKEN', '')}\""
     }
     signingConfigs {
         release {
-            def keystorePath = System.getenv("KEYSTORE_PATH")
-            if (keystorePath != null) {
-                storeFile file(keystorePath)
-                storePassword System.getenv("KEYSTORE_PASSWORD")
-                keyAlias System.getenv("KEY_ALIAS")
-                keyPassword System.getenv("KEY_PASSWORD")
+            if (hasReleaseSigning) {
+                storeFile file(releaseKeystorePath)
+                storePassword resolveSigningValue("KEYSTORE_PASSWORD")
+                keyAlias resolveSigningValue("KEY_ALIAS")
+                keyPassword resolveSigningValue("KEY_PASSWORD")
             } else {
                 storeFile file("${System.getProperty("user.home")}/.android/debug.keystore")
                 storePassword "android"
@@ -85,6 +96,14 @@ android {
         }
     }
     buildTypes {
+        debug {
+            // 仅当显式配置了正式签名（环境变量优先，其次 local.properties）时，
+            // 让 debug 包与 release/远程发布包共用同一签名以支持直接覆盖安装；
+            // 未配置签名时（如远程 Android CI 的全新 Runner）保留 AGP 内置 debug 签名自动创建逻辑。
+            if (hasReleaseSigning) {
+                signingConfig signingConfigs.release
+            }
+        }
         release {
             minifyEnabled true
             shrinkResources true
