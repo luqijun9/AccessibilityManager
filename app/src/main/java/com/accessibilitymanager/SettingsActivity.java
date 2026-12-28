@@ -1394,15 +1394,15 @@ public class SettingsActivity extends AppCompatActivity {
 
         if (hideA11yDesc != null) {
             if (!hideEnable) {
-                hideA11yDesc.setText("对指定应用隐藏无障碍状态或伪装系统读屏（关闭或空名单时零额外开销）");
+                hideA11yDesc.setText("对指定应用隐藏无障碍或伪装系统读屏");
             } else if (hideCount == 0 && spoofCount == 0) {
-                hideA11yDesc.setText("已开启 · 尚未选择目标应用（当前零开销放行）");
+                hideA11yDesc.setText("已开启 · 尚未选择目标应用");
             } else if (hideCount > 0 && spoofCount > 0) {
-                hideA11yDesc.setText("已开启 · 完全隐藏 " + hideCount + " 个 / 伪装读屏 " + spoofCount + " 个");
+                hideA11yDesc.setText("已开启 · 完全隐藏 " + hideCount + " 个 / 读屏伪装 " + spoofCount + " 个");
             } else if (hideCount > 0) {
-                hideA11yDesc.setText("已开启 · 正在对 " + hideCount + " 个应用完全隐藏无障碍");
+                hideA11yDesc.setText("已开启 · 完全隐藏 " + hideCount + " 个应用");
             } else {
-                hideA11yDesc.setText("已开启 · 正在对 " + spoofCount + " 个应用伪装系统读屏");
+                hideA11yDesc.setText("已开启 · 系统读屏伪装 " + spoofCount + " 个应用");
             }
         }
         if (hideA11yAppsLayout != null) {
@@ -1410,9 +1410,9 @@ public class SettingsActivity extends AppCompatActivity {
         }
         if (hideA11yAppsDesc != null) {
             if (hideCount > 0) {
-                hideA11yAppsDesc.setText("已选择 " + hideCount + " 个应用（完全屏蔽无障碍状态）");
+                hideA11yAppsDesc.setText("已选 " + hideCount + " 个应用");
             } else {
-                hideA11yAppsDesc.setText("点击选择需要完全隐藏无障碍的应用");
+                hideA11yAppsDesc.setText("向指定应用隐藏已开启的无障碍服务");
             }
         }
         if (hideA11ySpoofLayout != null) {
@@ -1431,19 +1431,17 @@ public class SettingsActivity extends AppCompatActivity {
                 : mCachedSpoofTarget;
         if (spoofCount > 0) {
             if (!targetDisplay.isEmpty()) {
-                hideA11ySpoofDesc.setText("已选择 " + spoofCount + " 个应用（自动伪装：" + targetDisplay + "）");
+                hideA11ySpoofDesc.setText("已选 " + spoofCount + " 个应用（" + targetDisplay + "）");
             } else if (mHideStatsLoaded) {
-                hideA11ySpoofDesc.setText("已选择 " + spoofCount + " 个应用 · 未检测到系统无障碍套件（暂按原值放行）");
+                hideA11ySpoofDesc.setText("已选 " + spoofCount + " 个应用 · 未检测到系统无障碍套件");
             } else {
-                hideA11ySpoofDesc.setText("已选择 " + spoofCount + " 个应用（自动匹配本机系统无障碍套件）");
+                hideA11ySpoofDesc.setText("已选 " + spoofCount + " 个应用");
             }
         } else {
-            if (!targetDisplay.isEmpty()) {
-                hideA11ySpoofDesc.setText("让应用正常暴露控件树并隐藏第三方无障碍（本机可用：" + targetDisplay + "）");
-            } else if (mHideStatsLoaded) {
+            if (mHideStatsLoaded && targetDisplay.isEmpty()) {
                 hideA11ySpoofDesc.setText("未检测到系统无障碍套件，请先安装 Android 无障碍套件");
             } else {
-                hideA11ySpoofDesc.setText("让仅对系统读屏开放控件树的应用正常输出控件，同时隐藏第三方无障碍");
+                hideA11ySpoofDesc.setText("解决部分应用限制读取页面，同时隐藏第三方服务");
             }
         }
     }
@@ -1881,9 +1879,9 @@ public class SettingsActivity extends AppCompatActivity {
 
         if (tvHint != null) {
             if (spoofMode) {
-                tvHint.setText("勾选后，这些应用仅能检测到系统无障碍套件（优先随选朗读），既可正常暴露控件树又会隐藏其他第三方无障碍；与「完全隐藏」名单自动互斥（重新打开目标应用生效）。");
+                tvHint.setText("勾选的应用仅能看到系统读屏（优先随选朗读），可解决部分应用限制读取页面并隐藏第三方服务。与「完全隐藏应用」互斥，重开目标应用生效。");
             } else {
-                tvHint.setText("勾选后，这些应用将完全无法检测到已开启的无障碍服务；与「伪装系统读屏」名单自动互斥（已在后台运行的应用重新打开即可生效）。");
+                tvHint.setText("勾选的应用将无法检测到已开启的无障碍服务。与「系统读屏伪装」互斥，重开目标应用生效。");
             }
         }
 
@@ -2025,7 +2023,7 @@ public class SettingsActivity extends AppCompatActivity {
         }
 
         AlertDialog dialog = new MaterialAlertDialogBuilder(this)
-                .setTitle(spoofMode ? "选择伪装系统读屏的目标应用" : "选择完全隐藏的目标应用")
+                .setTitle(spoofMode ? "系统读屏伪装" : "完全隐藏应用")
                 .setView(dialogView)
                 .setPositiveButton("确定", (d, which) -> {
                     String formattedCurrent = ModuleConfig.formatHidePackages(selectedSet);
@@ -2045,12 +2043,12 @@ public class SettingsActivity extends AppCompatActivity {
                             hidePkgs, spoofPkgs);
                     refreshHideA11yUi();
                     String baseMsg = selectedSet.isEmpty()
-                            ? (spoofMode ? "已清空伪装系统读屏名单" : "已清空完全隐藏名单")
+                            ? (spoofMode ? "已清空系统读屏伪装名单" : "已清空完全隐藏名单")
                             : "已保存 " + selectedSet.size() + " 个应用";
                     if (movedCount > 0) {
                         baseMsg += spoofMode
-                                ? "（已从完全隐藏自动移出 " + movedCount + " 个）"
-                                : "（已从伪装系统读屏自动移出 " + movedCount + " 个）";
+                                ? "（已从完全隐藏应用移出 " + movedCount + " 个）"
+                                : "（已从系统读屏伪装移出 " + movedCount + " 个）";
                     }
                     Toast.makeText(SettingsActivity.this, baseMsg, Toast.LENGTH_SHORT).show();
                 })

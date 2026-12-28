@@ -330,7 +330,7 @@
                                         android:id="@+id/hide_a11y_desc"
                                         android:layout_width="wrap_content"
                                         android:layout_height="wrap_content"
-                                        android:text="对指定应用隐藏无障碍状态（关闭或空名单时零额外开销）"
+                                        android:text="对指定应用隐藏无障碍或伪装系统读屏"
                                         android:textColor="@color/text_secondary"
                                         android:textSize="13sp"
                                         android:layout_marginTop="2dp" />
@@ -370,7 +370,7 @@
                                     <TextView
                                         android:layout_width="wrap_content"
                                         android:layout_height="wrap_content"
-                                        android:text="完全隐藏目标应用"
+                                        android:text="完全隐藏应用"
                                         android:textColor="@color/text_primary"
                                         android:textSize="15sp" />
 
@@ -378,7 +378,7 @@
                                         android:id="@+id/hide_a11y_apps_desc"
                                         android:layout_width="wrap_content"
                                         android:layout_height="wrap_content"
-                                        android:text="点击选择需要完全隐藏无障碍的应用"
+                                        android:text="向指定应用隐藏已开启的无障碍服务"
                                         android:textColor="@color/text_secondary"
                                         android:textSize="13sp"
                                         android:layout_marginTop="2dp" />
@@ -422,7 +422,7 @@
                                     <TextView
                                         android:layout_width="wrap_content"
                                         android:layout_height="wrap_content"
-                                        android:text="伪装系统读屏（暴露控件）"
+                                        android:text="系统读屏伪装"
                                         android:textColor="@color/text_primary"
                                         android:textSize="15sp" />
 
@@ -430,7 +430,7 @@
                                         android:id="@+id/hide_a11y_spoof_desc"
                                         android:layout_width="wrap_content"
                                         android:layout_height="wrap_content"
-                                        android:text="让仅对系统读屏开放控件树的应用正常输出控件，同时隐藏第三方无障碍"
+                                        android:text="解决部分应用限制读取页面，同时隐藏第三方服务"
                                         android:textColor="@color/text_secondary"
                                         android:textSize="13sp"
                                         android:layout_marginTop="2dp" />
@@ -438,7 +438,7 @@
 
                                 <com.google.android.material.button.MaterialButton
                                     android:id="@+id/hide_a11y_spoof_btn"
-                                    style="@style/Widget.Material3.Button.TonalButton"
+                                    style="@style/Widget.Material3.Button"
                                     android:layout_width="wrap_content"
                                     android:layout_height="wrap_content"
                                     android:minWidth="0dp"
