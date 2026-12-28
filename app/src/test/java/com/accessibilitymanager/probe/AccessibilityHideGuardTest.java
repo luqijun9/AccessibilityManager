@@ -348,4 +348,153 @@ public class AccessibilityHideGuardTest {
         assertEquals("<none>",
                 AccessibilityHideGuard.describeDeclaredMethods(DummyTarget.class, "nonExistent"));
     }
+
+    @Test
+    public void scoreSpoofReaderCandidate_prioritizesSelectToSpeakAndFiltersThirdParty() {
+        // 1. Google 随选朗读（即使在国产 ROM 上用户手动安装无 FLAG_SYSTEM）得分最高
+        int googleSelect = AccessibilityHideGuard.scoreSpoofReaderCandidate(
+                AccessibilityHideGuard.PKG_GOOGLE_TALKBACK,
+                "com.google.android.accessibility.selecttospeak.SelectToSpeakService",
+                false, AccessibilityHideGuard.FEEDBACK_SPOKEN_BIT, true);
+        int googleTalkBack = AccessibilityHideGuard.scoreSpoofReaderCandidate(
+                AccessibilityHideGuard.PKG_GOOGLE_TALKBACK,
+                "com.google.android.marvin.talkback.TalkBackService",
+                true, AccessibilityHideGuard.FEEDBACK_SPOKEN_BIT, true);
+        int oemSelect = AccessibilityHideGuard.scoreSpoofReaderCandidate(
+                "com.oplus.accessibility",
+                "com.oplus.accessibility.SelectToSpeakService",
+                true, AccessibilityHideGuard.FEEDBACK_SPOKEN_BIT, true);
+        int oemReader = AccessibilityHideGuard.scoreSpoofReaderCandidate(
+                "com.miui.accessibility",
+                "com.miui.accessibility.ScreenReaderService",
+                true, AccessibilityHideGuard.FEEDBACK_SPOKEN_BIT, true);
+        int sysSpoken = AccessibilityHideGuard.scoreSpoofReaderCandidate(
+                "com.android.systema11y",
+                "com.android.systema11y.AssistService",
+                true, AccessibilityHideGuard.FEEDBACK_SPOKEN_BIT, false);
+        int sysFallback = AccessibilityHideGuard.scoreSpoofReaderCandidate(
+                "com.android.systema11y",
+                "com.android.systema11y.OtherService",
+                true, 16, false);
+
+        assertTrue(googleSelect > googleTalkBack);
+        assertTrue(googleTalkBack > oemSelect);
+        assertTrue(oemSelect > oemReader);
+        assertTrue(oemReader > sysSpoken);
+        assertTrue(sysSpoken > sysFallback);
+        assertTrue(sysFallback > 0);
+
+        // 2. 第三方自动化服务与管理器自身必须被拒绝（-1）
+        assertEquals(-1, AccessibilityHideGuard.scoreSpoofReaderCandidate(
+                "li.songe.gkd", "li.songe.gkd.service.A11yService",
+                false, 16, false));
+        assertEquals(-1, AccessibilityHideGuard.scoreSpoofReaderCandidate(
+                AutoRepairEntry.MANAGER_PACKAGE,
+                "com.accessibilitymanager.MyAccessibilityService",
+                true, AccessibilityHideGuard.FEEDBACK_SPOKEN_BIT, true));
+    }
+
+    @Test
+    public void matchesFeedbackType_respectsBitmaskAndAllMask() {
+        assertTrue(AccessibilityHideGuard.matchesFeedbackType(1, -1));
+        assertTrue(AccessibilityHideGuard.matchesFeedbackType(1, 1));
+        assertFalse(AccessibilityHideGuard.matchesFeedbackType(1, 16));
+        assertFalse(AccessibilityHideGuard.matchesFeedbackType(1, 0));
+        // serviceFeedbackType=0 时按 FEEDBACK_SPOKEN(1) 兜底
+        assertTrue(AccessibilityHideGuard.matchesFeedbackType(0, 1));
+        assertFalse(AccessibilityHideGuard.matchesFeedbackType(0, 16));
+    }
+
+    @Test
+    public void ensureAccessibilityEnabledState_setsEnabledBitWithoutTouchingTouchExploration() {
+        // 原始为 0L：置位 ACCESSIBILITY_ENABLED(0x1)，高 32 位补全 TYPES_ALL_MASK，且绝不开启 TOUCH_EXPLORATION(0x2)
+        long fromZero = AccessibilityHideGuard.ensureAccessibilityEnabledState(0L);
+        assertEquals(AccessibilityHideGuard.STATE_FLAG_ACCESSIBILITY_ENABLED,
+                fromZero & 0xFFFFFFFFL);
+        assertEquals(0L, fromZero & AccessibilityHideGuard.STATE_FLAG_TOUCH_EXPLORATION_ENABLED);
+        assertEquals(AccessibilityHideGuard.TYPES_ALL_MASK_UINT, (fromZero >>> 32) & 0xFFFFFFFFL);
+
+        // 已有高 32 位事件掩码与其它低位标志：原样保留高 32 位和低位，并保证 bit0=1、bit1 不被误开
+        long raw = (0x00001234L << 32) | 0x4L;
+        long adjusted = AccessibilityHideGuard.ensureAccessibilityEnabledState(raw);
+        assertEquals(0x00001234L, (adjusted >>> 32) & 0xFFFFFFFFL);
+        assertEquals(0x5L, adjusted & 0xFFFFFFFFL);
+        assertEquals(0L, adjusted & AccessibilityHideGuard.STATE_FLAG_TOUCH_EXPLORATION_ENABLED);
+    }
+
+    @Test
+    public void parseSyncHidePayload_supportsLegacyTwoPartAndEnforcesMutualExclusion() {
+        // 旧版 2 段格式保留 fallbackSpoof，并对与 hide 冲突的包自动剔除
+        AccessibilityHideGuard.SyncHidePayload legacy =
+                AccessibilityHideGuard.parseSyncHidePayload("1|com.bank.app", "com.bank.app:com.shop.app");
+        assertEquals("1", legacy.enable);
+        assertEquals("com.bank.app", legacy.hidePackages);
+        assertEquals("com.shop.app", legacy.spoofPackages);
+
+        // 新版 3 段格式：完全隐藏优先于伪装系统读屏
+        AccessibilityHideGuard.SyncHidePayload v3 =
+                AccessibilityHideGuard.parseSyncHidePayload(
+                        "1|com.b.app:com.a.app|com.c.app:com.a.app", "");
+        assertEquals("1", v3.enable);
+        assertEquals("com.a.app:com.b.app", v3.hidePackages);
+        assertEquals("com.c.app", v3.spoofPackages);
+    }
+
+    @Test
+    public void spoofMode_replacesSecureKeysAndDegradesSafelyWhenNoSystemReader() {
+        String spoofComp = "com.google.android.marvin.talkback/com.google.android.accessibility.selecttospeak.SelectToSpeakService";
+        assertEquals("1", AccessibilityHideGuard.replacementValueForSecureKey(
+                AccessibilityHideGuard.KEY_ACCESSIBILITY_ENABLED,
+                AccessibilityHideGuard.MODE_SPOOF_READER, spoofComp));
+        assertEquals(spoofComp, AccessibilityHideGuard.replacementValueForSecureKey(
+                AccessibilityHideGuard.KEY_ENABLED_SERVICES,
+                AccessibilityHideGuard.MODE_SPOOF_READER, spoofComp));
+        // 无可用系统读屏时返回 null 安全放行
+        assertNull(AccessibilityHideGuard.replacementValueForSecureKey(
+                AccessibilityHideGuard.KEY_ENABLED_SERVICES,
+                AccessibilityHideGuard.MODE_SPOOF_READER, ""));
+
+        AccessibilityHideGuard.TransportCallLayout layout =
+                new AccessibilityHideGuard.TransportCallLayout(1, 2, 3);
+        Set<String> hideSet = AccessibilityHideGuard.parsePackageSet("com.bank.app");
+        Set<String> spoofSet = AccessibilityHideGuard.parsePackageSet("com.flutter.app:com.bank.app");
+        List<Object> args = Arrays.asList(new Object(), "settings", "GET_secure",
+                AccessibilityHideGuard.KEY_ENABLED_SERVICES, null);
+
+        // 1. 伪装名单命中且有可用系统读屏 -> 返回 true 并计入命中
+        assertTrue(AccessibilityHideGuard.maskSettingsCallBundleIfMatched(
+                layout, args, null, new Bundle(), hideSet, spoofSet, spoofComp, false,
+                () -> new String[] { "com.flutter.app" }));
+        assertEquals(1L, AccessibilityHideGuard.getHitsForTesting());
+
+        // 2. 伪装名单命中但本机无系统读屏（spoofComp 为空） -> 返回 false 安全降级，不计命中
+        assertFalse(AccessibilityHideGuard.maskSettingsCallBundleIfMatched(
+                layout, args, null, new Bundle(), hideSet, spoofSet, "", false,
+                () -> new String[] { "com.flutter.app" }));
+        assertEquals(1L, AccessibilityHideGuard.getHitsForTesting());
+
+        // 3. 同一包同时出现在两名单时，完全隐藏优先
+        AccessibilityHideGuard.CallerMatch conflict = AccessibilityHideGuard.matchCallerAction(
+                hideSet, spoofSet, () -> new String[] { "com.bank.app" });
+        assertNotNull(conflict);
+        assertEquals(AccessibilityHideGuard.MODE_HIDE, conflict.mode);
+    }
+
+    @Test
+    public void hotReload_preservesSpoofPackagesAcrossGenerations() {
+        ModuleConfigStore.setModuleEnabledCache("1");
+        ModuleConfigStore.setHideEnableCache("1");
+        ModuleConfigStore.setHidePackagesCache("com.bank.app");
+        ModuleConfigStore.setHideSpoofPackagesCache("com.flutter.app:com.web.app");
+
+        Map<String, Object> saved = new HashMap<>();
+        ModuleConfigStore.saveHotReloadState(saved);
+        ModuleConfigStore.clearForHotReload();
+        assertTrue(ModuleConfigStore.getHideSpoofPackagesSet().isEmpty());
+
+        ModuleConfigStore.restoreHotReloadState(saved);
+        assertEquals(2, ModuleConfigStore.getHideSpoofPackagesSet().size());
+        assertTrue(ModuleConfigStore.getHideSpoofPackagesSet().contains("com.flutter.app"));
+        assertNotNull(AccessibilityHideGuard.getActiveSpoofPackages());
+    }
 }

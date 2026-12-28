@@ -344,7 +344,7 @@
                                     android:focusable="false" />
                             </LinearLayout>
 
-                            <!-- 子设置 1：选择隐藏无障碍的目标应用 -->
+                            <!-- 子设置 1：选择完全隐藏无障碍的目标应用 -->
                             <LinearLayout
                                 android:id="@+id/hide_a11y_apps_layout"
                                 android:layout_width="match_parent"
@@ -370,7 +370,7 @@
                                     <TextView
                                         android:layout_width="wrap_content"
                                         android:layout_height="wrap_content"
-                                        android:text="选择防检测目标应用"
+                                        android:text="完全隐藏目标应用"
                                         android:textColor="@color/text_primary"
                                         android:textSize="15sp" />
 
@@ -378,7 +378,7 @@
                                         android:id="@+id/hide_a11y_apps_desc"
                                         android:layout_width="wrap_content"
                                         android:layout_height="wrap_content"
-                                        android:text="点击选择需要隐藏无障碍的应用"
+                                        android:text="点击选择需要完全隐藏无障碍的应用"
                                         android:textColor="@color/text_secondary"
                                         android:textSize="13sp"
                                         android:layout_marginTop="2dp" />
@@ -387,6 +387,58 @@
                                 <com.google.android.material.button.MaterialButton
                                     android:id="@+id/hide_a11y_apps_btn"
                                     style="@style/Widget.Material3.Button"
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="wrap_content"
+                                    android:minWidth="0dp"
+                                    android:paddingLeft="16dp"
+                                    android:paddingRight="16dp"
+                                    android:text="设置"
+                                    android:textSize="14sp" />
+                            </LinearLayout>
+
+                            <!-- 子设置 2：伪装系统读屏（暴露控件树并隐藏第三方无障碍） -->
+                            <LinearLayout
+                                android:id="@+id/hide_a11y_spoof_layout"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:gravity="center_vertical"
+                                android:visibility="gone"
+                                android:minHeight="64dp"
+                                android:paddingLeft="20dp"
+                                android:paddingRight="16dp"
+                                android:paddingTop="8dp"
+                                android:paddingBottom="8dp"
+                                android:background="?android:attr/selectableItemBackground"
+                                android:clickable="true"
+                                android:focusable="true">
+
+                                <LinearLayout
+                                    android:layout_width="0dp"
+                                    android:layout_height="wrap_content"
+                                    android:layout_weight="1"
+                                    android:orientation="vertical"
+                                    android:paddingRight="16dp">
+
+                                    <TextView
+                                        android:layout_width="wrap_content"
+                                        android:layout_height="wrap_content"
+                                        android:text="伪装系统读屏（暴露控件）"
+                                        android:textColor="@color/text_primary"
+                                        android:textSize="15sp" />
+
+                                    <TextView
+                                        android:id="@+id/hide_a11y_spoof_desc"
+                                        android:layout_width="wrap_content"
+                                        android:layout_height="wrap_content"
+                                        android:text="让仅对系统读屏开放控件树的应用正常输出控件，同时隐藏第三方无障碍"
+                                        android:textColor="@color/text_secondary"
+                                        android:textSize="13sp"
+                                        android:layout_marginTop="2dp" />
+                                </LinearLayout>
+
+                                <com.google.android.material.button.MaterialButton
+                                    android:id="@+id/hide_a11y_spoof_btn"
+                                    style="@style/Widget.Material3.Button.TonalButton"
                                     android:layout_width="wrap_content"
                                     android:layout_height="wrap_content"
                                     android:minWidth="0dp"

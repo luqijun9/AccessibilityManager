@@ -59,6 +59,7 @@ public class SettingsActivity extends AppCompatActivity {
     private TextView modeNormalTitle, modeNormalDesc, modeLsposedTitle;
     private View pauseInPowerSaveRow, crashFixRow, crashFixFixmodeDivider, fixmodeRow, crashFixSectionContainer;
     private View hideA11yRow, hideA11yAppsLayout, hideA11yAppsBtn,
+            hideA11ySpoofLayout, hideA11ySpoofBtn,
             hideA11ySelfTestLayout, hideA11ySelfTestBtn;
     private LinearLayout workModeFixmodeSlot, normalModeFixmodeSlot;
     private LinearLayout workModeIgnoreSystemSlot, normalModeIgnoreSystemSlot, workModePowerSaveSlot;
@@ -66,7 +67,10 @@ public class SettingsActivity extends AppCompatActivity {
     private TextView ignoreSystemTitle, ignoreSystemDesc;
     private TextView lsposedModuleBadge, lsposedModuleStatus, lsposedSwitchHint,
             modeLsposedSelected, modeNormalSelected, fixmodeDesc, hideA11yDesc, hideA11yAppsDesc,
-            hideA11ySelfTestDesc, pauseInPowerSaveDesc;
+            hideA11ySpoofDesc, hideA11ySelfTestDesc, pauseInPowerSaveDesc;
+    private boolean mHideStatsLoaded = false;
+    private String mCachedSpoofTarget = "";
+    private String mCachedSpoofTargetLabel = "";
     private View debugToolsRow;
     private TextView debugToolsStatus;
     private android.widget.CompoundButton.OnCheckedChangeListener mCrashFixListener;
@@ -330,6 +334,9 @@ public class SettingsActivity extends AppCompatActivity {
         hideA11yAppsLayout = findViewById(R.id.hide_a11y_apps_layout);
         hideA11yAppsDesc = findViewById(R.id.hide_a11y_apps_desc);
         hideA11yAppsBtn = findViewById(R.id.hide_a11y_apps_btn);
+        hideA11ySpoofLayout = findViewById(R.id.hide_a11y_spoof_layout);
+        hideA11ySpoofDesc = findViewById(R.id.hide_a11y_spoof_desc);
+        hideA11ySpoofBtn = findViewById(R.id.hide_a11y_spoof_btn);
         hideA11ySelfTestLayout = findViewById(R.id.hide_a11y_self_test_layout);
         hideA11ySelfTestDesc = findViewById(R.id.hide_a11y_self_test_desc);
         hideA11ySelfTestBtn = findViewById(R.id.hide_a11y_self_test_btn);
@@ -398,14 +405,17 @@ public class SettingsActivity extends AppCompatActivity {
         }
         boolean hideEnable = sp.getBoolean(ModuleConfig.PREF_HIDE_ENABLE, false);
         String hidePackages = sp.getString(ModuleConfig.PREF_HIDE_PACKAGES, "");
+        String hideSpoofPackages = sp.getString(ModuleConfig.PREF_HIDE_SPOOF_PACKAGES, "");
         if (switchHideA11y != null) {
             switchHideA11y.setChecked(hideEnable);
         }
         if (lsposedMode
                 && (ModuleConfig.isHideEnabled(this) != hideEnable
                 || !ModuleConfig.formatHidePackages(ModuleConfig.parseHidePackages(hidePackages))
-                        .equals(ModuleConfig.getHidePackages(this)))) {
-            ModuleConfig.setHideConfig(this, hideEnable, hidePackages);
+                        .equals(ModuleConfig.getHidePackages(this))
+                || !ModuleConfig.formatHidePackages(ModuleConfig.parseHidePackages(hideSpoofPackages))
+                        .equals(ModuleConfig.getHideSpoofPackages(this)))) {
+            ModuleConfig.setHideConfig(this, hideEnable, hidePackages, hideSpoofPackages);
         }
         refreshHideA11yUi();
         intervalLabel.setText(sp.getInt("periodic_check_interval", 10) + "分钟");
@@ -538,11 +548,12 @@ public class SettingsActivity extends AppCompatActivity {
             });
         }
 
-        // 防无障碍检测（隐藏无障碍）
+        // 防无障碍检测（完全隐藏 + 伪装系统读屏）
         mHideA11yListener = (btn, checked) -> {
             sp.edit().putBoolean(ModuleConfig.PREF_HIDE_ENABLE, checked).apply();
             String hidePackages = sp.getString(ModuleConfig.PREF_HIDE_PACKAGES, "");
-            ModuleConfig.setHideConfig(SettingsActivity.this, checked, hidePackages);
+            String spoofPackages = sp.getString(ModuleConfig.PREF_HIDE_SPOOF_PACKAGES, "");
+            ModuleConfig.setHideConfig(SettingsActivity.this, checked, hidePackages, spoofPackages);
             refreshHideA11yUi();
         };
         if (switchHideA11y != null) {
@@ -552,10 +563,16 @@ public class SettingsActivity extends AppCompatActivity {
             hideA11yRow.setOnClickListener(v -> switchHideA11y.toggle());
         }
         if (hideA11yAppsLayout != null) {
-            hideA11yAppsLayout.setOnClickListener(v -> showHideAccessibilityAppsDialog());
+            hideA11yAppsLayout.setOnClickListener(v -> showHideAccessibilityAppsDialog(false));
         }
         if (hideA11yAppsBtn != null) {
-            hideA11yAppsBtn.setOnClickListener(v -> showHideAccessibilityAppsDialog());
+            hideA11yAppsBtn.setOnClickListener(v -> showHideAccessibilityAppsDialog(false));
+        }
+        if (hideA11ySpoofLayout != null) {
+            hideA11ySpoofLayout.setOnClickListener(v -> showHideAccessibilityAppsDialog(true));
+        }
+        if (hideA11ySpoofBtn != null) {
+            hideA11ySpoofBtn.setOnClickListener(v -> showHideAccessibilityAppsDialog(true));
         }
         if (hideA11ySelfTestLayout != null) {
             hideA11ySelfTestLayout.setOnClickListener(v -> runHideAccessibilitySelfTest());
@@ -1371,31 +1388,67 @@ public class SettingsActivity extends AppCompatActivity {
     private void refreshHideA11yUi() {
         boolean hideEnable = sp.getBoolean(ModuleConfig.PREF_HIDE_ENABLE, false);
         String pkgs = sp.getString(ModuleConfig.PREF_HIDE_PACKAGES, "");
-        int count = ModuleConfig.countHidePackages(pkgs);
+        String spoofPkgs = sp.getString(ModuleConfig.PREF_HIDE_SPOOF_PACKAGES, "");
+        int hideCount = ModuleConfig.countHidePackages(pkgs);
+        int spoofCount = ModuleConfig.countHidePackages(spoofPkgs);
 
         if (hideA11yDesc != null) {
             if (!hideEnable) {
-                hideA11yDesc.setText("对指定应用隐藏无障碍状态（关闭或空名单时零额外开销）");
-            } else if (count == 0) {
+                hideA11yDesc.setText("对指定应用隐藏无障碍状态或伪装系统读屏（关闭或空名单时零额外开销）");
+            } else if (hideCount == 0 && spoofCount == 0) {
                 hideA11yDesc.setText("已开启 · 尚未选择目标应用（当前零开销放行）");
+            } else if (hideCount > 0 && spoofCount > 0) {
+                hideA11yDesc.setText("已开启 · 完全隐藏 " + hideCount + " 个 / 伪装读屏 " + spoofCount + " 个");
+            } else if (hideCount > 0) {
+                hideA11yDesc.setText("已开启 · 正在对 " + hideCount + " 个应用完全隐藏无障碍");
             } else {
-                hideA11yDesc.setText("已开启 · 正在对 " + count + " 个应用隐藏无障碍状态");
+                hideA11yDesc.setText("已开启 · 正在对 " + spoofCount + " 个应用伪装系统读屏");
             }
         }
         if (hideA11yAppsLayout != null) {
             hideA11yAppsLayout.setVisibility(hideEnable ? View.VISIBLE : View.GONE);
         }
         if (hideA11yAppsDesc != null) {
-            if (count > 0) {
-                hideA11yAppsDesc.setText("已选择 " + count + " 个应用");
+            if (hideCount > 0) {
+                hideA11yAppsDesc.setText("已选择 " + hideCount + " 个应用（完全屏蔽无障碍状态）");
             } else {
-                hideA11yAppsDesc.setText("点击选择需要隐藏无障碍的应用");
+                hideA11yAppsDesc.setText("点击选择需要完全隐藏无障碍的应用");
             }
         }
+        if (hideA11ySpoofLayout != null) {
+            hideA11ySpoofLayout.setVisibility(hideEnable ? View.VISIBLE : View.GONE);
+        }
+        updateHideSpoofDescText(spoofCount);
         requestHideStatsForUi();
     }
 
-    /** 向 system_server 异步拉取防检测累计拦截次数并刷新“防检测一键自检”副标题。 */
+    private void updateHideSpoofDescText(int spoofCount) {
+        if (hideA11ySpoofDesc == null) {
+            return;
+        }
+        String targetDisplay = !mCachedSpoofTargetLabel.isEmpty()
+                ? mCachedSpoofTargetLabel
+                : mCachedSpoofTarget;
+        if (spoofCount > 0) {
+            if (!targetDisplay.isEmpty()) {
+                hideA11ySpoofDesc.setText("已选择 " + spoofCount + " 个应用（自动伪装：" + targetDisplay + "）");
+            } else if (mHideStatsLoaded) {
+                hideA11ySpoofDesc.setText("已选择 " + spoofCount + " 个应用 · 未检测到系统无障碍套件（暂按原值放行）");
+            } else {
+                hideA11ySpoofDesc.setText("已选择 " + spoofCount + " 个应用（自动匹配本机系统无障碍套件）");
+            }
+        } else {
+            if (!targetDisplay.isEmpty()) {
+                hideA11ySpoofDesc.setText("让应用正常暴露控件树并隐藏第三方无障碍（本机可用：" + targetDisplay + "）");
+            } else if (mHideStatsLoaded) {
+                hideA11ySpoofDesc.setText("未检测到系统无障碍套件，请先安装 Android 无障碍套件");
+            } else {
+                hideA11ySpoofDesc.setText("让仅对系统读屏开放控件树的应用正常输出控件，同时隐藏第三方无障碍");
+            }
+        }
+    }
+
+    /** 向 system_server 异步拉取防检测累计拦截次数与自动伪装目标并刷新副标题。 */
     private void requestHideStatsForUi() {
         if (hideA11ySelfTestDesc == null || sp == null || !sp.getBoolean("lsposed_mode", false)) {
             return;
@@ -1411,6 +1464,12 @@ public class SettingsActivity extends AppCompatActivity {
                 }
                 long hits = resultData.getLong(HideSelfTestService.RES_HITS, 0L);
                 hideA11ySelfTestDesc.setText("本次开机已拦截目标应用检测 " + hits + " 次");
+                mHideStatsLoaded = true;
+                mCachedSpoofTarget = resultData.getString(HideSelfTestService.RES_SPOOF_TARGET, "");
+                mCachedSpoofTargetLabel = resultData.getString(HideSelfTestService.RES_SPOOF_TARGET_LABEL, "");
+                int spoofCount = ModuleConfig.countHidePackages(
+                        sp.getString(ModuleConfig.PREF_HIDE_SPOOF_PACKAGES, ""));
+                updateHideSpoofDescText(spoofCount);
             }
         };
         ModuleConfig.requestHideStats(this, rr);
@@ -1599,6 +1658,8 @@ public class SettingsActivity extends AppCompatActivity {
         String pointHitsRaw = data.getString(HideSelfTestService.RES_SELF_TEST_HITS, "");
         boolean hideEnabled = data.getBoolean(HideSelfTestService.RES_HIDE_ENABLED, false);
         int blockedCount = data.getInt(HideSelfTestService.RES_BLOCKED_COUNT, 0);
+        int spoofCount = data.getInt(HideSelfTestService.RES_SPOOF_COUNT, 0);
+        String spoofTarget = data.getString(HideSelfTestService.RES_SPOOF_TARGET, "");
         long queries = data.getLong(HideSelfTestService.RES_QUERIES, 0L);
         long hits = data.getLong(HideSelfTestService.RES_HITS, 0L);
         String lastHit = data.getString(HideSelfTestService.RES_LAST_HIT, "");
@@ -1715,6 +1776,8 @@ public class SettingsActivity extends AppCompatActivity {
                 .append('\n');
         diagReport.append("config: hideEnabled=").append(hideEnabled)
                 .append(", blockedCount=").append(blockedCount)
+                .append(", spoofCount=").append(spoofCount)
+                .append(", spoofTarget=").append(spoofTarget.isEmpty() ? "<none>" : spoofTarget)
                 .append(", queries=").append(queries)
                 .append(", hits=").append(hits);
         if (lastHit != null && !lastHit.isEmpty()) {
@@ -1807,16 +1870,31 @@ public class SettingsActivity extends AppCompatActivity {
         return 0L;
     }
 
-    private void showHideAccessibilityAppsDialog() {
+    private void showHideAccessibilityAppsDialog(final boolean spoofMode) {
         View dialogView = getLayoutInflater().inflate(R.layout.dialog_hide_apps, null);
+        TextView tvHint = dialogView.findViewById(R.id.tv_hide_dialog_hint);
         EditText editSearch = dialogView.findViewById(R.id.edit_search_hide_app);
         android.widget.CheckBox checkShowSystem = dialogView.findViewById(R.id.check_show_system_apps);
         TextView tvSelectedCount = dialogView.findViewById(R.id.tv_hide_selected_count);
         View progressView = dialogView.findViewById(R.id.progress_hide_apps);
         ListView listView = dialogView.findViewById(R.id.list_hide_apps);
 
+        if (tvHint != null) {
+            if (spoofMode) {
+                tvHint.setText("勾选后，这些应用仅能检测到系统无障碍套件（优先随选朗读），既可正常暴露控件树又会隐藏其他第三方无障碍；与「完全隐藏」名单自动互斥（重新打开目标应用生效）。");
+            } else {
+                tvHint.setText("勾选后，这些应用将完全无法检测到已开启的无障碍服务；与「伪装系统读屏」名单自动互斥（已在后台运行的应用重新打开即可生效）。");
+            }
+        }
+
+        final String currentPrefKey = spoofMode
+                ? ModuleConfig.PREF_HIDE_SPOOF_PACKAGES
+                : ModuleConfig.PREF_HIDE_PACKAGES;
+        final String oppositePrefKey = spoofMode
+                ? ModuleConfig.PREF_HIDE_PACKAGES
+                : ModuleConfig.PREF_HIDE_SPOOF_PACKAGES;
         final java.util.Set<String> selectedSet = new java.util.LinkedHashSet<>(
-                ModuleConfig.parseHidePackages(sp.getString(ModuleConfig.PREF_HIDE_PACKAGES, "")));
+                ModuleConfig.parseHidePackages(sp.getString(currentPrefKey, "")));
         tvSelectedCount.setText("已选 " + selectedSet.size() + " 个");
 
         final List<InstalledAppCache.Entry> allApps = new ArrayList<>();
@@ -1947,20 +2025,34 @@ public class SettingsActivity extends AppCompatActivity {
         }
 
         AlertDialog dialog = new MaterialAlertDialogBuilder(this)
-                .setTitle("选择防检测目标应用")
+                .setTitle(spoofMode ? "选择伪装系统读屏的目标应用" : "选择完全隐藏的目标应用")
                 .setView(dialogView)
                 .setPositiveButton("确定", (d, which) -> {
-                    String formatted = ModuleConfig.formatHidePackages(selectedSet);
-                    sp.edit().putString(ModuleConfig.PREF_HIDE_PACKAGES, formatted).apply();
+                    String formattedCurrent = ModuleConfig.formatHidePackages(selectedSet);
+                    String oppositeOld = sp.getString(oppositePrefKey, "");
+                    int oppositeOldCount = ModuleConfig.countHidePackages(oppositeOld);
+                    String oppositeNew = ModuleConfig.subtractHidePackages(oppositeOld, selectedSet);
+                    int movedCount = Math.max(0, oppositeOldCount - ModuleConfig.countHidePackages(oppositeNew));
+
+                    sp.edit()
+                            .putString(currentPrefKey, formattedCurrent)
+                            .putString(oppositePrefKey, oppositeNew)
+                            .apply();
+                    String hidePkgs = spoofMode ? oppositeNew : formattedCurrent;
+                    String spoofPkgs = spoofMode ? formattedCurrent : oppositeNew;
                     ModuleConfig.setHideConfig(SettingsActivity.this,
                             sp.getBoolean(ModuleConfig.PREF_HIDE_ENABLE, false),
-                            formatted);
+                            hidePkgs, spoofPkgs);
                     refreshHideA11yUi();
-                    Toast.makeText(SettingsActivity.this,
-                            selectedSet.isEmpty()
-                                    ? "已清空防检测名单"
-                                    : "已保存 " + selectedSet.size() + " 个应用",
-                            Toast.LENGTH_SHORT).show();
+                    String baseMsg = selectedSet.isEmpty()
+                            ? (spoofMode ? "已清空伪装系统读屏名单" : "已清空完全隐藏名单")
+                            : "已保存 " + selectedSet.size() + " 个应用";
+                    if (movedCount > 0) {
+                        baseMsg += spoofMode
+                                ? "（已从完全隐藏自动移出 " + movedCount + " 个）"
+                                : "（已从伪装系统读屏自动移出 " + movedCount + " 个）";
+                    }
+                    Toast.makeText(SettingsActivity.this, baseMsg, Toast.LENGTH_SHORT).show();
                 })
                 .setNegativeButton("取消", null)
                 .setNeutralButton("清空已选", null)

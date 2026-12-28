@@ -55,6 +55,7 @@ public class ModuleConfigTest {
         assertFalse(ModuleConfig.shouldDrainForSecureKey(ModuleConfig.KEY_ONE_KEY_SNAPSHOT));
         assertFalse(ModuleConfig.shouldDrainForSecureKey(ModuleConfig.KEY_HIDE_ENABLE));
         assertFalse(ModuleConfig.shouldDrainForSecureKey(ModuleConfig.KEY_HIDE_PACKAGES));
+        assertFalse(ModuleConfig.shouldDrainForSecureKey(ModuleConfig.KEY_HIDE_SPOOF_PACKAGES));
     }
 
     @Test
@@ -89,6 +90,12 @@ public class ModuleConfigTest {
         assertEquals(
                 "com.a.app:com.b.app",
                 ModuleConfig.formatHidePackages(Arrays.asList("com.b.app", " com.a.app ", "com.b.app")));
+        assertEquals(
+                "com.a.app",
+                ModuleConfig.subtractHidePackages("com.b.app:com.a.app", Arrays.asList("com.b.app")));
+        assertEquals(
+                "",
+                ModuleConfig.subtractHidePackages("com.b.app", Arrays.asList("com.b.app")));
     }
 }
 

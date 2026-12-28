@@ -290,9 +290,11 @@ public final class ModuleConfig {
     public static final String KEY_ONE_KEY_SNAPSHOT = "a11y_module_one_key_snapshot";
     public static final String KEY_HIDE_ENABLE = "a11y_module_hide_enable";
     public static final String KEY_HIDE_PACKAGES = "a11y_module_hide_packages";
+    public static final String KEY_HIDE_SPOOF_PACKAGES = "a11y_module_hide_spoof_packages";
 
     public static final String PREF_HIDE_ENABLE = "lsposed_hide_accessibility_enable";
     public static final String PREF_HIDE_PACKAGES = "lsposed_hide_accessibility_packages";
+    public static final String PREF_HIDE_SPOOF_PACKAGES = "lsposed_hide_accessibility_spoof_packages";
 
     private static volatile String sLastSyncedServices = null;
 
@@ -323,14 +325,25 @@ public final class ModuleConfig {
         return "1".equals(get(context, KEY_PAUSE_IN_POWER_SAVE));
     }
 
-    /** 原子同步防无障碍检测配置（总开关 + 隐藏目标包名列表）。 */
+    /** 原子同步防无障碍检测配置（总开关 + 完全隐藏名单，保留旧 3 参签名兼容）。 */
     public static boolean setHideConfig(Context context, boolean enabled, String packages) {
-        String normalizedPackages = formatHidePackages(parseHidePackages(packages));
+        return setHideConfig(context, enabled, packages, getHideSpoofPackages(context));
+    }
+
+    /** 原子同步防无障碍检测配置（总开关 + 完全隐藏名单 + 伪装系统读屏名单，自动做互斥规范化）。 */
+    public static boolean setHideConfig(Context context, boolean enabled,
+            String hidePackages, String spoofPackages) {
+        Set<String> hideSet = new LinkedHashSet<>(parseHidePackages(hidePackages));
+        Set<String> spoofSet = new LinkedHashSet<>(parseHidePackages(spoofPackages));
+        spoofSet.removeAll(hideSet);
+        String normalizedHide = formatHidePackages(hideSet);
+        String normalizedSpoof = formatHidePackages(spoofSet);
         String enableVal = enabled ? "1" : "0";
         put(context, KEY_HIDE_ENABLE, enableVal);
-        put(context, KEY_HIDE_PACKAGES, normalizedPackages);
+        put(context, KEY_HIDE_PACKAGES, normalizedHide);
+        put(context, KEY_HIDE_SPOOF_PACKAGES, normalizedSpoof);
         return sendServiceCommandPayload(context,
-                "sync_hide:" + enableVal + "|" + normalizedPackages);
+                "sync_hide:" + enableVal + "|" + normalizedHide + "|" + normalizedSpoof);
     }
 
     public static boolean isHideEnabled(Context context) {
@@ -340,6 +353,32 @@ public final class ModuleConfig {
     public static String getHidePackages(Context context) {
         String value = get(context, KEY_HIDE_PACKAGES);
         return value == null ? "" : value;
+    }
+
+    public static String getHideSpoofPackages(Context context) {
+        String value = get(context, KEY_HIDE_SPOOF_PACKAGES);
+        return value == null ? "" : value;
+    }
+
+    /**
+     * 从另一份互斥名单中移除与本次选中集合冲突的包名，返回规范化后的剩余名单字符串。
+     * 用于「完全隐藏」与「伪装系统读屏」两份名单的双向自动互斥。
+     */
+    public static String subtractHidePackages(String existingRaw,
+            java.util.Collection<String> toRemove) {
+        List<String> existing = parseHidePackages(existingRaw);
+        if (existing.isEmpty()) {
+            return "";
+        }
+        Set<String> remaining = new LinkedHashSet<>(existing);
+        if (toRemove != null && !toRemove.isEmpty()) {
+            for (String pkg : toRemove) {
+                if (pkg != null) {
+                    remaining.remove(pkg.trim());
+                }
+            }
+        }
+        return formatHidePackages(remaining);
     }
 
     /** 异步查询 system_server 内存中的防检测实时统计（零 Settings 写入），供设置页副标题展示。 */
@@ -426,7 +465,8 @@ public final class ModuleConfig {
         setPauseInPowerSave(context, sp.getBoolean("pause_in_power_save", false));
         setHideConfig(context,
                 sp.getBoolean(PREF_HIDE_ENABLE, false),
-                sp.getString(PREF_HIDE_PACKAGES, ""));
+                sp.getString(PREF_HIDE_PACKAGES, ""),
+                sp.getString(PREF_HIDE_SPOOF_PACKAGES, ""));
         triggerScan(context);
         startLogSync(context);
         drainLogs(context);

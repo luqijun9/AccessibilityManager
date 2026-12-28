@@ -64,6 +64,9 @@ public class HideSelfTestService extends Service {
     public static final String RES_FRAMEWORK = "framework";
     public static final String RES_HIDE_ENABLED = "hide_enabled";
     public static final String RES_BLOCKED_COUNT = "blocked_count";
+    public static final String RES_SPOOF_COUNT = "spoof_count";
+    public static final String RES_SPOOF_TARGET = "spoof_target";
+    public static final String RES_SPOOF_TARGET_LABEL = "spoof_target_label";
     public static final String RES_QUERIES = "queries";
     public static final String RES_HITS = "hits";
     public static final String RES_LAST_HIT = "last_hit";
@@ -199,6 +202,9 @@ public class HideSelfTestService extends Service {
         dst.putString(RES_FRAMEWORK, src.getString("framework", ""));
         dst.putBoolean(RES_HIDE_ENABLED, src.getBoolean("hide_enabled", false));
         dst.putInt(RES_BLOCKED_COUNT, src.getInt("blocked_count", 0));
+        dst.putInt(RES_SPOOF_COUNT, src.getInt("spoof_count", 0));
+        dst.putString(RES_SPOOF_TARGET, src.getString("spoof_target", ""));
+        dst.putString(RES_SPOOF_TARGET_LABEL, src.getString("spoof_target_label", ""));
         dst.putLong(RES_QUERIES, src.getLong("queries", 0L));
         dst.putLong(RES_HITS, src.getLong("hits", 0L));
         dst.putString(RES_LAST_HIT, src.getString("last_hit", ""));

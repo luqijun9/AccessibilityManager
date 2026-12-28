@@ -116,6 +116,7 @@ public class AutoRepairEntry extends XposedModule {
     static final String KEY_ONE_KEY_SNAPSHOT = "a11y_module_one_key_snapshot";
     static final String KEY_HIDE_ENABLE = "a11y_module_hide_enable";
     static final String KEY_HIDE_PACKAGES = "a11y_module_hide_packages";
+    static final String KEY_HIDE_SPOOF_PACKAGES = "a11y_module_hide_spoof_packages";
     static final String KEY_CMD_ACK = "a11y_module_cmd_ack";
     static final String KEY_TOAST = "a11y_module_toast";
     static final String KEY_LOADED = "a11y_module_loaded";
@@ -1780,10 +1781,22 @@ public class AutoRepairEntry extends XposedModule {
                     }
                     if (KEY_HIDE_ENABLE.equals(key)) {
                         ModuleConfigStore.refreshHideEnableCache();
+                        if (ModuleConfigStore.isHideEnabled()
+                                && !ModuleConfigStore.getHideSpoofPackagesSet().isEmpty()) {
+                            AccessibilityHideGuard.refreshSpoofTargetIfNeeded(false);
+                        }
                         return;
                     }
                     if (KEY_HIDE_PACKAGES.equals(key)) {
                         ModuleConfigStore.refreshHidePackagesCache();
+                        return;
+                    }
+                    if (KEY_HIDE_SPOOF_PACKAGES.equals(key)) {
+                        ModuleConfigStore.refreshHideSpoofPackagesCache();
+                        if (ModuleConfigStore.isHideEnabled()
+                                && !ModuleConfigStore.getHideSpoofPackagesSet().isEmpty()) {
+                            AccessibilityHideGuard.refreshSpoofTargetIfNeeded(false);
+                        }
                         return;
                     }
                     if (SETTING_LOW_POWER.equals(key)
@@ -2165,7 +2178,8 @@ public class AutoRepairEntry extends XposedModule {
             return;
         }
         if ("hide_stats".equals(body)) {
-            // 只读查询防检测拦截统计，不写 Settings、不触发扫描，毫秒级回传设置页副标题
+            // 只读查询防检测拦截统计，不写 Settings、不触发扫描；顺带懒预热系统读屏伪装目标供设置页展示
+            AccessibilityHideGuard.refreshSpoofTargetIfNeeded(false);
             if (receiver != null) {
                 try {
                     receiver.send(0, AccessibilityHideGuard.buildSelfTestResultBundle(""));
@@ -2376,35 +2390,51 @@ public class AutoRepairEntry extends XposedModule {
         }
 
         if ("sync_hide".equals(action)) {
-            // 协议格式：<enable>|<packages>（使用 '|' 分隔，避开 applyServiceCommand 预留的 '#' 去重后缀）
-            int sep = component.indexOf('|');
-            String enableStr = sep >= 0 ? component.substring(0, sep) : component;
-            String pkgs = sep >= 0 ? component.substring(sep + 1) : "";
-            String normEnable = "1".equals(enableStr) ? "1" : "0";
-
+            // 协议格式：<enable>|<hidePackages>|<spoofPackages>（向后兼容旧版 2 段 <enable>|<hidePackages>）
             String prevEnable = ModuleConfigStore.getHideEnableCache() != null
                     ? ModuleConfigStore.getHideEnableCache()
                     : ModuleConfigStore.readConfig(KEY_HIDE_ENABLE);
             String prevPkgs = ModuleConfigStore.getHidePackagesCache() != null
                     ? ModuleConfigStore.getHidePackagesCache()
                     : ModuleConfigStore.readConfig(KEY_HIDE_PACKAGES);
+            String prevSpoofPkgs = ModuleConfigStore.getHideSpoofPackagesCache() != null
+                    ? ModuleConfigStore.getHideSpoofPackagesCache()
+                    : ModuleConfigStore.readConfig(KEY_HIDE_SPOOF_PACKAGES);
+
+            AccessibilityHideGuard.SyncHidePayload parsed =
+                    AccessibilityHideGuard.parseSyncHidePayload(component, prevSpoofPkgs);
+            String normEnable = parsed.enable;
+            String pkgs = parsed.hidePackages;
+            String spoofPkgs = parsed.spoofPackages;
+
             boolean changed = !normEnable.equals(prevEnable)
-                    || !pkgs.equals(prevPkgs == null ? "" : prevPkgs);
+                    || !pkgs.equals(prevPkgs == null ? "" : prevPkgs)
+                    || !spoofPkgs.equals(prevSpoofPkgs == null ? "" : prevSpoofPkgs);
 
             ModuleConfigStore.setHideEnableCache(normEnable);
             ModuleConfigStore.setHidePackagesCache(pkgs);
+            ModuleConfigStore.setHideSpoofPackagesCache(spoofPkgs);
             if (ctx != null) {
                 ModuleConfigStore.writeSecureSetting(KEY_HIDE_ENABLE, normEnable);
                 ModuleConfigStore.writeSecureSetting(KEY_HIDE_PACKAGES, pkgs);
+                ModuleConfigStore.writeSecureSetting(KEY_HIDE_SPOOF_PACKAGES, spoofPkgs);
+            }
+            if ("1".equals(normEnable) && !ModuleConfigStore.getHideSpoofPackagesSet().isEmpty()) {
+                AccessibilityHideGuard.refreshSpoofTargetIfNeeded(true);
             }
             int pkgCount = ModuleConfigStore.getHidePackagesSet().size();
+            int spoofCount = ModuleConfigStore.getHideSpoofPackagesSet().size();
             if (changed) {
+                String spoofInfo = spoofCount > 0
+                        ? ", spoof=" + spoofCount
+                                + "(" + AccessibilityHideGuard.getCachedSpoofTargetComponent() + ")"
+                        : ", spoof=0";
                 EventLogBuffer.event("配置",
                         "模块已生效防无障碍检测配置: enabled=" + ("1".equals(normEnable))
-                                + ", apps=" + pkgCount);
+                                + ", hide=" + pkgCount + spoofInfo);
             } else {
                 EventLogBuffer.log("sync_hide unchanged: enabled=" + normEnable
-                        + " apps=" + pkgCount);
+                        + " hide=" + pkgCount + " spoof=" + spoofCount);
             }
             notifyCommandAck();
             return;

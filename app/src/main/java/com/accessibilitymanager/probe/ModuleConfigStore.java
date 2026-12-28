@@ -41,6 +41,8 @@ final class ModuleConfigStore {
     private static volatile String sHideEnableCache;
     private static volatile String sHidePackagesCache;
     private static volatile Set<String> sHidePackagesSet = java.util.Collections.emptySet();
+    private static volatile String sHideSpoofPackagesCache;
+    private static volatile Set<String> sHideSpoofPackagesSet = java.util.Collections.emptySet();
 
     private static volatile boolean sSuperPowerSaveActive;
     private static volatile boolean sNormalPowerSaveActive;
@@ -142,6 +144,9 @@ final class ModuleConfigStore {
                 false, observer);
         resolver.registerContentObserver(
                 Settings.Secure.getUriFor(AutoRepairEntry.KEY_HIDE_PACKAGES),
+                false, observer);
+        resolver.registerContentObserver(
+                Settings.Secure.getUriFor(AutoRepairEntry.KEY_HIDE_SPOOF_PACKAGES),
                 false, observer);
         resolver.registerContentObserver(Settings.Secure.getUriFor(AutoRepairEntry.SETTING_ENABLED),
                 false, observer);
@@ -284,6 +289,12 @@ final class ModuleConfigStore {
         }
         if (sHidePackagesCache == null) {
             setHidePackagesCache(readSecure(AutoRepairEntry.KEY_HIDE_PACKAGES));
+        }
+        if (sHideSpoofPackagesCache == null) {
+            setHideSpoofPackagesCache(readSecure(AutoRepairEntry.KEY_HIDE_SPOOF_PACKAGES));
+        }
+        if (isHideEnabled() && !sHideSpoofPackagesSet.isEmpty()) {
+            AccessibilityHideGuard.refreshSpoofTargetIfNeeded(false);
         }
     }
 
@@ -479,6 +490,24 @@ final class ModuleConfigStore {
 
     static void refreshHidePackagesCache() {
         setHidePackagesCache(readSecure(AutoRepairEntry.KEY_HIDE_PACKAGES));
+    }
+
+    static String getHideSpoofPackagesCache() {
+        return sHideSpoofPackagesCache;
+    }
+
+    static Set<String> getHideSpoofPackagesSet() {
+        return sHideSpoofPackagesSet;
+    }
+
+    static void setHideSpoofPackagesCache(String value) {
+        String normalized = value == null ? "" : value;
+        sHideSpoofPackagesCache = normalized;
+        sHideSpoofPackagesSet = AccessibilityHideGuard.parsePackageSet(normalized);
+    }
+
+    static void refreshHideSpoofPackagesCache() {
+        setHideSpoofPackagesCache(readSecure(AutoRepairEntry.KEY_HIDE_SPOOF_PACKAGES));
     }
 
     static String getLastObservedEnabled() {
@@ -1179,6 +1208,9 @@ final class ModuleConfigStore {
         if (sHidePackagesCache != null) {
             state.put("cfg_hide_packages", sHidePackagesCache);
         }
+        if (sHideSpoofPackagesCache != null) {
+            state.put("cfg_hide_spoof_packages", sHideSpoofPackagesCache);
+        }
     }
 
     static void restoreHotReloadState(java.util.Map<?, ?> state) {
@@ -1206,6 +1238,10 @@ final class ModuleConfigStore {
         if (hidePackages instanceof String) {
             setHidePackagesCache((String) hidePackages);
         }
+        Object hideSpoofPackages = state.get("cfg_hide_spoof_packages");
+        if (hideSpoofPackages instanceof String) {
+            setHideSpoofPackagesCache((String) hideSpoofPackages);
+        }
     }
 
     static void clearForHotReload() {
@@ -1218,6 +1254,8 @@ final class ModuleConfigStore {
         sHideEnableCache = null;
         sHidePackagesCache = null;
         sHidePackagesSet = java.util.Collections.emptySet();
+        sHideSpoofPackagesCache = null;
+        sHideSpoofPackagesSet = java.util.Collections.emptySet();
         sSuperPowerSaveActive = false;
         sNormalPowerSaveActive = false;
         sPowerPauseReason = RepairPolicy.POWER_PAUSE_NONE;
@@ -1242,6 +1280,8 @@ final class ModuleConfigStore {
         sHideEnableCache = null;
         sHidePackagesCache = null;
         sHidePackagesSet = java.util.Collections.emptySet();
+        sHideSpoofPackagesCache = null;
+        sHideSpoofPackagesSet = java.util.Collections.emptySet();
         sLastEnabledReadError = null;
     }
 }
