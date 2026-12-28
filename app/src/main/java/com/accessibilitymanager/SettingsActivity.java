@@ -1441,7 +1441,7 @@ public class SettingsActivity extends AppCompatActivity {
             if (mHideStatsLoaded && targetDisplay.isEmpty()) {
                 hideA11ySpoofDesc.setText("未检测到系统无障碍套件，请先安装 Android 无障碍套件");
             } else {
-                hideA11ySpoofDesc.setText("解决部分应用限制读取页面，同时隐藏第三方服务");
+                hideA11ySpoofDesc.setText("解决微信等应用限制读取页面，同时隐藏第三方服务");
             }
         }
     }
@@ -1879,7 +1879,7 @@ public class SettingsActivity extends AppCompatActivity {
 
         if (tvHint != null) {
             if (spoofMode) {
-                tvHint.setText("勾选的应用仅能看到系统读屏（优先随选朗读），可解决部分应用限制读取页面并隐藏第三方服务。与「完全隐藏应用」互斥，重开目标应用生效。");
+                tvHint.setText("勾选的应用仅能看到系统读屏（优先随选朗读），可解决微信等应用限制读取页面并隐藏第三方服务。与「完全隐藏应用」互斥，重开目标应用生效。");
             } else {
                 tvHint.setText("勾选的应用将无法检测到已开启的无障碍服务。与「系统读屏伪装」互斥，重开目标应用生效。");
             }
@@ -1906,8 +1906,10 @@ public class SettingsActivity extends AppCompatActivity {
                 boolean showSys = checkShowSystem.isChecked();
                 List<InstalledAppCache.Entry> filtered = new ArrayList<>();
                 for (InstalledAppCache.Entry item : allApps) {
+                    boolean isWeChatPinned = spoofMode && "com.tencent.mm".equals(item.packageName);
                     if (!showSys && InstalledAppCache.isSystemForHidePicker(item)
-                            && !selectedSet.contains(item.packageName)) {
+                            && !selectedSet.contains(item.packageName)
+                            && !isWeChatPinned) {
                         continue;
                     }
                     if (!query.isEmpty()) {
@@ -1925,6 +1927,13 @@ public class SettingsActivity extends AppCompatActivity {
                     boolean bSel = selectedSet.contains(b.packageName);
                     if (aSel != bSel) {
                         return aSel ? -1 : 1;
+                    }
+                    if (spoofMode) {
+                        boolean aWeChat = "com.tencent.mm".equals(a.packageName);
+                        boolean bWeChat = "com.tencent.mm".equals(b.packageName);
+                        if (aWeChat != bWeChat) {
+                            return aWeChat ? -1 : 1;
+                        }
                     }
                     return a.pinyin.compareToIgnoreCase(b.pinyin);
                 });

@@ -430,7 +430,7 @@
                                         android:id="@+id/hide_a11y_spoof_desc"
                                         android:layout_width="wrap_content"
                                         android:layout_height="wrap_content"
-                                        android:text="解决部分应用限制读取页面，同时隐藏第三方服务"
+                                        android:text="解决微信等应用限制读取页面，同时隐藏第三方服务"
                                         android:textColor="@color/text_secondary"
                                         android:textSize="13sp"
                                         android:layout_marginTop="2dp" />
