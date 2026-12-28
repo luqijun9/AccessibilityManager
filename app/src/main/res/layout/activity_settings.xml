@@ -378,7 +378,7 @@
                                         android:id="@+id/hide_a11y_apps_desc"
                                         android:layout_width="wrap_content"
                                         android:layout_height="wrap_content"
-                                        android:text="向指定应用隐藏已开启的无障碍服务"
+                                        android:text="彻底隐藏无障碍，无障碍工具在该应用内可能无法读取页面"
                                         android:textColor="@color/text_secondary"
                                         android:textSize="13sp"
                                         android:layout_marginTop="2dp" />
