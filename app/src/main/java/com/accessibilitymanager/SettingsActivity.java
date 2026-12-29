@@ -1711,6 +1711,7 @@ public class SettingsActivity extends AppCompatActivity {
     /** 弹出「选择可见服务」对话框：支持自动选择与手动多选（三级分区 + 第三方服务默认折叠与防误选提示）。 */
     private void showVisibleServicesDialog() {
         View dialogView = getLayoutInflater().inflate(R.layout.dialog_visible_services, null);
+        android.widget.ScrollView scrollView = dialogView.findViewById(R.id.scroll_visible_services);
         android.widget.RadioGroup rgMode = dialogView.findViewById(R.id.rg_visible_service_mode);
         android.widget.RadioButton rbAuto = dialogView.findViewById(R.id.rb_visible_mode_auto);
         android.widget.RadioButton rbManual = dialogView.findViewById(R.id.rb_visible_mode_manual);
@@ -1767,6 +1768,7 @@ public class SettingsActivity extends AppCompatActivity {
         }
 
         final Runnable[] renderHolder = new Runnable[1];
+        final View[] currentFoldHeaderRef = new View[1];
         Runnable updateSummary = () -> {
             if (!isManualMode[0]) {
                 tvSummary.setText(finalAutoPicked != null
@@ -1862,18 +1864,34 @@ public class SettingsActivity extends AppCompatActivity {
                 }
             }
 
-            // 3. 第三方服务（默认折叠 + 首次勾选弹防误选提醒）
+            // 3. 第三方服务（默认折叠 + 首次勾选弹防误选提醒 + 展开后自动滚动到可见区）
             if (!thirdParty.isEmpty()) {
                 TextView foldHeader = new TextView(this);
                 foldHeader.setText((thirdPartyExpanded[0] ? "▼ 第三方服务（谨慎勾选，共 " : "▶ 第三方服务（默认折叠，共 ")
                         + thirdParty.size() + " 项）");
                 foldHeader.setTextSize(13f);
-                foldHeader.setTextColor(getResources().getColor(R.color.text_secondary));
-                foldHeader.setPadding(dp(8), dp(12), dp(8), dp(6));
+                foldHeader.setTextColor(getResources().getColor(R.color.text_primary));
+                foldHeader.setGravity(android.view.Gravity.CENTER_VERTICAL);
+                foldHeader.setMinHeight(dp(44));
+                foldHeader.setPadding(dp(10), dp(10), dp(10), dp(10));
+                android.util.TypedValue outVal = new android.util.TypedValue();
+                if (getTheme().resolveAttribute(android.R.attr.selectableItemBackground, outVal, true)) {
+                    foldHeader.setBackgroundResource(outVal.resourceId);
+                }
                 foldHeader.setOnClickListener(v -> {
                     thirdPartyExpanded[0] = !thirdPartyExpanded[0];
                     renderHolder[0].run();
+                    if (thirdPartyExpanded[0] && scrollView != null) {
+                        scrollView.post(() -> {
+                            View latestHeader = currentFoldHeaderRef[0];
+                            if (latestHeader != null) {
+                                int targetY = Math.max(0, container.getTop() + latestHeader.getTop() - dp(8));
+                                scrollView.smoothScrollTo(0, targetY);
+                            }
+                        });
+                    }
                 });
+                currentFoldHeaderRef[0] = foldHeader;
                 container.addView(foldHeader);
 
                 if (thirdPartyExpanded[0]) {
