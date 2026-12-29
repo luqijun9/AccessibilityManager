@@ -66,23 +66,36 @@ final class AccessibilityHideGuard {
     static final String BUNDLE_VALUE_KEY = "value";
     static final String BUNDLE_GENERATION_INDEX_KEY = "_generation_index";
 
-    /** 调用方匹配到的防检测策略：放行 / 完全隐藏 / 伪装系统读屏。 */
+    /** 调用方匹配到的防检测策略：放行 / 隐藏全部服务 / 仅显示指定服务。 */
     static final int MODE_NONE = 0;
     static final int MODE_HIDE = 1;
     static final int MODE_SPOOF_READER = 2;
 
-    /** AccessibilityManager.STATE_FLAG_ACCESSIBILITY_ENABLED (低 32 位 bit 0)。 */
+    /** 仅显示指定服务模式下的服务选择来源：自动推荐 / 手动多选。 */
+    static final String VISIBLE_MODE_AUTO = "auto";
+    static final String VISIBLE_MODE_MANUAL = "manual";
+
+    /** 临时自检模式：未激活 / 验证隐藏全部服务 / 验证仅显示指定服务。 */
+    static final int SELF_TEST_MODE_NONE = 0;
+    static final int SELF_TEST_MODE_HIDE = 1;
+    static final int SELF_TEST_MODE_VISIBLE = 2;
+
+    /** AccessibilityManager.STATE_FLAG_ACCESSIBILITY_ENABLED (AOSP IntPair.first 高 32 位 bit 0)。 */
     static final long STATE_FLAG_ACCESSIBILITY_ENABLED = 1L;
-    /** AccessibilityManager.STATE_FLAG_TOUCH_EXPLORATION_ENABLED (低 32 位 bit 1，伪装时严禁置位)。 */
+    /** AccessibilityManager.STATE_FLAG_TOUCH_EXPLORATION_ENABLED (AOSP IntPair.first 高 32 位 bit 1，严禁凭空置位)。 */
     static final long STATE_FLAG_TOUCH_EXPLORATION_ENABLED = 2L;
-    /** AccessibilityEvent.TYPES_ALL_MASK (无符号 32 位全 1)。 */
+    /** AccessibilityEvent.TYPES_ALL_MASK (AOSP IntPair.second 低 32 位全 1)。 */
     static final long TYPES_ALL_MASK_UINT = 0xFFFFFFFFL;
     /** AccessibilityServiceInfo.FEEDBACK_SPOKEN。 */
     static final int FEEDBACK_SPOKEN_BIT = 1;
     /** AccessibilityServiceInfo.FEEDBACK_ALL_MASK。 */
     static final int FEEDBACK_ALL_MASK = -1;
-    /** 自动选优后的系统读屏目标缓存有效期（60s）：兼顾套件安装/卸载更新与热路径零 IPC。 */
+    /** 推荐系统服务分级阈值（>=500 纳入推荐列表）。 */
+    static final int RECOMMENDED_SCORE_THRESHOLD = 500;
+    /** 不可变可见服务快照缓存有效期（60s）：兼顾套件装卸更新与热路径零 IPC。 */
     static final long SPOOF_TARGET_CACHE_TTL_MS = 60_000L;
+    /** 副标题推荐服务展示上限。 */
+    static final int MAX_RECOMMENDED_LABELS = 3;
 
     /** Google Android 无障碍套件（含随选朗读 SelectToSpeak 与 TalkBack）。 */
     static final String PKG_GOOGLE_TALKBACK = "com.google.android.marvin.talkback";
@@ -142,6 +155,7 @@ final class AccessibilityHideGuard {
      * <p>2. 兜底边界：强制 5 秒 TTL，且在 {@code stopSelfTest} 或热重载时立即清零。
      */
     private static volatile int sSelfTestPid = -1;
+    private static volatile int sSelfTestMode = SELF_TEST_MODE_NONE;
     private static volatile long sSelfTestExpireAtMs = 0L;
     private static final ConcurrentHashMap<String, AtomicLong> sSelfTestPointHits =
             new ConcurrentHashMap<>();
@@ -166,19 +180,25 @@ final class AccessibilityHideGuard {
     private static volatile java.lang.reflect.Field sTransportOuterField;
     private static volatile boolean sTransportOuterFieldChecked;
     /**
-     * 伪装系统读屏目标缓存（纯 volatile 读，供 {@code Transport.call} 与 AMS 钩子无锁复用）。
+     * 按用户隔离的不可变“仅显示指定服务”快照缓存（主空间快照同步发布至 volatile 字段供热路径零锁读取）。
      *
-     * <p>1. 解决的真实场景与 OEM 行为：部分应用（如 Flutter/WebView/风控白名单应用）仅在检测到
-     *    系统无障碍套件（如 Google 随选朗读、TalkBack 或厂商读屏，带 {@code FEEDBACK_SPOKEN}）时
-     *    才构建并暴露完整控件树；本缓存保存从本机真实已安装服务中自动选优得到的
-     *    {@link AccessibilityServiceInfo} 与规范组件名，避免硬编码不存在的服务导致应用侧校验异常。
-     * <p>2. 前置假设与判断边界：{@code Transport.call} 热路径严禁同步调用 AMS/PM 以免与
-     *    {@code AMS.mLock} 交叉死锁，只读本 volatile 缓存；刷新由后台线程预热或在
-     *    {@code getEnabledAccessibilityServiceList} 锁外拦截期按 60s TTL 懒刷新。
-     * <p>3. 兜底补偿策略：若本机未安装任何可用系统无障碍套件，缓存为 {@code null}，
-     *    命中伪装名单时安全降级放行原值，绝不伪造空壳对象引发目标应用崩溃。
+     * <p>1. 解决的真实场景与 OEM 行为：
+     *    - 微信等应用不仅认可 Google 随选朗读 / TalkBack，还可能放行 ColorOS 小布助手、AI 助手、系统拖拽等
+     *      厂商系统无障碍服务；用户可通过“自动选择”或“手动多选”控制对目标应用可见的服务集合；
+     *    - 国产系统双开（userId=999）与主空间（userId=0）已安装服务可能不同，按 userId 分桶缓存并支持
+     *      回退主空间补全，避免双开冲空主空间快照。
+     * <p>2. 前置假设与判断边界：
+     *    {@code Transport.call} 热路径严禁同步调用 AMS/PM（避免与 {@code AMS.mLock} 交叉死锁），
+     *    只读本不可变快照；刷新由后台 {@code sHandler} 线程预热或在 {@code getEnabledAccessibilityServiceList}
+     *    锁外拦截期按 60s TTL 懒刷新。
+     * <p>3. 兜底补偿策略（P0 安全防泄露）：
+     *    若受保护应用命中“仅显示指定服务”，但当前快照为空或有效服务集合为空（如手动勾选服务全部卸载/冻结），
+     *    三条路径（{@code addClient} / {@code getEnabledAccessibilityServiceList} / {@code Settings.Secure}）
+     *    <b>统一降级为隐藏全部服务</b>，绝不放行真实列表把第三方无障碍暴露给目标应用。
      */
-    private static volatile SpoofReaderTarget sCachedSpoofTarget;
+    private static final ConcurrentHashMap<Integer, VisibleServiceSnapshot> sVisibleSnapshotsByUser =
+            new ConcurrentHashMap<>();
+    private static volatile VisibleServiceSnapshot sPrimaryVisibleSnapshot;
     private static volatile Object sAmsInstance;
     private static volatile Method sGetInstalledListMethod;
     private static volatile boolean sGetInstalledListChecked;
@@ -199,36 +219,106 @@ final class AccessibilityHideGuard {
         }
     }
 
-    /** 伪装系统读屏模式的本机已安装目标快照。 */
+    /** 单个已解析生效的可见服务条目（不可变）。 */
     static final class SpoofReaderTarget {
         final Object serviceInfo;
         final String componentName;
         final String label;
         final int feedbackType;
         final int score;
+        final boolean isSystemApp;
         final long cachedAtElapsedMs;
 
         SpoofReaderTarget(Object serviceInfo, String componentName, String label,
                 int feedbackType, int score, long cachedAtElapsedMs) {
+            this(serviceInfo, componentName, label, feedbackType, score, score >= 0, cachedAtElapsedMs);
+        }
+
+        SpoofReaderTarget(Object serviceInfo, String componentName, String label,
+                int feedbackType, int score, boolean isSystemApp, long cachedAtElapsedMs) {
             this.serviceInfo = serviceInfo;
             this.componentName = componentName;
             this.label = label;
             this.feedbackType = feedbackType;
             this.score = score;
+            this.isSystemApp = isSystemApp;
             this.cachedAtElapsedMs = cachedAtElapsedMs;
         }
     }
 
-    /** {@code sync_hide} 广播载荷解析结果（兼容 2 段旧协议与 3 段新协议）。 */
+    /** 按用户构建并整体原子发布的“向应用显示的服务”不可变快照。 */
+    static final class VisibleServiceSnapshot {
+        final String mode;
+        final List<SpoofReaderTarget> resolvedServices;
+        final String secureServicesValue;
+        final List<String> resolvedLabels;
+        final List<String> recommendedLabels;
+        final int configuredManualCount;
+        final int missingManualCount;
+        final int combinedFeedbackMask;
+        final long cachedAtElapsedMs;
+
+        VisibleServiceSnapshot(
+                String mode,
+                List<SpoofReaderTarget> resolvedServices,
+                List<String> recommendedLabels,
+                int configuredManualCount,
+                int missingManualCount,
+                long cachedAtElapsedMs) {
+            this.mode = VISIBLE_MODE_MANUAL.equals(mode) ? VISIBLE_MODE_MANUAL : VISIBLE_MODE_AUTO;
+            List<SpoofReaderTarget> safeServices = resolvedServices == null
+                    ? Collections.emptyList()
+                    : Collections.unmodifiableList(new ArrayList<>(resolvedServices));
+            this.resolvedServices = safeServices;
+            StringBuilder compSb = new StringBuilder();
+            List<String> labels = new ArrayList<>(safeServices.size());
+            int mask = 0;
+            for (SpoofReaderTarget item : safeServices) {
+                if (item == null || item.componentName == null || item.componentName.isEmpty()) {
+                    continue;
+                }
+                if (compSb.length() > 0) {
+                    compSb.append(':');
+                }
+                compSb.append(item.componentName);
+                labels.add(item.label != null && !item.label.isEmpty() ? item.label : item.componentName);
+                mask |= item.feedbackType;
+            }
+            this.secureServicesValue = compSb.toString();
+            this.resolvedLabels = Collections.unmodifiableList(labels);
+            this.recommendedLabels = recommendedLabels == null
+                    ? Collections.emptyList()
+                    : Collections.unmodifiableList(new ArrayList<>(recommendedLabels));
+            this.configuredManualCount = Math.max(0, configuredManualCount);
+            this.missingManualCount = Math.max(0, missingManualCount);
+            this.combinedFeedbackMask = mask;
+            this.cachedAtElapsedMs = cachedAtElapsedMs;
+        }
+
+        boolean hasEffectiveServices() {
+            return !resolvedServices.isEmpty() && !secureServicesValue.isEmpty();
+        }
+    }
+
+    /** {@code sync_hide} / {@code sync_hide_v2} 广播载荷解析结果。 */
     static final class SyncHidePayload {
         final String enable;
         final String hidePackages;
         final String spoofPackages;
+        final String visibleMode;
+        final String visibleServices;
 
         SyncHidePayload(String enable, String hidePackages, String spoofPackages) {
+            this(enable, hidePackages, spoofPackages, VISIBLE_MODE_AUTO, "");
+        }
+
+        SyncHidePayload(String enable, String hidePackages, String spoofPackages,
+                String visibleMode, String visibleServices) {
             this.enable = enable;
             this.hidePackages = hidePackages;
             this.spoofPackages = spoofPackages;
+            this.visibleMode = normalizeVisibleMode(visibleMode);
+            this.visibleServices = visibleServices == null ? "" : visibleServices;
         }
     }
 
@@ -364,34 +454,77 @@ final class AccessibilityHideGuard {
         return replacementValueForSecureKey(key, MODE_HIDE, null);
     }
 
+    /** 规范化可见服务模式：仅明确为 {@code "manual"} 时启用手动多选，其余一律归为 {@code "auto"}。 */
+    static String normalizeVisibleMode(String raw) {
+        return VISIBLE_MODE_MANUAL.equals(raw) ? VISIBLE_MODE_MANUAL : VISIBLE_MODE_AUTO;
+    }
+
+    /**
+     * 解析冒号分隔的可见服务组件集合（兼容短类名 {@code pkg/.Cls} 与完整类名 {@code pkg/pkg.Cls}），
+     * 统一展开为规范完整组件名，去重保序。
+     */
+    static Set<String> parseServiceComponentSet(String raw) {
+        if (raw == null || raw.trim().isEmpty()) {
+            return Collections.emptySet();
+        }
+        LinkedHashSet<String> set = new LinkedHashSet<>();
+        for (String token : raw.split("[:;,\\s]+")) {
+            ComponentKey key = ComponentKey.parse(token);
+            if (key != null) {
+                set.add(key.flatten());
+            }
+        }
+        return set.isEmpty() ? Collections.emptySet() : Collections.unmodifiableSet(set);
+    }
+
+    /** 将可见服务组件集合规范化为完整组件名排序去重后的冒号分隔字符串。 */
+    static String normalizeServiceComponentList(java.util.Collection<String> rawComponents) {
+        if (rawComponents == null || rawComponents.isEmpty()) {
+            return "";
+        }
+        TreeSet<String> sorted = new TreeSet<>();
+        for (String raw : rawComponents) {
+            ComponentKey key = ComponentKey.parse(raw);
+            if (key != null) {
+                sorted.add(key.flatten());
+            }
+        }
+        if (sorted.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (String item : sorted) {
+            if (sb.length() > 0) {
+                sb.append(':');
+            }
+            sb.append(item);
+        }
+        return sb.toString();
+    }
+
     /**
      * 按防检测策略计算 {@code Settings.Secure} 键的伪装值。
      *
-     * <p>1. 解决场景：完全隐藏模式需返回“未开启（0 / 空串）”；伪装系统读屏模式需返回
-     *    “已开启（1 / 单个系统读屏组件名）”，使目标应用暴露控件树的同时看不到第三方无障碍。
-     * <p>2. 兜底策略：伪装模式下若 {@code spoofComponent} 为空（本机无可用系统无障碍套件），
-     *    返回 {@code null} 安全放行原值，绝不写坏原始返回值。
+     * <p>1. 解决场景：
+     *    - 隐藏全部服务（{@link #MODE_HIDE}）：返回“未开启（0 / 空串）”；
+     *    - 仅显示指定服务（{@link #MODE_SPOOF_READER}）：有有效服务时返回“已开启（1 / 冒号分隔完整组件名）”。
+     * <p>2. 兜底策略（P0 安全防泄露）：
+     *    命中 {@link #MODE_SPOOF_READER} 但有效服务为空（如手动勾选服务全部卸载/冻结）时，
+     *    <b>严禁</b>返回 {@code null} 放行原始真实列表，而是统一降级为隐藏全部服务（{@code "0"} / {@code ""}），
+     *    防止受保护应用借失效瞬间窥探真实第三方无障碍服务。
      */
     static String replacementValueForSecureKey(String key, int mode, String spoofComponent) {
-        if (mode == MODE_HIDE) {
-            if (KEY_ENABLED_SERVICES.equals(key)) {
-                return "";
-            }
-            if (KEY_ACCESSIBILITY_ENABLED.equals(key)) {
-                return "0";
-            }
+        if (!KEY_ENABLED_SERVICES.equals(key) && !KEY_ACCESSIBILITY_ENABLED.equals(key)) {
             return null;
+        }
+        if (mode == MODE_HIDE) {
+            return KEY_ENABLED_SERVICES.equals(key) ? "" : "0";
         }
         if (mode == MODE_SPOOF_READER) {
             if (spoofComponent == null || spoofComponent.isEmpty()) {
-                return null;
+                return KEY_ENABLED_SERVICES.equals(key) ? "" : "0";
             }
-            if (KEY_ENABLED_SERVICES.equals(key)) {
-                return spoofComponent;
-            }
-            if (KEY_ACCESSIBILITY_ENABLED.equals(key)) {
-                return "1";
-            }
+            return KEY_ENABLED_SERVICES.equals(key) ? spoofComponent : "1";
         }
         return null;
     }
@@ -408,7 +541,7 @@ final class AccessibilityHideGuard {
         return isAnyGuardActive(moduleEnabled, hideEnabled, blockedPackages, Collections.emptySet());
     }
 
-    /** 热路径统一快判：任一名单（完全隐藏或伪装系统读屏）非空时激活。 */
+    /** 热路径统一快判：任一名单（隐藏全部服务或仅显示指定服务）非空时激活。 */
     static boolean isAnyGuardActive(boolean moduleEnabled, boolean hideEnabled,
             Set<String> hidePackages, Set<String> spoofPackages) {
         if (!moduleEnabled || !hideEnabled) {
@@ -420,10 +553,15 @@ final class AccessibilityHideGuard {
     }
 
     /**
-     * 解析 {@code sync_hide} 广播载荷（兼容旧版 2 段 {@code enable|hide} 与新版 3 段
-     * {@code enable|hide|spoof}），并对两名单执行“完全隐藏优先”的互斥去重。
+     * 解析旧版 {@code sync_hide} 广播载荷（兼容 2 段 {@code enable|hide} 与 3 段
+     * {@code enable|hide|spoof}），保留既有可见服务选择不变，并对两应用名单执行“隐藏全部服务优先”互斥去重。
      */
     static SyncHidePayload parseSyncHidePayload(String payload, String fallbackSpoofPackages) {
+        return parseSyncHidePayload(payload, fallbackSpoofPackages, VISIBLE_MODE_AUTO, "");
+    }
+
+    static SyncHidePayload parseSyncHidePayload(String payload, String fallbackSpoofPackages,
+            String fallbackVisibleMode, String fallbackVisibleServices) {
         String raw = payload == null ? "" : payload;
         int firstSep = raw.indexOf('|');
         String enableStr = firstSep >= 0 ? raw.substring(0, firstSep) : raw;
@@ -441,12 +579,40 @@ final class AccessibilityHideGuard {
         }
         Set<String> hideSet = parsePackageSet(hideRaw);
         Set<String> spoofSet = new LinkedHashSet<>(parsePackageSet(spoofRaw));
-        // 若同一应用同时出现在两份名单中，保守以“完全隐藏”优先，避免强风控应用误露无障碍
         spoofSet.removeAll(hideSet);
         return new SyncHidePayload(
                 normEnable,
                 normalizePackageList(hideSet),
-                normalizePackageList(spoofSet));
+                normalizePackageList(spoofSet),
+                normalizeVisibleMode(fallbackVisibleMode),
+                normalizeServiceComponentList(parseServiceComponentSet(fallbackVisibleServices)));
+    }
+
+    /**
+     * 解析新版 {@code sync_hide_v2} 广播载荷：
+     * {@code <enable>|<hidePackages>|<spoofPackages>|<visibleMode>|<visibleServices>}。
+     *
+     * <p>边界保证：独立协议命令避免老版本探针误吞第 4/5 段；两份应用名单自动按“隐藏全部服务优先”互斥，
+     * 可见服务列表统一规范化为完整组件名并排序去重。
+     */
+    static SyncHidePayload parseSyncHideV2Payload(String payload) {
+        String raw = payload == null ? "" : payload;
+        String[] parts = raw.split("\\|", -1);
+        String normEnable = parts.length > 0 && "1".equals(parts[0]) ? "1" : "0";
+        String hideRaw = parts.length > 1 ? parts[1] : "";
+        String spoofRaw = parts.length > 2 ? parts[2] : "";
+        String modeRaw = parts.length > 3 ? parts[3] : VISIBLE_MODE_AUTO;
+        String servicesRaw = parts.length > 4 ? parts[4] : "";
+
+        Set<String> hideSet = parsePackageSet(hideRaw);
+        Set<String> spoofSet = new LinkedHashSet<>(parsePackageSet(spoofRaw));
+        spoofSet.removeAll(hideSet);
+        return new SyncHidePayload(
+                normEnable,
+                normalizePackageList(hideSet),
+                normalizePackageList(spoofSet),
+                normalizeVisibleMode(modeRaw),
+                normalizeServiceComponentList(parseServiceComponentSet(servicesRaw)));
     }
 
     /** 判断包名是否为广泛被应用层白名单信任的官方系统无障碍读屏套件。 */
@@ -454,20 +620,43 @@ final class AccessibilityHideGuard {
         return PKG_GOOGLE_TALKBACK.equals(pkg) || PKG_SAMSUNG_TALKBACK.equals(pkg);
     }
 
+    /** 判断是否为常见的厂商系统智能助手/识屏/拖拽等常用系统服务（纳入推荐分组）。 */
+    static boolean isKnownOemSystemAssistService(String pkg, String className) {
+        String p = pkg == null ? "" : pkg.toLowerCase(Locale.ROOT);
+        String c = className == null ? "" : className.toLowerCase(Locale.ROOT);
+        return p.contains("breeno")
+                || p.contains("heytap.speechassist")
+                || p.contains("coloros.ocr")
+                || p.contains("coloros.directservice")
+                || p.contains("oplus.ai")
+                || p.contains("oplus.directservice")
+                || p.contains("oplus.smartsidebar")
+                || p.contains("miui.voiceassist")
+                || p.contains("xiaomi.aiasst")
+                || p.contains("vivo.agent")
+                || p.contains("huawei.vassistant")
+                || p.contains("hihonor.vassistant")
+                || c.contains("breeno")
+                || c.contains("speechassist")
+                || c.contains("voiceassist")
+                || c.contains("directservice")
+                || c.contains("drag");
+    }
+
     /**
-     * 对候选无障碍服务进行“伪装系统读屏”选优打分（纯逻辑，供 JVM 单元测试全覆盖）。
+     * 对候选无障碍服务进行“推荐系统服务”选优打分（纯逻辑，供 JVM 单元测试全覆盖）。
      *
      * <p>1. 解决的真实场景与 OEM 行为：
-     *    部分应用/跨端框架（如 Flutter、WebView、风控白名单应用）只有在检测到系统无障碍套件
-     *    （尤其是 Google 随选朗读 {@code SelectToSpeakService} / {@code TalkBackService} 或厂商自带
-     *    带 {@code FEEDBACK_SPOKEN} 的系统读屏）时，才构建并暴露完整控件树。
-     *    注意：部分国产 ROM（ColorOS / HyperOS / OriginOS）默认未预装 Google 无障碍套件，
-     *    用户手动安装后可能不带 {@code FLAG_SYSTEM}，因此对已知官方套件包名同样放行。
+     *    微信等应用既认可系统读屏套件（Google 随选朗读 / TalkBack / 厂商语音读屏），
+     *    部分 ROM 上也会放行 ColorOS 小布助手、AI 助手、系统拖拽等厂商系统辅助服务。
+     *    注意：部分国产 ROM 默认未预装 Google 无障碍套件，用户手动安装后可能不带 {@code FLAG_SYSTEM}，
+     *    因此对已知官方套件包名同样放行。
      * <p>2. 前置假设与判断边界：
-     *    - 非系统且非已知官方套件包名一律返回 {@code -1}（严禁把第三方自动化服务伪装出去）；
+     *    - 非系统且非已知官方套件包名一律返回 {@code -1}（绝不参与自动推荐，仅允许用户在手动选择折叠区自选）；
      *    - 管理器自身包名一律返回 {@code -1}；
-     *    - 分值越高越优先：随选朗读(1000) &gt; Google TalkBack(900) &gt; 厂商随选朗读(880)
-     *      &gt; 厂商语音读屏(800) &gt; 其他带语音反馈的系统服务(600+) &gt; 其他系统辅助工具(400) &gt; 系统兜底(200)。
+     *    - 分值分层：随选朗读(1000) &gt; Google TalkBack(900) &gt; 厂商随选朗读(880)
+     *      &gt; 三星读屏(850) &gt; 厂商语音读屏(800) &gt; 带语音反馈系统服务(600+)
+     *      &gt; 厂商常用系统助手/拖拽(520) &gt; 其他系统辅助工具(400) &gt; 系统兜底(200)。
      */
     static int scoreSpoofReaderCandidate(String pkg, String className, boolean isSystemApp,
             int feedbackType, boolean isAccessibilityTool) {
@@ -507,6 +696,9 @@ final class AccessibilityHideGuard {
         if (hasSpoken) {
             return isAccessibilityTool ? 650 : 600;
         }
+        if (isSystemApp && isKnownOemSystemAssistService(pkg, className)) {
+            return 520;
+        }
         if (isAccessibilityTool) {
             return 400;
         }
@@ -514,61 +706,79 @@ final class AccessibilityHideGuard {
     }
 
     /**
-     * 判断伪装服务的 {@code feedbackType} 是否匹配调用方传入的 {@code feedbackType} 查询掩码。
+     * 判断候选服务的 {@code feedbackType} 是否匹配调用方传入的 {@code feedbackType} 查询掩码。
      *
-     * <p>边界保证：{@code FEEDBACK_ALL_MASK (-1)} 恒匹配；{@code 0} 恒不匹配；
-     * 若目标服务未显式声明位掩码（0），按 {@link #FEEDBACK_SPOKEN_BIT} 兜底。
+     * <p>边界保证（遵循 Android 原生位掩码语义）：
+     * <ul>
+     *   <li>{@code requestedFeedbackType == 0} 恒返回 {@code false}；</li>
+     *   <li>{@code requestedFeedbackType == FEEDBACK_ALL_MASK (-1)} 或服务自身声明
+     *       {@code FEEDBACK_ALL_MASK (-1)} 时匹配任意非零查询；</li>
+     *   <li>其余情况按位与 {@code (serviceFeedbackType & requestedFeedbackType) != 0} 精确过滤，
+     *       绝不把非读屏服务或未声明类型强行伪造成 {@code FEEDBACK_SPOKEN}。</li>
+     * </ul>
      */
     static boolean matchesFeedbackType(int serviceFeedbackType, int requestedFeedbackType) {
         if (requestedFeedbackType == 0) {
             return false;
         }
-        if (requestedFeedbackType == FEEDBACK_ALL_MASK) {
+        if (requestedFeedbackType == FEEDBACK_ALL_MASK || serviceFeedbackType == FEEDBACK_ALL_MASK) {
             return true;
         }
-        int effective = serviceFeedbackType != 0 ? serviceFeedbackType : FEEDBACK_SPOKEN_BIT;
-        return (effective & requestedFeedbackType) != 0;
+        return (serviceFeedbackType & requestedFeedbackType) != 0;
     }
 
     /**
-     * 伪装系统读屏模式下修正 {@code AMS.addClient()} 的返回值。
+     * 仅显示指定服务模式下修正 {@code AMS.addClient()} 的返回值（修复 AOSP {@code IntPair} 高低 32 位）。
      *
-     * <p>1. 解决的真实场景与系统协议：{@code addClient()} 返回的 {@code long} 低 32 位为
-     *    {@code stateFlags}，高 32 位为 {@code relevantEventTypes}。目标应用需要看到
-     *    {@code STATE_FLAG_ACCESSIBILITY_ENABLED (0x1)} 且 {@code relevantEventTypes != 0} 才会
-     *    激活无障碍事件与完整节点树；同时<b>严禁</b>开启 {@code STATE_FLAG_TOUCH_EXPLORATION_ENABLED (0x2)}，
-     *    否则部分应用会切换为读屏双击/双指手势模式导致正常操作失效。
-     * <p>2. 前置假设与判断边界：必须在 {@code chain.proceed()} 正常注册客户端之后调用，保留原
-     *    {@code stateFlags} 与高 32 位掩码。
-     * <p>3. 兜底补偿策略：若高 32 位事件掩码为 0，补齐 {@link #TYPES_ALL_MASK_UINT}，防止应用因
-     *    无感兴趣事件而跳过无障碍树初始化。
+     * <p>1. 解决的真实场景与 AOSP 协议（P0 回归修复）：
+     *    AOSP {@code AccessibilityManagerService.addClient()} 使用 {@code IntPair.of(stateFlags, relevantEventTypes)}
+     *    打包 64 位返回值：<b>高 32 位为 {@code stateFlags}</b>，<b>低 32 位为 {@code relevantEventTypes}</b>。
+     *    此前将高低位写反会导致原始返回 {@code 0L} 时高 32 位全 1（误开 {@code TOUCH_EXPLORATION} 等所有状态位）
+     *    且低 32 位事件掩码缩为 {@code 1}。
+     * <p>2. 前置假设与判断边界：
+     *    必须在 {@code chain.proceed()} 正常注册客户端之后调用，保留高 32 位原有其他标志与低 32 位真实事件掩码；
+     *    仅确保高 32 位 {@code STATE_FLAG_ACCESSIBILITY_ENABLED (0x1)} 置位，<b>严禁</b>凭空置位
+     *    {@code STATE_FLAG_TOUCH_EXPLORATION_ENABLED (0x2)}。
+     * <p>3. 兜底补偿策略：
+     *    仅当低 32 位事件掩码为 0 时补齐 {@link #TYPES_ALL_MASK_UINT}，确保目标应用初始化页面无障碍信息。
      */
     static long ensureAccessibilityEnabledState(long rawAddClientResult) {
-        long stateFlags = (rawAddClientResult & 0xFFFFFFFFL) | STATE_FLAG_ACCESSIBILITY_ENABLED;
-        long eventTypes = (rawAddClientResult >>> 32) & 0xFFFFFFFFL;
+        long stateFlags = ((rawAddClientResult >>> 32) & 0xFFFFFFFFL) | STATE_FLAG_ACCESSIBILITY_ENABLED;
+        long eventTypes = rawAddClientResult & 0xFFFFFFFFL;
         if (eventTypes == 0L) {
             eventTypes = TYPES_ALL_MASK_UINT;
         }
-        return (eventTypes << 32) | stateFlags;
+        return (stateFlags << 32) | eventTypes;
     }
 
-    /** 开启针对指定自检子进程 PID 的限时防检测模式（有效期 {@link #SELF_TEST_TTL_MS}）。 */
+    /** 开启针对指定自检子进程 PID 的限时防检测模式（默认验证“隐藏全部服务”）。 */
     static void startSelfTest(int pid) {
-        startSelfTestAt(pid, safeElapsedRealtime());
+        startSelfTest(pid, SELF_TEST_MODE_HIDE);
+    }
+
+    static void startSelfTest(int pid, int mode) {
+        startSelfTestAt(pid, mode, safeElapsedRealtime());
     }
 
     static void startSelfTestAt(int pid, long nowElapsedMs) {
+        startSelfTestAt(pid, SELF_TEST_MODE_HIDE, nowElapsedMs);
+    }
+
+    static void startSelfTestAt(int pid, int mode, long nowElapsedMs) {
         if (pid <= 0) {
             return;
         }
+        int normMode = mode == SELF_TEST_MODE_VISIBLE ? SELF_TEST_MODE_VISIBLE : SELF_TEST_MODE_HIDE;
         sSelfTestPointHits.clear();
         sSelfTestTransportSeen.set(0L);
         sSelfTestTraceNotes.clear();
         sLastSelfTestStopState = "";
         sLastSelfTestTraceSummary = "";
         sSelfTestExpireAtMs = nowElapsedMs + SELF_TEST_TTL_MS;
+        sSelfTestMode = normMode;
         sSelfTestPid = pid;
-        EventLogBuffer.log("[防检测] 已启动临时自检 pid=" + pid);
+        EventLogBuffer.log("[防检测] 已启动临时自检 pid=" + pid
+                + " mode=" + (normMode == SELF_TEST_MODE_VISIBLE ? "visible" : "hide"));
     }
 
     /** 结束指定 PID 的限时自检并返回本次服务端各 Hook 点的命中摘要。 */
@@ -627,6 +837,7 @@ final class AccessibilityHideGuard {
         appendSelfTestHit(sb, "GET_secure(" + KEY_ENABLED_SERVICES + ")");
         if (pid <= 0 || activePid == pid) {
             sSelfTestPid = -1;
+            sSelfTestMode = SELF_TEST_MODE_NONE;
             sSelfTestExpireAtMs = 0L;
             sSelfTestPointHits.clear();
             sSelfTestTransportSeen.set(0L);
@@ -660,27 +871,34 @@ final class AccessibilityHideGuard {
 
     /** 判断给定 callingPid 当前是否命中限时自检窗口（纯内存零分配，超时自动失效）。 */
     static boolean isSelfTestPidActive(int callingPid, long nowElapsedMs) {
+        return getSelfTestModeForPid(callingPid, nowElapsedMs) != SELF_TEST_MODE_NONE;
+    }
+
+    /** 返回给定 callingPid 的限时自检模式（未命中或已过期返回 {@link #SELF_TEST_MODE_NONE}）。 */
+    static int getSelfTestModeForPid(int callingPid, long nowElapsedMs) {
         int targetPid = sSelfTestPid;
         if (targetPid <= 0 || callingPid != targetPid) {
-            return false;
+            return SELF_TEST_MODE_NONE;
         }
         if (nowElapsedMs >= sSelfTestExpireAtMs) {
             sSelfTestPid = -1;
+            sSelfTestMode = SELF_TEST_MODE_NONE;
             sSelfTestExpireAtMs = 0L;
-            return false;
+            return SELF_TEST_MODE_NONE;
         }
-        return true;
+        int mode = sSelfTestMode;
+        return mode == SELF_TEST_MODE_NONE ? SELF_TEST_MODE_HIDE : mode;
     }
 
-    private static boolean isCurrentCallerInSelfTest() {
+    private static int getCurrentCallerSelfTestMode() {
         int targetPid = sSelfTestPid;
         if (targetPid <= 0) {
-            return false;
+            return SELF_TEST_MODE_NONE;
         }
         try {
-            return isSelfTestPidActive(Binder.getCallingPid(), safeElapsedRealtime());
+            return getSelfTestModeForPid(Binder.getCallingPid(), safeElapsedRealtime());
         } catch (Throwable ignored) {
-            return false;
+            return SELF_TEST_MODE_NONE;
         }
     }
 
@@ -700,9 +918,28 @@ final class AccessibilityHideGuard {
         b.putInt("blocked_count", blocked == null ? 0 : blocked.size());
         Set<String> spoofed = ModuleConfigStore.getHideSpoofPackagesSet();
         b.putInt("spoof_count", spoofed == null ? 0 : spoofed.size());
-        SpoofReaderTarget target = sCachedSpoofTarget;
-        b.putString("spoof_target", target == null ? "" : target.componentName);
-        b.putString("spoof_target_label", target == null ? "" : target.label);
+
+        VisibleServiceSnapshot snapshot = sPrimaryVisibleSnapshot;
+        String visibleMode = ModuleConfigStore.getHideVisibleMode();
+        b.putString("visible_mode", visibleMode);
+        String effectiveServices = snapshot == null ? "" : snapshot.secureServicesValue;
+        String effectiveLabels = snapshot == null ? "" : joinNames(snapshot.resolvedLabels, "、");
+        String recommendedLabels = snapshot == null ? "" : joinNames(snapshot.recommendedLabels, "、");
+        int configuredCount = snapshot != null
+                ? snapshot.configuredManualCount
+                : ModuleConfigStore.getHideVisibleServicesSet().size();
+        int missingCount = snapshot != null ? snapshot.missingManualCount : 0;
+        int feedbackMask = snapshot != null ? snapshot.combinedFeedbackMask : 0;
+
+        b.putString("spoof_target", effectiveServices);
+        b.putString("spoof_target_label", effectiveLabels);
+        b.putString("visible_effective_services", effectiveServices);
+        b.putString("visible_effective_labels", effectiveLabels);
+        b.putString("visible_recommended_labels", recommendedLabels);
+        b.putInt("visible_configured_count", configuredCount);
+        b.putInt("visible_missing_count", missingCount);
+        b.putInt("visible_effective_feedback_mask", feedbackMask);
+        b.putBoolean("visible_snapshot_ready", snapshot != null);
         b.putLong("queries", sQueries.get());
         b.putLong("hits", sHits.get());
         b.putString("last_hit", sLastHitSummary);
@@ -853,12 +1090,30 @@ final class AccessibilityHideGuard {
             String spoofComponent,
             boolean forceSelfTestMatch,
             java.util.function.Supplier<String[]> callerPackagesSupplier) {
+        return maskSettingsCallBundleIfMatched(
+                layout, args, transportObj, proceedResult,
+                blockedPackages, spoofPackages, spoofComponent,
+                forceSelfTestMatch ? SELF_TEST_MODE_HIDE : SELF_TEST_MODE_NONE,
+                callerPackagesSupplier);
+    }
+
+    static boolean maskSettingsCallBundleIfMatched(
+            TransportCallLayout layout,
+            List<?> args,
+            Object transportObj,
+            Object proceedResult,
+            Set<String> blockedPackages,
+            Set<String> spoofPackages,
+            String spoofComponent,
+            int selfTestMode,
+            java.util.function.Supplier<String[]> callerPackagesSupplier) {
+        boolean isSelfTest = selfTestMode != SELF_TEST_MODE_NONE;
         if (layout == null || args == null || !(proceedResult instanceof Bundle)) {
             return false;
         }
         boolean hasBlocked = blockedPackages != null && !blockedPackages.isEmpty();
         boolean hasSpoof = spoofPackages != null && !spoofPackages.isEmpty();
-        if (!forceSelfTestMatch && !hasBlocked && !hasSpoof) {
+        if (!isSelfTest && !hasBlocked && !hasSpoof) {
             return false;
         }
         int neededSize = layout.argIndex + 1;
@@ -888,8 +1143,8 @@ final class AccessibilityHideGuard {
         }
         final int mode;
         final String callerPkg;
-        if (forceSelfTestMatch) {
-            mode = MODE_HIDE;
+        if (isSelfTest) {
+            mode = selfTestMode == SELF_TEST_MODE_VISIBLE ? MODE_SPOOF_READER : MODE_HIDE;
             callerPkg = SELF_TEST_CALLER_TAG;
         } else {
             CallerMatch match = matchCallerAction(blockedPackages, spoofPackages, callerPackagesSupplier);
@@ -907,10 +1162,17 @@ final class AccessibilityHideGuard {
         bundle.putString(BUNDLE_VALUE_KEY, replacement);
         // 将 Settings 缓存代号置为 -1，阻止客户端进程内的 PropertyInvalidatedCache 复用旧值
         bundle.putInt(BUNDLE_GENERATION_INDEX_KEY, -1);
-        String hookTag = mode == MODE_SPOOF_READER
-                ? "GET_secure(" + key + ",spoof)"
-                : "GET_secure(" + key + ")";
-        recordHit(callerPkg, hookTag, forceSelfTestMatch);
+        String hookTag;
+        if (isSelfTest) {
+            hookTag = "GET_secure(" + key + ")";
+        } else if (mode == MODE_SPOOF_READER) {
+            hookTag = (spoofComponent == null || spoofComponent.isEmpty())
+                    ? "GET_secure(" + key + ",fallback_hide)"
+                    : "GET_secure(" + key + ",visible)";
+        } else {
+            hookTag = "GET_secure(" + key + ")";
+        }
+        recordHit(callerPkg, hookTag, isSelfTest);
         return true;
     }
 
@@ -993,8 +1255,9 @@ final class AccessibilityHideGuard {
         }
 
         // 1. addClient(IAccessibilityManagerClient, int userId)
-        //    - 完全隐藏：直接返回 0L（阻断无障碍通道）；
-        //    - 伪装系统读屏：放行原方法完成客户端注册，确保 STATE_FLAG_ACCESSIBILITY_ENABLED 置位且不开启触摸浏览。
+        //    - 隐藏全部服务：直接返回 0L（阻断无障碍通道）；
+        //    - 仅显示指定服务：若当前快照存在有效服务，放行原方法注册后置位高 32 位 ACCESSIBILITY_ENABLED
+        //      且不凭空置位 TOUCH_EXPLORATION；若有效服务为空（全部失效），统一降级为返回 0L 防止泄露。
         Method addClient = findAddClientMethod(amsClass);
         if (addClient != null) {
             try {
@@ -1008,18 +1271,38 @@ final class AccessibilityHideGuard {
                             }
                             boolean perf = HookPerfStats.isEnabled();
                             long t0 = perf ? System.nanoTime() : 0L;
-                            boolean selfTest = isCurrentCallerInSelfTest();
-                            if (selfTest) {
+                            int selfTestMode = getCurrentCallerSelfTestMode();
+                            if (selfTestMode == SELF_TEST_MODE_HIDE) {
                                 recordHit(SELF_TEST_CALLER_TAG, "addClient", true);
                                 if (perf) {
                                     HookPerfStats.AMS_ADD_CLIENT.record(System.nanoTime() - t0, true);
                                 }
                                 return 0L;
                             }
+                            if (selfTestMode == SELF_TEST_MODE_VISIBLE) {
+                                int userId = extractIntArg(chain.getArgs(), 1, resolveCallingUserId());
+                                VisibleServiceSnapshot snapshot = resolveVisibleSnapshot(thisObj, userId);
+                                recordHit(SELF_TEST_CALLER_TAG, "addClient", true);
+                                if (snapshot == null || !snapshot.hasEffectiveServices()) {
+                                    if (perf) {
+                                        HookPerfStats.AMS_ADD_CLIENT.record(System.nanoTime() - t0, true);
+                                    }
+                                    return 0L;
+                                }
+                                Object proceedResult = chain.proceed();
+                                if (perf) {
+                                    HookPerfStats.AMS_ADD_CLIENT.record(System.nanoTime() - t0, true);
+                                }
+                                if (proceedResult instanceof Long) {
+                                    return ensureAccessibilityEnabledState((Long) proceedResult);
+                                }
+                                return proceedResult;
+                            }
                             Set<String> hideSet = getActiveBlockedPackages();
                             Set<String> spoofSet = getActiveSpoofPackages();
                             boolean guardActive = hideSet != null || spoofSet != null;
                             CallerMatch match = null;
+                            VisibleServiceSnapshot spoofSnapshot = null;
                             if (guardActive) {
                                 try {
                                     match = matchCallerAction(hideSet, spoofSet,
@@ -1031,15 +1314,29 @@ final class AccessibilityHideGuard {
                                         }
                                         return 0L;
                                     }
+                                    if (match != null && match.mode == MODE_SPOOF_READER) {
+                                        int userId = extractIntArg(chain.getArgs(), 1, resolveCallingUserId());
+                                        spoofSnapshot = resolveVisibleSnapshot(thisObj, userId);
+                                        if (spoofSnapshot == null || !spoofSnapshot.hasEffectiveServices()) {
+                                            // P0 兜底：所选可见服务全部失效时降级为隐藏全部服务，绝不暴露真实状态
+                                            logSpoofTargetUnavailable(match.pkg);
+                                            recordHit(match.pkg, "addClient(fallback_hide)", false);
+                                            if (perf) {
+                                                HookPerfStats.AMS_ADD_CLIENT.record(System.nanoTime() - t0, true);
+                                            }
+                                            return 0L;
+                                        }
+                                    }
                                 } catch (Throwable t) {
                                     logHookGuardFailure("addClient", t);
                                 }
                             }
                             Object proceedResult = chain.proceed();
                             if (match != null && match.mode == MODE_SPOOF_READER
+                                    && spoofSnapshot != null && spoofSnapshot.hasEffectiveServices()
                                     && proceedResult instanceof Long) {
                                 long adjusted = ensureAccessibilityEnabledState((Long) proceedResult);
-                                recordHit(match.pkg, "addClient(spoof)", false);
+                                recordHit(match.pkg, "addClient(visible)", false);
                                 if (perf) {
                                     HookPerfStats.AMS_ADD_CLIENT.record(System.nanoTime() - t0, true);
                                 }
@@ -1063,8 +1360,8 @@ final class AccessibilityHideGuard {
         }
 
         // 2. getEnabledAccessibilityServiceList(int feedbackType, int userId)
-        //    - 完全隐藏：返回空列表；
-        //    - 伪装系统读屏：按 feedbackType 掩码返回本机真实已安装的系统读屏服务单元素列表。
+        //    - 隐藏全部服务：返回空列表；
+        //    - 仅显示指定服务：按原生 feedbackType 掩码过滤不可变快照中的有效服务；快照无有效服务时统一返回空列表。
         Method getEnabledList = findGetEnabledListMethod(amsClass);
         if (getEnabledList != null) {
             try {
@@ -1078,13 +1375,24 @@ final class AccessibilityHideGuard {
                             }
                             boolean perf = HookPerfStats.isEnabled();
                             long t0 = perf ? System.nanoTime() : 0L;
-                            boolean selfTest = isCurrentCallerInSelfTest();
-                            if (selfTest) {
+                            int selfTestMode = getCurrentCallerSelfTestMode();
+                            if (selfTestMode == SELF_TEST_MODE_HIDE) {
                                 recordHit(SELF_TEST_CALLER_TAG, "getEnabledList", true);
                                 if (perf) {
                                     HookPerfStats.AMS_GET_ENABLED_LIST.record(System.nanoTime() - t0, true);
                                 }
                                 return Collections.emptyList();
+                            }
+                            if (selfTestMode == SELF_TEST_MODE_VISIBLE) {
+                                List<?> args = chain.getArgs();
+                                int feedbackType = extractIntArg(args, 0, FEEDBACK_ALL_MASK);
+                                int userId = extractIntArg(args, 1, resolveCallingUserId());
+                                VisibleServiceSnapshot snapshot = resolveVisibleSnapshot(thisObj, userId);
+                                recordHit(SELF_TEST_CALLER_TAG, "getEnabledList", true);
+                                if (perf) {
+                                    HookPerfStats.AMS_GET_ENABLED_LIST.record(System.nanoTime() - t0, true);
+                                }
+                                return filterSnapshotServicesForFeedback(snapshot, feedbackType);
                             }
                             Set<String> hideSet = getActiveBlockedPackages();
                             Set<String> spoofSet = getActiveSpoofPackages();
@@ -1104,22 +1412,24 @@ final class AccessibilityHideGuard {
                                         if (match.mode == MODE_SPOOF_READER) {
                                             List<?> args = chain.getArgs();
                                             int feedbackType = extractIntArg(args, 0, FEEDBACK_ALL_MASK);
-                                            int userId = extractIntArg(args, 1, 0);
-                                            SpoofReaderTarget target = resolveSpoofTarget(thisObj, userId);
-                                            if (target != null && target.serviceInfo != null) {
-                                                recordHit(match.pkg, "getEnabledList(spoof)", false);
+                                            int userId = extractIntArg(args, 1, resolveCallingUserId());
+                                            VisibleServiceSnapshot snapshot = resolveVisibleSnapshot(thisObj, userId);
+                                            if (snapshot != null && snapshot.hasEffectiveServices()) {
+                                                recordHit(match.pkg, "getEnabledList(visible)", false);
                                                 if (perf) {
                                                     HookPerfStats.AMS_GET_ENABLED_LIST.record(
                                                             System.nanoTime() - t0, true);
                                                 }
-                                                if (matchesFeedbackType(target.feedbackType, feedbackType)) {
-                                                    ArrayList<Object> single = new ArrayList<>(1);
-                                                    single.add(target.serviceInfo);
-                                                    return single;
-                                                }
-                                                return new ArrayList<>(0);
+                                                return filterSnapshotServicesForFeedback(snapshot, feedbackType);
                                             }
+                                            // P0 兜底：有效服务为空时直接返回空列表（降级隐藏），绝不回退执行真实查询
                                             logSpoofTargetUnavailable(match.pkg);
+                                            recordHit(match.pkg, "getEnabledList(fallback_hide)", false);
+                                            if (perf) {
+                                                HookPerfStats.AMS_GET_ENABLED_LIST.record(
+                                                        System.nanoTime() - t0, true);
+                                            }
+                                            return Collections.emptyList();
                                         }
                                     }
                                 } catch (Throwable t) {
@@ -1186,7 +1496,8 @@ final class AccessibilityHideGuard {
                             boolean perf = HookPerfStats.isEnabled();
                             long t0 = perf ? System.nanoTime() : 0L;
                             // 热路径快判优先于 ThreadLocal.get()：未开启防检测且不在自检窗口时零锁/零查表直接放行
-                            boolean selfTest = isCurrentCallerInSelfTest();
+                            int selfTestMode = getCurrentCallerSelfTestMode();
+                            boolean selfTest = selfTestMode != SELF_TEST_MODE_NONE;
                             if (selfTest) {
                                 sSelfTestTransportSeen.incrementAndGet();
                             }
@@ -1214,9 +1525,12 @@ final class AccessibilityHideGuard {
                             boolean matched = false;
                             sTransportReentryGuard.set(Boolean.TRUE);
                             try {
-                                // Transport.call 热路径只读纯内存 volatile 伪装缓存，严禁跨服务调用 AMS/PM
-                                SpoofReaderTarget cachedSpoof = spoofed == null ? null : sCachedSpoofTarget;
-                                String spoofComponent = cachedSpoof == null ? null : cachedSpoof.componentName;
+                                // Transport.call 热路径只读纯内存不可变快照，严禁跨服务调用 AMS/PM
+                                String visibleServicesVal = null;
+                                if (selfTestMode == SELF_TEST_MODE_VISIBLE || spoofed != null) {
+                                    VisibleServiceSnapshot snap = getCachedVisibleSnapshotForCurrentCaller();
+                                    visibleServicesVal = snap == null ? "" : snap.secureServicesValue;
+                                }
                                 matched = maskSettingsCallBundleIfMatched(
                                         layout,
                                         chain.getArgs(),
@@ -1224,8 +1538,8 @@ final class AccessibilityHideGuard {
                                         result,
                                         blocked,
                                         spoofed,
-                                        spoofComponent,
-                                        selfTest,
+                                        visibleServicesVal,
+                                        selfTestMode,
                                         AccessibilityHideGuard::resolveCallingPackages);
                                 if (selfTest && !matched) {
                                     recordSelfTestTrace(describeTransportCallMiss(
@@ -1283,83 +1597,275 @@ final class AccessibilityHideGuard {
     }
 
     /**
-     * 后台线程预热/刷新“伪装系统读屏”目标缓存（供 {@code sHandler} 在开机预热、配置同步、
-     * {@code hide_stats} 查询时调用，不阻塞 Binder 热路径）。
+     * 后台线程预热/刷新“向应用显示的服务”不可变快照（供 {@code sHandler} 在开机预热、配置同步、
+     * {@code hide_stats} 查询与自检启动前调用，不阻塞 Binder 热路径）。
      */
     static void refreshSpoofTargetIfNeeded(boolean forceRefresh) {
-        SpoofReaderTarget cached = sCachedSpoofTarget;
+        if (forceRefresh) {
+            sVisibleSnapshotsByUser.clear();
+        }
+        VisibleServiceSnapshot cached = sPrimaryVisibleSnapshot;
         long now = safeElapsedRealtime();
         if (!forceRefresh && cached != null && now - cached.cachedAtElapsedMs < SPOOF_TARGET_CACHE_TTL_MS) {
             return;
         }
-        resolveSpoofTarget(sAmsInstance, 0);
+        resolveVisibleSnapshot(sAmsInstance, 0, forceRefresh);
+    }
+
+    /** 配置变更后作废所有用户分桶快照并立刻在后台重建主空间快照。 */
+    static void invalidateAndRebuildVisibleSnapshots() {
+        sVisibleSnapshotsByUser.clear();
+        resolveVisibleSnapshot(sAmsInstance, 0, true);
     }
 
     static String getCachedSpoofTargetComponent() {
-        SpoofReaderTarget target = sCachedSpoofTarget;
-        return target == null ? "" : target.componentName;
+        VisibleServiceSnapshot snap = sPrimaryVisibleSnapshot;
+        return snap == null ? "" : snap.secureServicesValue;
     }
 
     static String getCachedSpoofTargetLabel() {
-        SpoofReaderTarget target = sCachedSpoofTarget;
-        return target == null ? "" : target.label;
+        VisibleServiceSnapshot snap = sPrimaryVisibleSnapshot;
+        return snap == null ? "" : joinNames(snap.resolvedLabels, "、");
+    }
+
+    /** Transport.call 热路径纯内存读取快照（按调用方 userId 查表，未命中回退主空间快照，零锁零 IPC）。 */
+    private static VisibleServiceSnapshot getCachedVisibleSnapshotForCurrentCaller() {
+        int userId = resolveCallingUserId();
+        VisibleServiceSnapshot byUser = sVisibleSnapshotsByUser.get(userId);
+        return byUser != null ? byUser : sPrimaryVisibleSnapshot;
+    }
+
+    private static int resolveCallingUserId() {
+        try {
+            int uid = Binder.getCallingUid();
+            return uid >= 0 ? uid / DEFAULT_PER_USER_RANGE : 0;
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    /** 按原生 feedbackType 掩码过滤快照中的有效服务列表，始终返回独立的新 ArrayList。 */
+    static List<Object> filterSnapshotServicesForFeedback(VisibleServiceSnapshot snapshot,
+            int requestedFeedbackType) {
+        if (snapshot == null || !snapshot.hasEffectiveServices() || requestedFeedbackType == 0) {
+            return Collections.emptyList();
+        }
+        ArrayList<Object> out = new ArrayList<>(snapshot.resolvedServices.size());
+        for (SpoofReaderTarget item : snapshot.resolvedServices) {
+            if (item != null && item.serviceInfo != null
+                    && matchesFeedbackType(item.feedbackType, requestedFeedbackType)) {
+                out.add(item.serviceInfo);
+            }
+        }
+        return out;
+    }
+
+    private static VisibleServiceSnapshot resolveVisibleSnapshot(Object amsObj, int userId) {
+        return resolveVisibleSnapshot(amsObj, userId, false);
     }
 
     /**
-     * 解析并缓存本机已安装的最佳系统读屏目标（60s TTL + 重入哨兵 + 副用户回退主用户）。
+     * 按 {@code userId} 解析并原子发布不可变 {@link VisibleServiceSnapshot}（60s TTL + 重入保护 + 主用户回退）。
      *
      * <p>1. 解决的真实场景与 OEM 行为：
-     *    国产系统应用双开（userId=999）或工作资料（userId=10）中的应用调用
-     *    {@code getEnabledAccessibilityServiceList(feedbackType, userId)} 时，Google 无障碍套件
-     *    （随选朗读 / TalkBack）通常仅安装在主空间（userId=0）。若直接用分身 {@code userId} 刷新
-     *    全局缓存，可能查到空列表冲空缓存，或仅命中低分系统杂项覆盖主空间随选朗读。
-     * <p>2. 前置假设与判断边界：
-     *    严禁在 {@code Transport.call} 钩子线程中调用本方法；仅允许在 {@code sHandler} 或
-     *    {@code getEnabledAccessibilityServiceList} 锁外拦截器中调用。
-     * <p>3. 兜底补偿策略：
-     *    当 {@code userId != 0} 且当前空间查不到结果或未命中高优读屏套件（score &lt; 900）时，
-     *    由 {@link #selectSpoofTargetWithPrimaryUserFallback} 自动回退查询主用户 {@code userId=0}
-     *    并取更高分候选，确保双开微信等分身应用稳定复用主空间已安装的随选朗读。
+     *    - 自动模式：在当前空间查不到高优系统服务（score &lt; 900）时自动回退查询主空间（userId=0）择优；
+     *    - 手动多选模式：先在当前空间匹配全部已选组件，若有未命中项（例如仅安装在主空间的随选朗读或系统助手），
+     *      自动从主空间（userId=0）补全解析；仍缺失的组件计入 {@code missingManualCount} 供设置页提示，
+     *      且绝不擅自替换为未选服务；
+     *    - Android 14+ {@code AMS.getInstalledAccessibilityServiceList(userId)} 可能返回 {@code ParceledListSlice}，
+     *      此处统一解包兼容。
+     * <p>2. 前置边界：严禁在 {@code Transport.call} 钩子线程中调用；仅在 {@code sHandler} 或 AMS 锁外钩子调用。
+     * <p>3. 兜底策略：若本机或当前配置无任何有效服务，发布空有效集合快照，三条路径自动降级为隐藏全部服务。
      */
-    private static SpoofReaderTarget resolveSpoofTarget(Object amsObj, int userId) {
+    private static VisibleServiceSnapshot resolveVisibleSnapshot(Object amsObj, int userId,
+            boolean forceRefresh) {
         long now = safeElapsedRealtime();
-        SpoofReaderTarget cached = sCachedSpoofTarget;
-        if (cached != null && now - cached.cachedAtElapsedMs < SPOOF_TARGET_CACHE_TTL_MS) {
+        VisibleServiceSnapshot cached = sVisibleSnapshotsByUser.get(userId);
+        if (!forceRefresh && cached != null && now - cached.cachedAtElapsedMs < SPOOF_TARGET_CACHE_TTL_MS) {
             return cached;
         }
         if (Boolean.TRUE.equals(sSpoofResolveReentryGuard.get())) {
-            return cached;
+            return cached != null ? cached : sPrimaryVisibleSnapshot;
         }
         sSpoofResolveReentryGuard.set(Boolean.TRUE);
         try {
-            SpoofReaderTarget picked = selectSpoofTargetWithPrimaryUserFallback(
-                    userId,
-                    uid -> selectBestSpoofReaderTarget(
-                            queryInstalledAccessibilityServices(amsObj, uid), now));
-            if (picked != null) {
-                sCachedSpoofTarget = picked;
-                return picked;
+            String visibleMode = ModuleConfigStore.getHideVisibleMode();
+            Set<String> manualComponents = ModuleConfigStore.getHideVisibleServicesSet();
+
+            List<SpoofReaderTarget> userCandidates = extractCandidateEntries(
+                    queryInstalledAccessibilityServices(amsObj, userId), now);
+            List<SpoofReaderTarget> userZeroCandidates = null;
+            if (userId != 0) {
+                boolean needFallback;
+                if (VISIBLE_MODE_MANUAL.equals(visibleMode)) {
+                    needFallback = hasMissingManualComponent(userCandidates, manualComponents);
+                } else {
+                    SpoofReaderTarget top = pickTopAutoCandidate(userCandidates);
+                    needFallback = (top == null || top.score < 900);
+                }
+                if (needFallback) {
+                    userZeroCandidates = extractCandidateEntries(
+                            queryInstalledAccessibilityServices(amsObj, 0), now);
+                }
             }
-            // 本机主/副空间均未安装任何可用系统无障碍服务时清空过期缓存，避免继续返回已卸载服务
-            sCachedSpoofTarget = null;
-            return null;
+            VisibleServiceSnapshot snapshot = buildVisibleServiceSnapshot(
+                    visibleMode, manualComponents, userCandidates, userZeroCandidates, now);
+            if (sVisibleSnapshotsByUser.size() > 16) {
+                sVisibleSnapshotsByUser.clear();
+            }
+            sVisibleSnapshotsByUser.put(userId, snapshot);
+            if (userId == 0 || sPrimaryVisibleSnapshot == null) {
+                sPrimaryVisibleSnapshot = snapshot;
+            }
+            return snapshot;
         } catch (Throwable t) {
-            logHookGuardFailure("resolveSpoofTarget", t);
-            return cached;
+            logHookGuardFailure("resolveVisibleSnapshot", t);
+            return cached != null ? cached : sPrimaryVisibleSnapshot;
         } finally {
             sSpoofResolveReentryGuard.remove();
         }
     }
 
     /**
-     * 副用户/双开空间查询系统读屏时的主用户（{@code userId=0}）回退择优纯逻辑。
-     *
-     * <p>规则：
-     * <ul>
-     *   <li>{@code userId == 0}：仅查主用户一次；</li>
-     *   <li>{@code userId != 0} 且当前用户已命中高优读屏（score &gt;= 900，即随选朗读/TalkBack）：直接返回；</li>
-     *   <li>否则回退查询 {@code userId = 0}，返回分值更高的候选（防止分身空列表或低分杂项冲掉主空间随选朗读）。</li>
-     * </ul>
+     * 纯逻辑构建不可变 {@link VisibleServiceSnapshot}（便于 JVM 单元测试完整覆盖自动/手动/部分失效/全部失效/双开回退）。
+     */
+    static VisibleServiceSnapshot buildVisibleServiceSnapshot(
+            String visibleMode,
+            Set<String> manualComponents,
+            List<SpoofReaderTarget> primaryUserCandidates,
+            List<SpoofReaderTarget> fallbackUserZeroCandidates,
+            long nowMs) {
+        String normMode = normalizeVisibleMode(visibleMode);
+        List<SpoofReaderTarget> merged = mergeCandidatesByComponent(
+                primaryUserCandidates, fallbackUserZeroCandidates);
+
+        // 收集最多 MAX_RECOMMENDED_LABELS 个推荐系统服务名称（按分值从高到低，名称去重）
+        List<SpoofReaderTarget> recommendedSorted = new ArrayList<>();
+        for (SpoofReaderTarget item : merged) {
+            if (item != null && item.score >= RECOMMENDED_SCORE_THRESHOLD) {
+                recommendedSorted.add(item);
+            }
+        }
+        Collections.sort(recommendedSorted, (a, b) -> {
+            if (b.score != a.score) {
+                return Integer.compare(b.score, a.score);
+            }
+            return a.componentName.compareTo(b.componentName);
+        });
+        List<String> recLabels = new ArrayList<>();
+        LinkedHashSet<String> seenRecLabel = new LinkedHashSet<>();
+        for (SpoofReaderTarget item : recommendedSorted) {
+            String lbl = item.label != null && !item.label.isEmpty() ? item.label : item.componentName;
+            if (seenRecLabel.add(lbl)) {
+                recLabels.add(lbl);
+                if (recLabels.size() >= MAX_RECOMMENDED_LABELS) {
+                    break;
+                }
+            }
+        }
+
+        if (VISIBLE_MODE_MANUAL.equals(normMode)) {
+            if (manualComponents == null || manualComponents.isEmpty()) {
+                return new VisibleServiceSnapshot(
+                        VISIBLE_MODE_MANUAL, Collections.emptyList(), recLabels, 0, 0, nowMs);
+            }
+            java.util.Map<String, SpoofReaderTarget> byComp = new java.util.HashMap<>();
+            for (SpoofReaderTarget item : merged) {
+                if (item != null && item.componentName != null) {
+                    byComp.put(item.componentName, item);
+                }
+            }
+            List<SpoofReaderTarget> resolved = new ArrayList<>();
+            int missing = 0;
+            TreeSet<String> sortedRequested = new TreeSet<>();
+            for (String rawComp : manualComponents) {
+                ComponentKey key = ComponentKey.parse(rawComp);
+                if (key != null) {
+                    sortedRequested.add(key.flatten());
+                }
+            }
+            for (String comp : sortedRequested) {
+                SpoofReaderTarget hit = byComp.get(comp);
+                if (hit != null) {
+                    resolved.add(hit);
+                } else {
+                    missing++;
+                }
+            }
+            return new VisibleServiceSnapshot(
+                    VISIBLE_MODE_MANUAL, resolved, recLabels, sortedRequested.size(), missing, nowMs);
+        }
+
+        // 自动模式：仅选 1 个最高分系统候选
+        SpoofReaderTarget best = pickTopAutoCandidate(merged);
+        List<SpoofReaderTarget> autoList = best == null
+                ? Collections.emptyList()
+                : Collections.singletonList(best);
+        return new VisibleServiceSnapshot(
+                VISIBLE_MODE_AUTO, autoList, recLabels, 0, 0, nowMs);
+    }
+
+    private static List<SpoofReaderTarget> mergeCandidatesByComponent(
+            List<SpoofReaderTarget> primary, List<SpoofReaderTarget> fallback) {
+        java.util.LinkedHashMap<String, SpoofReaderTarget> map = new java.util.LinkedHashMap<>();
+        if (primary != null) {
+            for (SpoofReaderTarget item : primary) {
+                if (item != null && item.componentName != null) {
+                    map.put(item.componentName, item);
+                }
+            }
+        }
+        if (fallback != null) {
+            for (SpoofReaderTarget item : fallback) {
+                if (item != null && item.componentName != null && !map.containsKey(item.componentName)) {
+                    map.put(item.componentName, item);
+                }
+            }
+        }
+        return new ArrayList<>(map.values());
+    }
+
+    private static boolean hasMissingManualComponent(List<SpoofReaderTarget> candidates,
+            Set<String> manualComponents) {
+        if (manualComponents == null || manualComponents.isEmpty()) {
+            return false;
+        }
+        java.util.HashSet<String> available = new java.util.HashSet<>();
+        if (candidates != null) {
+            for (SpoofReaderTarget item : candidates) {
+                if (item != null && item.componentName != null) {
+                    available.add(item.componentName);
+                }
+            }
+        }
+        for (String comp : manualComponents) {
+            if (!available.contains(comp)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static SpoofReaderTarget pickTopAutoCandidate(List<SpoofReaderTarget> candidates) {
+        if (candidates == null || candidates.isEmpty()) {
+            return null;
+        }
+        SpoofReaderTarget best = null;
+        for (SpoofReaderTarget item : candidates) {
+            if (item == null || item.score < 0) {
+                continue;
+            }
+            if (best == null || item.score > best.score
+                    || (item.score == best.score
+                            && item.componentName.compareTo(best.componentName) < 0)) {
+                best = item;
+            }
+        }
+        return best;
+    }
+
+    /**
+     * 副用户/双开空间查询系统读屏时的主用户（{@code userId=0}）回退择优纯逻辑（保留供单元测试兼容）。
      */
     static SpoofReaderTarget selectSpoofTargetWithPrimaryUserFallback(
             int userId, java.util.function.IntFunction<SpoofReaderTarget> resolver) {
@@ -1386,8 +1892,9 @@ final class AccessibilityHideGuard {
                     Object res = method.getParameterTypes().length == 1
                             ? method.invoke(amsObj, userId)
                             : method.invoke(amsObj);
-                    if (res instanceof List) {
-                        return (List<?>) res;
+                    List<?> unpacked = unwrapListOrParceledSlice(res);
+                    if (unpacked != null) {
+                        return unpacked;
                     }
                 } catch (Throwable t) {
                     logHookGuardFailure("getInstalledList(AMS)", t);
@@ -1414,6 +1921,25 @@ final class AccessibilityHideGuard {
         return Collections.emptyList();
     }
 
+    /** 兼容 AOSP Android 10~17：同时支持直接返回 {@link List} 与 {@code ParceledListSlice.getList()} 解包。 */
+    static List<?> unwrapListOrParceledSlice(Object res) {
+        if (res == null) {
+            return null;
+        }
+        if (res instanceof List) {
+            return (List<?>) res;
+        }
+        try {
+            Method getList = res.getClass().getMethod("getList");
+            Object inner = getList.invoke(res);
+            if (inner instanceof List) {
+                return (List<?>) inner;
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
     private static Method findGetInstalledListMethod(Class<?> amsClass) {
         if (sGetInstalledListChecked && sGetInstalledListMethod != null) {
             return sGetInstalledListMethod;
@@ -1423,7 +1949,10 @@ final class AccessibilityHideGuard {
             if (!"getInstalledAccessibilityServiceList".equals(m.getName())) {
                 continue;
             }
-            if (!List.class.isAssignableFrom(m.getReturnType())) {
+            Class<?> ret = m.getReturnType();
+            boolean validRet = List.class.isAssignableFrom(ret)
+                    || ret.getSimpleName().contains("ParceledListSlice");
+            if (!validRet) {
                 continue;
             }
             Class<?>[] params = m.getParameterTypes();
@@ -1443,18 +1972,13 @@ final class AccessibilityHideGuard {
         return fallback;
     }
 
-    private static SpoofReaderTarget selectBestSpoofReaderTarget(List<?> installed, long nowMs) {
+    private static List<SpoofReaderTarget> extractCandidateEntries(List<?> installed, long nowMs) {
         if (installed == null || installed.isEmpty()) {
-            return null;
+            return Collections.emptyList();
         }
         Context ctx = ModuleConfigStore.getContextOrSystem();
         PackageManager pm = ctx != null ? ctx.getPackageManager() : null;
-        AccessibilityServiceInfo bestInfo = null;
-        String bestComponent = null;
-        String bestLabel = "";
-        int bestScore = -1;
-        int bestFeedback = FEEDBACK_SPOKEN_BIT;
-
+        List<SpoofReaderTarget> out = new ArrayList<>(installed.size());
         for (Object item : installed) {
             if (!(item instanceof AccessibilityServiceInfo)) {
                 continue;
@@ -1465,24 +1989,21 @@ final class AccessibilityHideGuard {
             if (si == null || si.packageName == null || si.name == null) {
                 continue;
             }
+            ComponentKey key = ComponentKey.of(si.packageName, si.name);
+            if (key == null) {
+                continue;
+            }
             boolean isSystemApp = si.applicationInfo != null
                     && ((si.applicationInfo.flags & (ApplicationInfo.FLAG_SYSTEM
                             | ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0);
             boolean isTool = safeIsAccessibilityTool(info);
             int score = scoreSpoofReaderCandidate(
-                    si.packageName, si.name, isSystemApp, info.feedbackType, isTool);
-            if (score > bestScore) {
-                bestScore = score;
-                bestInfo = info;
-                bestComponent = new ComponentName(si.packageName, si.name).flattenToString();
-                bestFeedback = info.feedbackType != 0 ? info.feedbackType : FEEDBACK_SPOKEN_BIT;
-                bestLabel = safeLoadServiceLabel(ri, pm, si.name);
-            }
+                    key.getPackageName(), key.getClassName(), isSystemApp, info.feedbackType, isTool);
+            String label = safeLoadServiceLabel(ri, pm, key.getClassName());
+            out.add(new SpoofReaderTarget(
+                    info, key.flatten(), label, info.feedbackType, score, isSystemApp, nowMs));
         }
-        if (bestInfo == null || bestComponent == null) {
-            return null;
-        }
-        return new SpoofReaderTarget(bestInfo, bestComponent, bestLabel, bestFeedback, bestScore, nowMs);
+        return out;
     }
 
     private static boolean safeIsAccessibilityTool(AccessibilityServiceInfo info) {
@@ -1534,7 +2055,7 @@ final class AccessibilityHideGuard {
             sLastHitLogAt.clear();
         }
         sLastHitLogAt.put(key, now);
-        EventLogBuffer.log("[防检测] " + pkg + " 命中伪装系统读屏名单，但本机未找到可用系统无障碍套件（已按原值放行）");
+        EventLogBuffer.log("[防检测] " + pkg + " 命中仅显示指定服务名单，但当前无可用服务（已安全降级为隐藏全部服务）");
     }
 
     private static Method findAddClientMethod(Class<?> amsClass) {
@@ -1791,13 +2312,15 @@ final class AccessibilityHideGuard {
         int count = blocked == null ? 0 : blocked.size();
         Set<String> spoofed = ModuleConfigStore.getHideSpoofPackagesSet();
         int spoofCount = spoofed == null ? 0 : spoofed.size();
-        SpoofReaderTarget target = sCachedSpoofTarget;
+        VisibleServiceSnapshot snap = sPrimaryVisibleSnapshot;
         boolean pmBound = sPackageManager != null && sGetPackagesForUidMethod != null;
         StringBuilder sb = new StringBuilder();
         sb.append("enabled=").append(ModuleConfigStore.isHideEnabled())
                 .append(" blockedCount=").append(count)
-                .append(" spoofCount=").append(spoofCount)
-                .append(" spoofTarget=").append(target == null ? "<none>" : target.componentName)
+                .append(" visibleAppsCount=").append(spoofCount)
+                .append(" visibleMode=").append(ModuleConfigStore.getHideVisibleMode())
+                .append(" visibleServices=").append(snap == null || !snap.hasEffectiveServices()
+                        ? "<none>" : snap.secureServicesValue)
                 .append(" queries=").append(sQueries.get())
                 .append(" hits=").append(sHits.get())
                 .append(" pmBound=").append(pmBound)
@@ -1858,6 +2381,7 @@ final class AccessibilityHideGuard {
         sUidCache.clear();
         sLastHitLogAt.clear();
         sSelfTestPid = -1;
+        sSelfTestMode = SELF_TEST_MODE_NONE;
         sSelfTestExpireAtMs = 0L;
         sSelfTestPointHits.clear();
         sSelfTestTransportSeen.set(0L);
@@ -1872,7 +2396,8 @@ final class AccessibilityHideGuard {
         sPackageManagerChecked = false;
         sTransportOuterField = null;
         sTransportOuterFieldChecked = false;
-        sCachedSpoofTarget = null;
+        sVisibleSnapshotsByUser.clear();
+        sPrimaryVisibleSnapshot = null;
         sAmsInstance = null;
         sGetInstalledListMethod = null;
         sGetInstalledListChecked = false;

@@ -86,7 +86,7 @@ public class App extends Application {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 String proc = Application.getProcessName();
-                return proc != null && proc.endsWith(":hide_probe");
+                return proc != null && (proc.endsWith(":hide_probe") || proc.endsWith(":hide_probe_visible"));
             }
         } catch (Throwable ignored) {
         }
@@ -101,7 +101,8 @@ public class App extends Application {
                     for (android.app.ActivityManager.RunningAppProcessInfo info : procs) {
                         if (info != null && info.pid == myPid) {
                             return info.processName != null
-                                    && info.processName.endsWith(":hide_probe");
+                                    && (info.processName.endsWith(":hide_probe")
+                                    || info.processName.endsWith(":hide_probe_visible"));
                         }
                     }
                 }

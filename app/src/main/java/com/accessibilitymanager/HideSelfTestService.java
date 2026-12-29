@@ -4,6 +4,8 @@ import android.accessibilityservice.AccessibilityServiceInfo;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ResolveInfo;
+import android.content.pm.ServiceInfo;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -40,7 +42,15 @@ import java.util.concurrent.TimeUnit;
 public class HideSelfTestService extends Service {
 
     public static final String EXTRA_RECEIVER = "receiver";
+    public static final String EXTRA_MODE = "mode";
+    public static final String MODE_HIDE = "hide";
+    public static final String MODE_VISIBLE = "visible";
 
+    /** 专用于“仅显示指定服务”自检的物理隔离冷进程服务（与 :hide_probe 互不污染 AccessibilityManager 单例缓存）。 */
+    public static class VisibleProbeService extends HideSelfTestService {
+    }
+
+    public static final String RES_MODE = "probe_mode";
     public static final String RES_ARMED = "armed";
     public static final String RES_PROBE_PID = "probe_pid";
     public static final String RES_PROC_AGE_MS = "proc_age_ms";
@@ -48,7 +58,11 @@ public class HideSelfTestService extends Service {
     public static final String RES_STOP_OK = "stop_ok";
     public static final String RES_STOP_MS = "stop_ms";
     public static final String RES_AM_ENABLED = "am_enabled";
+    public static final String RES_AM_TOUCH_EXPLORATION = "am_touch_exploration";
     public static final String RES_ENABLED_LIST_COUNT = "enabled_list_count";
+    public static final String RES_ENABLED_LIST_COMPONENTS = "enabled_list_components";
+    public static final String RES_SPOKEN_LIST_COUNT = "spoken_list_count";
+    public static final String RES_ZERO_FEEDBACK_LIST_COUNT = "zero_feedback_list_count";
     public static final String RES_SECURE_ENABLED_INT = "secure_enabled_int";
     public static final String RES_SECURE_SERVICES_STR = "secure_services_str";
     public static final String RES_HOOKS = "hooks";
@@ -67,6 +81,14 @@ public class HideSelfTestService extends Service {
     public static final String RES_SPOOF_COUNT = "spoof_count";
     public static final String RES_SPOOF_TARGET = "spoof_target";
     public static final String RES_SPOOF_TARGET_LABEL = "spoof_target_label";
+    public static final String RES_VISIBLE_MODE = "visible_mode";
+    public static final String RES_VISIBLE_EFFECTIVE_SERVICES = "visible_effective_services";
+    public static final String RES_VISIBLE_EFFECTIVE_LABELS = "visible_effective_labels";
+    public static final String RES_VISIBLE_RECOMMENDED_LABELS = "visible_recommended_labels";
+    public static final String RES_VISIBLE_CONFIGURED_COUNT = "visible_configured_count";
+    public static final String RES_VISIBLE_MISSING_COUNT = "visible_missing_count";
+    public static final String RES_VISIBLE_FEEDBACK_MASK = "visible_effective_feedback_mask";
+    public static final String RES_VISIBLE_SNAPSHOT_READY = "visible_snapshot_ready";
     public static final String RES_QUERIES = "queries";
     public static final String RES_HITS = "hits";
     public static final String RES_LAST_HIT = "last_hit";
@@ -83,9 +105,11 @@ public class HideSelfTestService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         final ResultReceiver clientReceiver = intent == null ? null : extractReceiver(intent);
+        final String rawMode = intent == null ? null : intent.getStringExtra(EXTRA_MODE);
+        final String mode = MODE_VISIBLE.equals(rawMode) ? MODE_VISIBLE : MODE_HIDE;
 
         new Thread(() -> {
-            Bundle report = runColdProbe();
+            Bundle report = runColdProbe(mode);
             if (clientReceiver != null) {
                 try {
                     clientReceiver.send(0, report);
@@ -101,8 +125,9 @@ public class HideSelfTestService extends Service {
         return START_NOT_STICKY;
     }
 
-    private Bundle runColdProbe() {
+    private Bundle runColdProbe(String mode) {
         Bundle report = new Bundle();
+        report.putString(RES_MODE, mode);
         int myPid = Process.myPid();
         report.putInt(RES_PROBE_PID, myPid);
         long procAgeMs = readProcessAgeMs();
@@ -110,7 +135,7 @@ public class HideSelfTestService extends Service {
 
         // 1. 先向 system_server 登记本子进程 PID 的限时自检窗口，收到回执后再触碰任何无障碍/Settings API
         long armStart = SystemClock.elapsedRealtime();
-        Bundle armReply = sendSyncCommand("hide_self_test_start:" + myPid);
+        Bundle armReply = sendSyncCommand("hide_self_test_start:" + myPid + "|" + mode);
         long armMs = Math.max(0L, SystemClock.elapsedRealtime() - armStart);
         report.putLong(RES_ARM_MS, armMs);
         boolean armed = armReply != null && armReply.getBoolean("armed", false);
@@ -125,9 +150,13 @@ public class HideSelfTestService extends Service {
             return report;
         }
 
-        // 2. 冷进程依次执行 4 项常见风控/检测 API（穿透 AMS 与 ContentProvider$Transport.call）
+        // 2. 冷进程依次执行全部核心检测 API（穿透 AMS 与 ContentProvider$Transport.call）
         boolean amEnabled = false;
+        boolean amTouchExploration = false;
         int enabledListCount = -1;
+        String enabledListComponents = "";
+        int spokenListCount = -1;
+        int zeroFeedbackListCount = -1;
         int secureEnabledInt = -1;
         String secureServicesStr = "";
         try {
@@ -135,9 +164,18 @@ public class HideSelfTestService extends Service {
                     (AccessibilityManager) getSystemService(Context.ACCESSIBILITY_SERVICE);
             if (am != null) {
                 amEnabled = am.isEnabled();
+                amTouchExploration = am.isTouchExplorationEnabled();
                 List<AccessibilityServiceInfo> enabledList = am.getEnabledAccessibilityServiceList(
                         AccessibilityServiceInfo.FEEDBACK_ALL_MASK);
                 enabledListCount = enabledList == null ? 0 : enabledList.size();
+                enabledListComponents = formatServiceInfoComponents(enabledList);
+                if (MODE_VISIBLE.equals(mode)) {
+                    List<AccessibilityServiceInfo> spokenList = am.getEnabledAccessibilityServiceList(
+                            AccessibilityServiceInfo.FEEDBACK_SPOKEN);
+                    spokenListCount = spokenList == null ? 0 : spokenList.size();
+                    List<AccessibilityServiceInfo> zeroList = am.getEnabledAccessibilityServiceList(0);
+                    zeroFeedbackListCount = zeroList == null ? 0 : zeroList.size();
+                }
             } else {
                 appendReportError(report, "AccessibilityManager 为 null");
             }
@@ -156,7 +194,11 @@ public class HideSelfTestService extends Service {
         }
 
         report.putBoolean(RES_AM_ENABLED, amEnabled);
+        report.putBoolean(RES_AM_TOUCH_EXPLORATION, amTouchExploration);
         report.putInt(RES_ENABLED_LIST_COUNT, enabledListCount);
+        report.putString(RES_ENABLED_LIST_COMPONENTS, enabledListComponents);
+        report.putInt(RES_SPOKEN_LIST_COUNT, spokenListCount);
+        report.putInt(RES_ZERO_FEEDBACK_LIST_COUNT, zeroFeedbackListCount);
         report.putInt(RES_SECURE_ENABLED_INT, secureEnabledInt);
         report.putString(RES_SECURE_SERVICES_STR, secureServicesStr);
 
@@ -205,10 +247,44 @@ public class HideSelfTestService extends Service {
         dst.putInt(RES_SPOOF_COUNT, src.getInt("spoof_count", 0));
         dst.putString(RES_SPOOF_TARGET, src.getString("spoof_target", ""));
         dst.putString(RES_SPOOF_TARGET_LABEL, src.getString("spoof_target_label", ""));
+        dst.putString(RES_VISIBLE_MODE, src.getString("visible_mode", ModuleConfig.VISIBLE_MODE_AUTO));
+        dst.putString(RES_VISIBLE_EFFECTIVE_SERVICES, src.getString("visible_effective_services", ""));
+        dst.putString(RES_VISIBLE_EFFECTIVE_LABELS, src.getString("visible_effective_labels", ""));
+        dst.putString(RES_VISIBLE_RECOMMENDED_LABELS, src.getString("visible_recommended_labels", ""));
+        dst.putInt(RES_VISIBLE_CONFIGURED_COUNT, src.getInt("visible_configured_count", 0));
+        dst.putInt(RES_VISIBLE_MISSING_COUNT, src.getInt("visible_missing_count", 0));
+        dst.putInt(RES_VISIBLE_FEEDBACK_MASK, src.getInt("visible_effective_feedback_mask", 0));
+        dst.putBoolean(RES_VISIBLE_SNAPSHOT_READY, src.getBoolean("visible_snapshot_ready", false));
         dst.putLong(RES_QUERIES, src.getLong("queries", 0L));
         dst.putLong(RES_HITS, src.getLong("hits", 0L));
         dst.putString(RES_LAST_HIT, src.getString("last_hit", ""));
         dst.putString(RES_SELF_TEST_HITS, src.getString("self_test_hits", ""));
+    }
+
+    private static String formatServiceInfoComponents(List<AccessibilityServiceInfo> list) {
+        if (list == null || list.isEmpty()) {
+            return "";
+        }
+        java.util.List<String> comps = new java.util.ArrayList<>(list.size());
+        for (AccessibilityServiceInfo info : list) {
+            if (info == null) {
+                continue;
+            }
+            ResolveInfo ri = info.getResolveInfo();
+            ServiceInfo si = ri != null ? ri.serviceInfo : null;
+            if (si != null && si.packageName != null && si.name != null) {
+                String comp = ModuleConfig.normalizeServiceComponent(si.packageName + "/" + si.name);
+                if (comp != null) {
+                    comps.add(comp);
+                }
+            } else if (info.getId() != null) {
+                String comp = ModuleConfig.normalizeServiceComponent(info.getId());
+                if (comp != null) {
+                    comps.add(comp);
+                }
+            }
+        }
+        return ModuleConfig.formatVisibleServices(comps);
     }
 
     private static void appendReportError(Bundle report, String msg) {

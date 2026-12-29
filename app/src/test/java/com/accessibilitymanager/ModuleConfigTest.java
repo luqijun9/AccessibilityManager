@@ -56,6 +56,8 @@ public class ModuleConfigTest {
         assertFalse(ModuleConfig.shouldDrainForSecureKey(ModuleConfig.KEY_HIDE_ENABLE));
         assertFalse(ModuleConfig.shouldDrainForSecureKey(ModuleConfig.KEY_HIDE_PACKAGES));
         assertFalse(ModuleConfig.shouldDrainForSecureKey(ModuleConfig.KEY_HIDE_SPOOF_PACKAGES));
+        assertFalse(ModuleConfig.shouldDrainForSecureKey(ModuleConfig.KEY_HIDE_VISIBLE_MODE));
+        assertFalse(ModuleConfig.shouldDrainForSecureKey(ModuleConfig.KEY_HIDE_VISIBLE_SERVICES));
     }
 
     @Test
@@ -96,6 +98,25 @@ public class ModuleConfigTest {
         assertEquals(
                 "",
                 ModuleConfig.subtractHidePackages("com.b.app", Arrays.asList("com.b.app")));
+    }
+
+    @Test
+    public void parseAndFormatVisibleServices_expandsShortClassAndDeduplicates() {
+        assertEquals("com.foo/com.foo.SvcA", ModuleConfig.normalizeServiceComponent("com.foo/.SvcA"));
+        assertEquals("com.foo/com.other.SvcB", ModuleConfig.normalizeServiceComponent("com.foo/com.other.SvcB"));
+        assertEquals(
+                Arrays.asList("com.foo/com.foo.SvcA", "com.bar/com.bar.SvcB"),
+                ModuleConfig.parseVisibleServices(" com.foo/.SvcA : com.bar/com.bar.SvcB , com.foo/com.foo.SvcA "));
+        assertEquals(
+                "com.bar/com.bar.SvcB:com.foo/com.foo.SvcA",
+                ModuleConfig.formatVisibleServices(
+                        Arrays.asList("com.foo/.SvcA", "com.bar/com.bar.SvcB", "com.foo/com.foo.SvcA")));
+        assertEquals(ModuleConfig.VISIBLE_MODE_AUTO, ModuleConfig.normalizeVisibleMode(null));
+        assertEquals(ModuleConfig.VISIBLE_MODE_MANUAL, ModuleConfig.normalizeVisibleMode("manual"));
+        assertTrue(ModuleConfig.scoreVisibleServiceCandidate(
+                "com.heytap.speechassist", "com.heytap.speechassist.BreenoService", true, 16, false) >= 500);
+        assertEquals(-1, ModuleConfig.scoreVisibleServiceCandidate(
+                "li.songe.gkd", "li.songe.gkd.service.A11yService", false, 16, false));
     }
 
     @Test

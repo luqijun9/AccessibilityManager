@@ -291,10 +291,17 @@ public final class ModuleConfig {
     public static final String KEY_HIDE_ENABLE = "a11y_module_hide_enable";
     public static final String KEY_HIDE_PACKAGES = "a11y_module_hide_packages";
     public static final String KEY_HIDE_SPOOF_PACKAGES = "a11y_module_hide_spoof_packages";
+    public static final String KEY_HIDE_VISIBLE_MODE = "a11y_module_hide_visible_mode";
+    public static final String KEY_HIDE_VISIBLE_SERVICES = "a11y_module_hide_visible_services";
+
+    public static final String VISIBLE_MODE_AUTO = "auto";
+    public static final String VISIBLE_MODE_MANUAL = "manual";
 
     public static final String PREF_HIDE_ENABLE = "lsposed_hide_accessibility_enable";
     public static final String PREF_HIDE_PACKAGES = "lsposed_hide_accessibility_packages";
     public static final String PREF_HIDE_SPOOF_PACKAGES = "lsposed_hide_accessibility_spoof_packages";
+    public static final String PREF_HIDE_VISIBLE_MODE = "lsposed_hide_visible_mode";
+    public static final String PREF_HIDE_VISIBLE_SERVICES = "lsposed_hide_visible_services";
     /** 最近一次防无障碍检测自检的完整诊断快照，用于「分享日志」自动附带排障信息。 */
     public static final String PREF_LAST_HIDE_SELF_TEST_DIAG = "last_hide_self_test_diag";
     public static final String PREF_LAST_HIDE_SELF_TEST_TIME = "last_hide_self_test_time";
@@ -330,25 +337,48 @@ public final class ModuleConfig {
         return "1".equals(get(context, KEY_PAUSE_IN_POWER_SAVE));
     }
 
-    /** 原子同步防无障碍检测配置（总开关 + 完全隐藏名单，保留旧 3 参签名兼容）。 */
+    /** 原子同步防无障碍检测配置（总开关 + 隐藏全部服务名单，保留旧 3 参签名兼容）。 */
     public static boolean setHideConfig(Context context, boolean enabled, String packages) {
-        return setHideConfig(context, enabled, packages, getHideSpoofPackages(context));
+        return setHideConfig(context, enabled, packages,
+                getHideSpoofPackages(context),
+                getHideVisibleMode(context),
+                getHideVisibleServices(context));
     }
 
-    /** 原子同步防无障碍检测配置（总开关 + 完全隐藏名单 + 伪装系统读屏名单，自动做互斥规范化）。 */
+    /** 原子同步防无障碍检测配置（保留 4 参签名兼容，保留现有可见服务选择）。 */
     public static boolean setHideConfig(Context context, boolean enabled,
             String hidePackages, String spoofPackages) {
+        return setHideConfig(context, enabled, hidePackages, spoofPackages,
+                getHideVisibleMode(context),
+                getHideVisibleServices(context));
+    }
+
+    /**
+     * 原子同步防无障碍检测完整配置（{@code sync_hide_v2} 协议）：
+     * 总开关 + 隐藏全部服务应用名单 + 仅显示指定服务应用名单 + 可见服务模式（auto/manual）+ 手动可见服务列表。
+     */
+    public static boolean setHideConfig(Context context, boolean enabled,
+            String hidePackages, String spoofPackages,
+            String visibleMode, String visibleServices) {
         Set<String> hideSet = new LinkedHashSet<>(parseHidePackages(hidePackages));
         Set<String> spoofSet = new LinkedHashSet<>(parseHidePackages(spoofPackages));
         spoofSet.removeAll(hideSet);
         String normalizedHide = formatHidePackages(hideSet);
         String normalizedSpoof = formatHidePackages(spoofSet);
+        String normalizedMode = normalizeVisibleMode(visibleMode);
+        String normalizedServices = formatVisibleServices(parseVisibleServices(visibleServices));
         String enableVal = enabled ? "1" : "0";
         put(context, KEY_HIDE_ENABLE, enableVal);
         put(context, KEY_HIDE_PACKAGES, normalizedHide);
         put(context, KEY_HIDE_SPOOF_PACKAGES, normalizedSpoof);
+        put(context, KEY_HIDE_VISIBLE_MODE, normalizedMode);
+        put(context, KEY_HIDE_VISIBLE_SERVICES, normalizedServices);
         return sendServiceCommandPayload(context,
-                "sync_hide:" + enableVal + "|" + normalizedHide + "|" + normalizedSpoof);
+                "sync_hide_v2:" + enableVal
+                        + "|" + normalizedHide
+                        + "|" + normalizedSpoof
+                        + "|" + normalizedMode
+                        + "|" + normalizedServices);
     }
 
     public static boolean isHideEnabled(Context context) {
@@ -363,6 +393,153 @@ public final class ModuleConfig {
     public static String getHideSpoofPackages(Context context) {
         String value = get(context, KEY_HIDE_SPOOF_PACKAGES);
         return value == null ? "" : value;
+    }
+
+    public static String getHideVisibleMode(Context context) {
+        return normalizeVisibleMode(get(context, KEY_HIDE_VISIBLE_MODE));
+    }
+
+    public static String getHideVisibleServices(Context context) {
+        String value = get(context, KEY_HIDE_VISIBLE_SERVICES);
+        return value == null ? "" : value;
+    }
+
+    public static String normalizeVisibleMode(String raw) {
+        return VISIBLE_MODE_MANUAL.equals(raw) ? VISIBLE_MODE_MANUAL : VISIBLE_MODE_AUTO;
+    }
+
+    /** 解析并规范化单个无障碍服务组件名为完整形式 {@code pkg/full.ClassName}（纯 Java，兼容 JVM 单测）。 */
+    public static String normalizeServiceComponent(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String value = raw.trim();
+        if (value.isEmpty()) {
+            return null;
+        }
+        int slash = value.indexOf('/');
+        if (slash <= 0 || slash >= value.length() - 1) {
+            return null;
+        }
+        String pkg = value.substring(0, slash).trim();
+        String cls = value.substring(slash + 1).trim();
+        if (pkg.isEmpty() || cls.isEmpty()) {
+            return null;
+        }
+        if (cls.charAt(0) == '.') {
+            cls = pkg + cls;
+        }
+        return pkg + "/" + cls;
+    }
+
+    /** 解析可见服务组件列表（展开短类名、去重保序）。 */
+    public static List<String> parseVisibleServices(String raw) {
+        List<String> result = new ArrayList<>();
+        if (raw == null || raw.trim().isEmpty()) {
+            return result;
+        }
+        Set<String> seen = new LinkedHashSet<>();
+        for (String token : raw.split("[:;,\\s]+")) {
+            String normalized = normalizeServiceComponent(token);
+            if (normalized != null && seen.add(normalized)) {
+                result.add(normalized);
+            }
+        }
+        return result;
+    }
+
+    /** 将可见服务组件集合规范化为完整组件名排序去重的冒号分隔字符串。 */
+    public static String formatVisibleServices(java.util.Collection<String> components) {
+        if (components == null || components.isEmpty()) {
+            return "";
+        }
+        java.util.TreeSet<String> sorted = new java.util.TreeSet<>();
+        for (String item : components) {
+            String normalized = normalizeServiceComponent(item);
+            if (normalized != null) {
+                sorted.add(normalized);
+            }
+        }
+        if (sorted.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (String comp : sorted) {
+            if (sb.length() > 0) {
+                sb.append(':');
+            }
+            sb.append(comp);
+        }
+        return sb.toString();
+    }
+
+    /**
+     * 客户端服务选择弹窗的推荐分级打分（与 {@code AccessibilityHideGuard.scoreSpoofReaderCandidate} 保持一致）：
+     * &gt;= 500 归入“推荐系统服务”，1..499 归入“其他系统服务”，-1 归入“第三方服务”。
+     */
+    public static int scoreVisibleServiceCandidate(String pkg, String className,
+            boolean isSystemApp, int feedbackType, boolean isAccessibilityTool) {
+        if (pkg == null || pkg.isEmpty() || className == null || className.isEmpty()) {
+            return -1;
+        }
+        if (BuildConfig.APPLICATION_ID.equals(pkg)) {
+            return -1;
+        }
+        boolean knownGoogle = "com.google.android.marvin.talkback".equals(pkg);
+        boolean knownSamsung = "com.samsung.android.accessibility.talkback".equals(pkg);
+        if (!isSystemApp && !knownGoogle && !knownSamsung) {
+            return -1;
+        }
+        String lowerPkg = pkg.toLowerCase(java.util.Locale.ROOT);
+        String lowerCls = className.toLowerCase(java.util.Locale.ROOT);
+        boolean hasSpoken = (feedbackType & 1) != 0;
+        if (knownGoogle) {
+            if (lowerCls.contains("selecttospeak")) {
+                return 1000;
+            }
+            if (lowerCls.contains("talkback")) {
+                return 900;
+            }
+            return hasSpoken ? 820 : 700;
+        }
+        if (lowerCls.contains("selecttospeak")) {
+            return 880;
+        }
+        if (knownSamsung) {
+            return hasSpoken ? 850 : 750;
+        }
+        if (hasSpoken && (lowerCls.contains("talkback")
+                || lowerCls.contains("screenreader")
+                || lowerCls.contains("speak")
+                || lowerCls.contains("reader"))) {
+            return 800;
+        }
+        if (hasSpoken) {
+            return isAccessibilityTool ? 650 : 600;
+        }
+        if (isSystemApp && (lowerPkg.contains("breeno")
+                || lowerPkg.contains("heytap.speechassist")
+                || lowerPkg.contains("coloros.ocr")
+                || lowerPkg.contains("coloros.directservice")
+                || lowerPkg.contains("oplus.ai")
+                || lowerPkg.contains("oplus.directservice")
+                || lowerPkg.contains("oplus.smartsidebar")
+                || lowerPkg.contains("miui.voiceassist")
+                || lowerPkg.contains("xiaomi.aiasst")
+                || lowerPkg.contains("vivo.agent")
+                || lowerPkg.contains("huawei.vassistant")
+                || lowerPkg.contains("hihonor.vassistant")
+                || lowerCls.contains("breeno")
+                || lowerCls.contains("speechassist")
+                || lowerCls.contains("voiceassist")
+                || lowerCls.contains("directservice")
+                || lowerCls.contains("drag"))) {
+            return 520;
+        }
+        if (isAccessibilityTool) {
+            return 400;
+        }
+        return isSystemApp ? 200 : -1;
     }
 
     /**
@@ -543,7 +720,9 @@ public final class ModuleConfig {
         setHideConfig(context,
                 sp.getBoolean(PREF_HIDE_ENABLE, false),
                 sp.getString(PREF_HIDE_PACKAGES, ""),
-                sp.getString(PREF_HIDE_SPOOF_PACKAGES, ""));
+                sp.getString(PREF_HIDE_SPOOF_PACKAGES, ""),
+                sp.getString(PREF_HIDE_VISIBLE_MODE, VISIBLE_MODE_AUTO),
+                sp.getString(PREF_HIDE_VISIBLE_SERVICES, ""));
         triggerScan(context);
         startLogSync(context);
         drainLogs(context);

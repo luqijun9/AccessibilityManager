@@ -43,6 +43,9 @@ final class ModuleConfigStore {
     private static volatile Set<String> sHidePackagesSet = java.util.Collections.emptySet();
     private static volatile String sHideSpoofPackagesCache;
     private static volatile Set<String> sHideSpoofPackagesSet = java.util.Collections.emptySet();
+    private static volatile String sHideVisibleModeCache;
+    private static volatile String sHideVisibleServicesCache;
+    private static volatile Set<String> sHideVisibleServicesSet = java.util.Collections.emptySet();
 
     private static volatile boolean sSuperPowerSaveActive;
     private static volatile boolean sNormalPowerSaveActive;
@@ -147,6 +150,12 @@ final class ModuleConfigStore {
                 false, observer);
         resolver.registerContentObserver(
                 Settings.Secure.getUriFor(AutoRepairEntry.KEY_HIDE_SPOOF_PACKAGES),
+                false, observer);
+        resolver.registerContentObserver(
+                Settings.Secure.getUriFor(AutoRepairEntry.KEY_HIDE_VISIBLE_MODE),
+                false, observer);
+        resolver.registerContentObserver(
+                Settings.Secure.getUriFor(AutoRepairEntry.KEY_HIDE_VISIBLE_SERVICES),
                 false, observer);
         resolver.registerContentObserver(Settings.Secure.getUriFor(AutoRepairEntry.SETTING_ENABLED),
                 false, observer);
@@ -292,6 +301,12 @@ final class ModuleConfigStore {
         }
         if (sHideSpoofPackagesCache == null) {
             setHideSpoofPackagesCache(readSecure(AutoRepairEntry.KEY_HIDE_SPOOF_PACKAGES));
+        }
+        if (sHideVisibleModeCache == null) {
+            setHideVisibleModeCache(readSecure(AutoRepairEntry.KEY_HIDE_VISIBLE_MODE));
+        }
+        if (sHideVisibleServicesCache == null) {
+            setHideVisibleServicesCache(readSecure(AutoRepairEntry.KEY_HIDE_VISIBLE_SERVICES));
         }
         if (isHideEnabled() && !sHideSpoofPackagesSet.isEmpty()) {
             AccessibilityHideGuard.refreshSpoofTargetIfNeeded(false);
@@ -508,6 +523,41 @@ final class ModuleConfigStore {
 
     static void refreshHideSpoofPackagesCache() {
         setHideSpoofPackagesCache(readSecure(AutoRepairEntry.KEY_HIDE_SPOOF_PACKAGES));
+    }
+
+    static String getHideVisibleMode() {
+        return AccessibilityHideGuard.normalizeVisibleMode(sHideVisibleModeCache);
+    }
+
+    static String getHideVisibleModeCache() {
+        return sHideVisibleModeCache;
+    }
+
+    static void setHideVisibleModeCache(String value) {
+        sHideVisibleModeCache = AccessibilityHideGuard.normalizeVisibleMode(value);
+    }
+
+    static void refreshHideVisibleModeCache() {
+        setHideVisibleModeCache(readSecure(AutoRepairEntry.KEY_HIDE_VISIBLE_MODE));
+    }
+
+    static String getHideVisibleServicesCache() {
+        return sHideVisibleServicesCache;
+    }
+
+    static Set<String> getHideVisibleServicesSet() {
+        return sHideVisibleServicesSet;
+    }
+
+    static void setHideVisibleServicesCache(String value) {
+        String normalized = value == null ? "" : value;
+        Set<String> parsed = AccessibilityHideGuard.parseServiceComponentSet(normalized);
+        sHideVisibleServicesSet = parsed;
+        sHideVisibleServicesCache = AccessibilityHideGuard.normalizeServiceComponentList(parsed);
+    }
+
+    static void refreshHideVisibleServicesCache() {
+        setHideVisibleServicesCache(readSecure(AutoRepairEntry.KEY_HIDE_VISIBLE_SERVICES));
     }
 
     static String getLastObservedEnabled() {
@@ -1211,6 +1261,12 @@ final class ModuleConfigStore {
         if (sHideSpoofPackagesCache != null) {
             state.put("cfg_hide_spoof_packages", sHideSpoofPackagesCache);
         }
+        if (sHideVisibleModeCache != null) {
+            state.put("cfg_hide_visible_mode", sHideVisibleModeCache);
+        }
+        if (sHideVisibleServicesCache != null) {
+            state.put("cfg_hide_visible_services", sHideVisibleServicesCache);
+        }
     }
 
     static void restoreHotReloadState(java.util.Map<?, ?> state) {
@@ -1242,6 +1298,14 @@ final class ModuleConfigStore {
         if (hideSpoofPackages instanceof String) {
             setHideSpoofPackagesCache((String) hideSpoofPackages);
         }
+        Object hideVisibleMode = state.get("cfg_hide_visible_mode");
+        if (hideVisibleMode instanceof String) {
+            setHideVisibleModeCache((String) hideVisibleMode);
+        }
+        Object hideVisibleServices = state.get("cfg_hide_visible_services");
+        if (hideVisibleServices instanceof String) {
+            setHideVisibleServicesCache((String) hideVisibleServices);
+        }
     }
 
     static void clearForHotReload() {
@@ -1256,6 +1320,9 @@ final class ModuleConfigStore {
         sHidePackagesSet = java.util.Collections.emptySet();
         sHideSpoofPackagesCache = null;
         sHideSpoofPackagesSet = java.util.Collections.emptySet();
+        sHideVisibleModeCache = null;
+        sHideVisibleServicesCache = null;
+        sHideVisibleServicesSet = java.util.Collections.emptySet();
         sSuperPowerSaveActive = false;
         sNormalPowerSaveActive = false;
         sPowerPauseReason = RepairPolicy.POWER_PAUSE_NONE;
@@ -1282,6 +1349,9 @@ final class ModuleConfigStore {
         sHidePackagesSet = java.util.Collections.emptySet();
         sHideSpoofPackagesCache = null;
         sHideSpoofPackagesSet = java.util.Collections.emptySet();
+        sHideVisibleModeCache = null;
+        sHideVisibleServicesCache = null;
+        sHideVisibleServicesSet = java.util.Collections.emptySet();
         sLastEnabledReadError = null;
     }
 }

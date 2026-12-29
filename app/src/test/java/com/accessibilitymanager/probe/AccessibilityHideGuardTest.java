@@ -372,6 +372,10 @@ public class AccessibilityHideGuardTest {
                 "com.android.systema11y",
                 "com.android.systema11y.AssistService",
                 true, AccessibilityHideGuard.FEEDBACK_SPOKEN_BIT, false);
+        int breenoAssist = AccessibilityHideGuard.scoreSpoofReaderCandidate(
+                "com.heytap.speechassist",
+                "com.heytap.speechassist.BreenoA11yService",
+                true, 16, false);
         int sysFallback = AccessibilityHideGuard.scoreSpoofReaderCandidate(
                 "com.android.systema11y",
                 "com.android.systema11y.OtherService",
@@ -381,7 +385,9 @@ public class AccessibilityHideGuardTest {
         assertTrue(googleTalkBack > oemSelect);
         assertTrue(oemSelect > oemReader);
         assertTrue(oemReader > sysSpoken);
-        assertTrue(sysSpoken > sysFallback);
+        assertTrue(sysSpoken > breenoAssist);
+        assertTrue(breenoAssist >= AccessibilityHideGuard.RECOMMENDED_SCORE_THRESHOLD);
+        assertTrue(breenoAssist > sysFallback);
         assertTrue(sysFallback > 0);
 
         // 2. 第三方自动化服务与管理器自身必须被拒绝（-1）
@@ -395,53 +401,67 @@ public class AccessibilityHideGuardTest {
     }
 
     @Test
-    public void matchesFeedbackType_respectsBitmaskAndAllMask() {
+    public void matchesFeedbackType_respectsNativeAndroidBitmaskSemantics() {
         assertTrue(AccessibilityHideGuard.matchesFeedbackType(1, -1));
         assertTrue(AccessibilityHideGuard.matchesFeedbackType(1, 1));
         assertFalse(AccessibilityHideGuard.matchesFeedbackType(1, 16));
         assertFalse(AccessibilityHideGuard.matchesFeedbackType(1, 0));
-        // serviceFeedbackType=0 时按 FEEDBACK_SPOKEN(1) 兜底
-        assertTrue(AccessibilityHideGuard.matchesFeedbackType(0, 1));
+        // 服务自身声明 FEEDBACK_ALL_MASK (-1) 时可匹配任意非零查询
+        assertTrue(AccessibilityHideGuard.matchesFeedbackType(-1, 1));
+        assertTrue(AccessibilityHideGuard.matchesFeedbackType(-1, 16));
+        assertFalse(AccessibilityHideGuard.matchesFeedbackType(-1, 0));
+        // serviceFeedbackType=0 时仅全量查询(-1)匹配，绝不强行伪装成 FEEDBACK_SPOKEN(1)
+        assertTrue(AccessibilityHideGuard.matchesFeedbackType(0, -1));
+        assertFalse(AccessibilityHideGuard.matchesFeedbackType(0, 1));
         assertFalse(AccessibilityHideGuard.matchesFeedbackType(0, 16));
     }
 
     @Test
-    public void ensureAccessibilityEnabledState_setsEnabledBitWithoutTouchingTouchExploration() {
-        // 原始为 0L：置位 ACCESSIBILITY_ENABLED(0x1)，高 32 位补全 TYPES_ALL_MASK，且绝不开启 TOUCH_EXPLORATION(0x2)
+    public void ensureAccessibilityEnabledState_usesAospIntPairHighStateLowEvents() {
+        // P0-1 回归：AOSP IntPair.of(stateFlags, relevantEventTypes) -> 高 32 位 stateFlags，低 32 位 relevantEventTypes
         long fromZero = AccessibilityHideGuard.ensureAccessibilityEnabledState(0L);
-        assertEquals(AccessibilityHideGuard.STATE_FLAG_ACCESSIBILITY_ENABLED,
-                fromZero & 0xFFFFFFFFL);
-        assertEquals(0L, fromZero & AccessibilityHideGuard.STATE_FLAG_TOUCH_EXPLORATION_ENABLED);
-        assertEquals(AccessibilityHideGuard.TYPES_ALL_MASK_UINT, (fromZero >>> 32) & 0xFFFFFFFFL);
+        long highStateFromZero = (fromZero >>> 32) & 0xFFFFFFFFL;
+        long lowEventsFromZero = fromZero & 0xFFFFFFFFL;
+        assertEquals(AccessibilityHideGuard.STATE_FLAG_ACCESSIBILITY_ENABLED, highStateFromZero);
+        assertEquals(0L, highStateFromZero & AccessibilityHideGuard.STATE_FLAG_TOUCH_EXPLORATION_ENABLED);
+        assertEquals(AccessibilityHideGuard.TYPES_ALL_MASK_UINT, lowEventsFromZero);
 
-        // 已有高 32 位事件掩码与其它低位标志：原样保留高 32 位和低位，并保证 bit0=1、bit1 不被误开
-        long raw = (0x00001234L << 32) | 0x4L;
+        // 已有高 32 位状态标志(0x4)与低 32 位事件掩码(0x1234)：均完整保留，仅确保高 32 位 bit0=1 且不误开 bit1
+        long raw = (0x4L << 32) | 0x00001234L;
         long adjusted = AccessibilityHideGuard.ensureAccessibilityEnabledState(raw);
-        assertEquals(0x00001234L, (adjusted >>> 32) & 0xFFFFFFFFL);
-        assertEquals(0x5L, adjusted & 0xFFFFFFFFL);
-        assertEquals(0L, adjusted & AccessibilityHideGuard.STATE_FLAG_TOUCH_EXPLORATION_ENABLED);
+        long highState = (adjusted >>> 32) & 0xFFFFFFFFL;
+        long lowEvents = adjusted & 0xFFFFFFFFL;
+        assertEquals(0x5L, highState);
+        assertEquals(0L, highState & AccessibilityHideGuard.STATE_FLAG_TOUCH_EXPLORATION_ENABLED);
+        assertEquals(0x00001234L, lowEvents);
     }
 
     @Test
-    public void parseSyncHidePayload_supportsLegacyTwoPartAndEnforcesMutualExclusion() {
-        // 旧版 2 段格式保留 fallbackSpoof，并对与 hide 冲突的包自动剔除
+    public void parseSyncHidePayload_supportsLegacyAndV2WithMutualExclusion() {
+        // 旧版 2 段格式保留 fallbackSpoof 与 fallbackVisible 配置，并对与 hide 冲突的包自动剔除
         AccessibilityHideGuard.SyncHidePayload legacy =
-                AccessibilityHideGuard.parseSyncHidePayload("1|com.bank.app", "com.bank.app:com.shop.app");
+                AccessibilityHideGuard.parseSyncHidePayload(
+                        "1|com.bank.app", "com.bank.app:com.shop.app",
+                        "manual", "com.heytap.speechassist/.BreenoSvc");
         assertEquals("1", legacy.enable);
         assertEquals("com.bank.app", legacy.hidePackages);
         assertEquals("com.shop.app", legacy.spoofPackages);
+        assertEquals("manual", legacy.visibleMode);
+        assertEquals("com.heytap.speechassist/com.heytap.speechassist.BreenoSvc", legacy.visibleServices);
 
-        // 新版 3 段格式：完全隐藏优先于伪装系统读屏
-        AccessibilityHideGuard.SyncHidePayload v3 =
-                AccessibilityHideGuard.parseSyncHidePayload(
-                        "1|com.b.app:com.a.app|com.c.app:com.a.app", "");
-        assertEquals("1", v3.enable);
-        assertEquals("com.a.app:com.b.app", v3.hidePackages);
-        assertEquals("com.c.app", v3.spoofPackages);
+        // 新版 sync_hide_v2 5 段格式：隐藏全部优先于仅显示指定服务，短类名自动展开并排序去重
+        AccessibilityHideGuard.SyncHidePayload v2 =
+                AccessibilityHideGuard.parseSyncHideV2Payload(
+                        "1|com.b.app:com.a.app|com.c.app:com.a.app|manual|com.foo/.SvcB:com.bar/com.bar.SvcA:com.foo/com.foo.SvcB");
+        assertEquals("1", v2.enable);
+        assertEquals("com.a.app:com.b.app", v2.hidePackages);
+        assertEquals("com.c.app", v2.spoofPackages);
+        assertEquals("manual", v2.visibleMode);
+        assertEquals("com.bar/com.bar.SvcA:com.foo/com.foo.SvcB", v2.visibleServices);
     }
 
     @Test
-    public void spoofMode_replacesSecureKeysAndDegradesSafelyWhenNoSystemReader() {
+    public void spoofMode_replacesSecureKeysAndFallsBackToHideAllWhenNoEffectiveService() {
         String spoofComp = "com.google.android.marvin.talkback/com.google.android.accessibility.selecttospeak.SelectToSpeakService";
         assertEquals("1", AccessibilityHideGuard.replacementValueForSecureKey(
                 AccessibilityHideGuard.KEY_ACCESSIBILITY_ENABLED,
@@ -449,8 +469,11 @@ public class AccessibilityHideGuardTest {
         assertEquals(spoofComp, AccessibilityHideGuard.replacementValueForSecureKey(
                 AccessibilityHideGuard.KEY_ENABLED_SERVICES,
                 AccessibilityHideGuard.MODE_SPOOF_READER, spoofComp));
-        // 无可用系统读屏时返回 null 安全放行
-        assertNull(AccessibilityHideGuard.replacementValueForSecureKey(
+        // P0-2 回归：有效可见服务为空时统一降级为隐藏全部服务（"0" / ""），绝不返回 null 放行真实第三方列表
+        assertEquals("0", AccessibilityHideGuard.replacementValueForSecureKey(
+                AccessibilityHideGuard.KEY_ACCESSIBILITY_ENABLED,
+                AccessibilityHideGuard.MODE_SPOOF_READER, ""));
+        assertEquals("", AccessibilityHideGuard.replacementValueForSecureKey(
                 AccessibilityHideGuard.KEY_ENABLED_SERVICES,
                 AccessibilityHideGuard.MODE_SPOOF_READER, ""));
 
@@ -461,19 +484,21 @@ public class AccessibilityHideGuardTest {
         List<Object> args = Arrays.asList(new Object(), "settings", "GET_secure",
                 AccessibilityHideGuard.KEY_ENABLED_SERVICES, null);
 
-        // 1. 伪装名单命中且有可用系统读屏 -> 返回 true 并计入命中
+        // 1. 仅显示指定服务名单命中且有有效服务 -> 返回 true 并计入命中
         assertTrue(AccessibilityHideGuard.maskSettingsCallBundleIfMatched(
-                layout, args, null, new Bundle(), hideSet, spoofSet, spoofComp, false,
+                layout, args, null, new Bundle(), hideSet, spoofSet, spoofComp,
+                AccessibilityHideGuard.SELF_TEST_MODE_NONE,
                 () -> new String[] { "com.flutter.app" }));
         assertEquals(1L, AccessibilityHideGuard.getHitsForTesting());
 
-        // 2. 伪装名单命中但本机无系统读屏（spoofComp 为空） -> 返回 false 安全降级，不计命中
-        assertFalse(AccessibilityHideGuard.maskSettingsCallBundleIfMatched(
-                layout, args, null, new Bundle(), hideSet, spoofSet, "", false,
+        // 2. 仅显示指定服务名单命中但有效服务为空 -> 必须拦截降级隐藏，计入命中，绝不泄露真实列表
+        assertTrue(AccessibilityHideGuard.maskSettingsCallBundleIfMatched(
+                layout, args, null, new Bundle(), hideSet, spoofSet, "",
+                AccessibilityHideGuard.SELF_TEST_MODE_NONE,
                 () -> new String[] { "com.flutter.app" }));
-        assertEquals(1L, AccessibilityHideGuard.getHitsForTesting());
+        assertEquals(2L, AccessibilityHideGuard.getHitsForTesting());
 
-        // 3. 同一包同时出现在两名单时，完全隐藏优先
+        // 3. 同一包同时出现在两名单时，隐藏全部服务优先
         AccessibilityHideGuard.CallerMatch conflict = AccessibilityHideGuard.matchCallerAction(
                 hideSet, spoofSet, () -> new String[] { "com.bank.app" });
         assertNotNull(conflict);
@@ -481,20 +506,127 @@ public class AccessibilityHideGuardTest {
     }
 
     @Test
-    public void hotReload_preservesSpoofPackagesAcrossGenerations() {
+    public void buildVisibleServiceSnapshot_coversAutoManualPartialMissingAndDualUserFallback() {
+        AccessibilityHideGuard.SpoofReaderTarget selectToSpeak =
+                new AccessibilityHideGuard.SpoofReaderTarget(
+                        new Object(),
+                        "com.google.android.marvin.talkback/com.google.android.accessibility.selecttospeak.SelectToSpeakService",
+                        "随选朗读", 1, 1000, true, 100L);
+        AccessibilityHideGuard.SpoofReaderTarget breeno =
+                new AccessibilityHideGuard.SpoofReaderTarget(
+                        new Object(),
+                        "com.heytap.speechassist/com.heytap.speechassist.BreenoService",
+                        "小布助手", 16, 520, true, 100L);
+        AccessibilityHideGuard.SpoofReaderTarget gkd =
+                new AccessibilityHideGuard.SpoofReaderTarget(
+                        new Object(),
+                        "li.songe.gkd/li.songe.gkd.service.A11yService",
+                        "GKD", 16, -1, false, 100L);
+
+        // 1. 自动模式：仅选 1 个最高分推荐服务，同时收集推荐列表（绝不包含第三方 GKD）
+        AccessibilityHideGuard.VisibleServiceSnapshot autoSnap =
+                AccessibilityHideGuard.buildVisibleServiceSnapshot(
+                        AccessibilityHideGuard.VISIBLE_MODE_AUTO,
+                        Collections.<String>emptySet(),
+                        Arrays.asList(breeno, gkd),
+                        Collections.singletonList(selectToSpeak),
+                        100L);
+        assertTrue(autoSnap.hasEffectiveServices());
+        assertEquals(1, autoSnap.resolvedServices.size());
+        assertEquals(selectToSpeak.componentName, autoSnap.secureServicesValue);
+        assertEquals(Arrays.asList("随选朗读", "小布助手"), autoSnap.recommendedLabels);
+
+        // 2. 手动多选模式 + 双开回退补全 + 部分失效统计
+        Set<String> manualSel = AccessibilityHideGuard.parseServiceComponentSet(
+                breeno.componentName + ":" + selectToSpeak.componentName + ":com.deleted/.MissingSvc");
+        AccessibilityHideGuard.VisibleServiceSnapshot manualSnap =
+                AccessibilityHideGuard.buildVisibleServiceSnapshot(
+                        AccessibilityHideGuard.VISIBLE_MODE_MANUAL,
+                        manualSel,
+                        Collections.singletonList(breeno),
+                        Collections.singletonList(selectToSpeak),
+                        200L);
+        assertTrue(manualSnap.hasEffectiveServices());
+        assertEquals(2, manualSnap.resolvedServices.size());
+        assertEquals(3, manualSnap.configuredManualCount);
+        assertEquals(1, manualSnap.missingManualCount);
+        assertEquals(1 | 16, manualSnap.combinedFeedbackMask);
+        // 反馈类型过滤：查 SPOKEN(1) 仅返随选朗读，查 GENERIC(16) 仅返小布助手，查 ALL(-1) 返两者，查 0 返空
+        assertEquals(1, AccessibilityHideGuard.filterSnapshotServicesForFeedback(manualSnap, 1).size());
+        assertEquals(1, AccessibilityHideGuard.filterSnapshotServicesForFeedback(manualSnap, 16).size());
+        assertEquals(2, AccessibilityHideGuard.filterSnapshotServicesForFeedback(manualSnap, -1).size());
+        assertEquals(0, AccessibilityHideGuard.filterSnapshotServicesForFeedback(manualSnap, 0).size());
+
+        // 3. 手动全部失效 -> hasEffectiveServices=false，触发三条路径降级隐藏
+        AccessibilityHideGuard.VisibleServiceSnapshot allMissingSnap =
+                AccessibilityHideGuard.buildVisibleServiceSnapshot(
+                        AccessibilityHideGuard.VISIBLE_MODE_MANUAL,
+                        AccessibilityHideGuard.parseServiceComponentSet("com.deleted/.GoneSvc"),
+                        Collections.singletonList(breeno),
+                        null,
+                        300L);
+        assertFalse(allMissingSnap.hasEffectiveServices());
+        assertEquals(1, allMissingSnap.configuredManualCount);
+        assertEquals(1, allMissingSnap.missingManualCount);
+        assertEquals("", allMissingSnap.secureServicesValue);
+    }
+
+    private static final class FakeParceledListSlice {
+        private final List<String> list;
+
+        FakeParceledListSlice(List<String> list) {
+            this.list = list;
+        }
+
+        @SuppressWarnings("unused")
+        public List<String> getList() {
+            return list;
+        }
+    }
+
+    @Test
+    public void unwrapListOrParceledSlice_supportsDirectListAndParceledSlice() {
+        List<String> raw = Arrays.asList("a", "b");
+        assertEquals(raw, AccessibilityHideGuard.unwrapListOrParceledSlice(raw));
+        assertEquals(raw, AccessibilityHideGuard.unwrapListOrParceledSlice(new FakeParceledListSlice(raw)));
+        assertNull(AccessibilityHideGuard.unwrapListOrParceledSlice(null));
+    }
+
+    @Test
+    public void dualSelfTestMode_tracksHideAndVisibleModesSeparately() {
+        long t0 = 90_000L;
+        AccessibilityHideGuard.startSelfTestAt(55555, AccessibilityHideGuard.SELF_TEST_MODE_VISIBLE, t0);
+        assertEquals(AccessibilityHideGuard.SELF_TEST_MODE_VISIBLE,
+                AccessibilityHideGuard.getSelfTestModeForPid(55555, t0 + 100L));
+        assertEquals(AccessibilityHideGuard.SELF_TEST_MODE_NONE,
+                AccessibilityHideGuard.getSelfTestModeForPid(11111, t0 + 100L));
+        AccessibilityHideGuard.stopSelfTestAt(55555, t0 + 200L);
+        assertEquals(AccessibilityHideGuard.SELF_TEST_MODE_NONE,
+                AccessibilityHideGuard.getSelfTestModeForPid(55555, t0 + 250L));
+    }
+
+    @Test
+    public void hotReload_preservesSpoofPackagesAndVisibleServiceConfigAcrossGenerations() {
         ModuleConfigStore.setModuleEnabledCache("1");
         ModuleConfigStore.setHideEnableCache("1");
         ModuleConfigStore.setHidePackagesCache("com.bank.app");
         ModuleConfigStore.setHideSpoofPackagesCache("com.flutter.app:com.web.app");
+        ModuleConfigStore.setHideVisibleModeCache("manual");
+        ModuleConfigStore.setHideVisibleServicesCache("com.heytap.speechassist/.BreenoSvc");
 
         Map<String, Object> saved = new HashMap<>();
         ModuleConfigStore.saveHotReloadState(saved);
         ModuleConfigStore.clearForHotReload();
         assertTrue(ModuleConfigStore.getHideSpoofPackagesSet().isEmpty());
+        assertEquals("auto", ModuleConfigStore.getHideVisibleMode());
+        assertTrue(ModuleConfigStore.getHideVisibleServicesSet().isEmpty());
 
         ModuleConfigStore.restoreHotReloadState(saved);
         assertEquals(2, ModuleConfigStore.getHideSpoofPackagesSet().size());
         assertTrue(ModuleConfigStore.getHideSpoofPackagesSet().contains("com.flutter.app"));
+        assertEquals("manual", ModuleConfigStore.getHideVisibleMode());
+        assertEquals("com.heytap.speechassist/com.heytap.speechassist.BreenoSvc",
+                ModuleConfigStore.getHideVisibleServicesCache());
         assertNotNull(AccessibilityHideGuard.getActiveSpoofPackages());
     }
 

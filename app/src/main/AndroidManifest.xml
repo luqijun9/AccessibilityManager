@@ -70,6 +70,10 @@
             android:name=".HideSelfTestService"
             android:exported="false"
             android:process=":hide_probe" />
+        <service
+            android:name=".HideSelfTestService$VisibleProbeService"
+            android:exported="false"
+            android:process=":hide_probe_visible" />
         <provider
             android:name="rikka.shizuku.ShizukuProvider"
             android:authorities="${applicationId}.shizuku"

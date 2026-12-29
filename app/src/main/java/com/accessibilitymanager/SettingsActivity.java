@@ -60,6 +60,7 @@ public class SettingsActivity extends AppCompatActivity {
     private View pauseInPowerSaveRow, crashFixRow, crashFixFixmodeDivider, fixmodeRow, crashFixSectionContainer;
     private View hideA11yRow, hideA11yAppsLayout, hideA11yAppsBtn,
             hideA11ySpoofLayout, hideA11ySpoofBtn,
+            hideA11yVisibleServicesLayout, hideA11yVisibleServicesBtn,
             hideA11ySelfTestLayout, hideA11ySelfTestBtn;
     private LinearLayout workModeFixmodeSlot, normalModeFixmodeSlot;
     private LinearLayout workModeIgnoreSystemSlot, normalModeIgnoreSystemSlot, workModePowerSaveSlot;
@@ -67,10 +68,13 @@ public class SettingsActivity extends AppCompatActivity {
     private TextView ignoreSystemTitle, ignoreSystemDesc;
     private TextView lsposedModuleBadge, lsposedModuleStatus, lsposedSwitchHint,
             modeLsposedSelected, modeNormalSelected, fixmodeDesc, hideA11yDesc, hideA11yAppsDesc,
-            hideA11ySpoofDesc, hideA11ySelfTestDesc, pauseInPowerSaveDesc;
+            hideA11ySpoofDesc, hideA11yVisibleServicesDesc, hideA11ySelfTestDesc, pauseInPowerSaveDesc;
     private boolean mHideStatsLoaded = false;
-    private String mCachedSpoofTarget = "";
-    private String mCachedSpoofTargetLabel = "";
+    private String mCachedVisibleEffectiveServices = "";
+    private String mCachedVisibleEffectiveLabels = "";
+    private String mCachedVisibleRecommendedLabels = "";
+    private int mCachedVisibleConfiguredCount = 0;
+    private int mCachedVisibleMissingCount = 0;
     private View debugToolsRow;
     private TextView debugToolsStatus;
     private android.widget.CompoundButton.OnCheckedChangeListener mCrashFixListener;
@@ -337,6 +341,9 @@ public class SettingsActivity extends AppCompatActivity {
         hideA11ySpoofLayout = findViewById(R.id.hide_a11y_spoof_layout);
         hideA11ySpoofDesc = findViewById(R.id.hide_a11y_spoof_desc);
         hideA11ySpoofBtn = findViewById(R.id.hide_a11y_spoof_btn);
+        hideA11yVisibleServicesLayout = findViewById(R.id.hide_a11y_visible_services_layout);
+        hideA11yVisibleServicesDesc = findViewById(R.id.hide_a11y_visible_services_desc);
+        hideA11yVisibleServicesBtn = findViewById(R.id.hide_a11y_visible_services_btn);
         hideA11ySelfTestLayout = findViewById(R.id.hide_a11y_self_test_layout);
         hideA11ySelfTestDesc = findViewById(R.id.hide_a11y_self_test_desc);
         hideA11ySelfTestBtn = findViewById(R.id.hide_a11y_self_test_btn);
@@ -406,6 +413,11 @@ public class SettingsActivity extends AppCompatActivity {
         boolean hideEnable = sp.getBoolean(ModuleConfig.PREF_HIDE_ENABLE, false);
         String hidePackages = sp.getString(ModuleConfig.PREF_HIDE_PACKAGES, "");
         String hideSpoofPackages = sp.getString(ModuleConfig.PREF_HIDE_SPOOF_PACKAGES, "");
+        String hideVisibleMode = ModuleConfig.normalizeVisibleMode(
+                sp.getString(ModuleConfig.PREF_HIDE_VISIBLE_MODE, ModuleConfig.VISIBLE_MODE_AUTO));
+        String hideVisibleServices = ModuleConfig.formatVisibleServices(
+                ModuleConfig.parseVisibleServices(
+                        sp.getString(ModuleConfig.PREF_HIDE_VISIBLE_SERVICES, "")));
         if (switchHideA11y != null) {
             switchHideA11y.setChecked(hideEnable);
         }
@@ -414,8 +426,11 @@ public class SettingsActivity extends AppCompatActivity {
                 || !ModuleConfig.formatHidePackages(ModuleConfig.parseHidePackages(hidePackages))
                         .equals(ModuleConfig.getHidePackages(this))
                 || !ModuleConfig.formatHidePackages(ModuleConfig.parseHidePackages(hideSpoofPackages))
-                        .equals(ModuleConfig.getHideSpoofPackages(this)))) {
-            ModuleConfig.setHideConfig(this, hideEnable, hidePackages, hideSpoofPackages);
+                        .equals(ModuleConfig.getHideSpoofPackages(this))
+                || !hideVisibleMode.equals(ModuleConfig.getHideVisibleMode(this))
+                || !hideVisibleServices.equals(ModuleConfig.getHideVisibleServices(this)))) {
+            ModuleConfig.setHideConfig(this, hideEnable, hidePackages, hideSpoofPackages,
+                    hideVisibleMode, hideVisibleServices);
         }
         refreshHideA11yUi();
         intervalLabel.setText(sp.getInt("periodic_check_interval", 10) + "分钟");
@@ -548,12 +563,10 @@ public class SettingsActivity extends AppCompatActivity {
             });
         }
 
-        // 防无障碍检测（完全隐藏 + 伪装系统读屏）
+        // 防无障碍检测（隐藏全部服务 + 仅显示指定服务 + 向应用显示的服务）
         mHideA11yListener = (btn, checked) -> {
             sp.edit().putBoolean(ModuleConfig.PREF_HIDE_ENABLE, checked).apply();
-            String hidePackages = sp.getString(ModuleConfig.PREF_HIDE_PACKAGES, "");
-            String spoofPackages = sp.getString(ModuleConfig.PREF_HIDE_SPOOF_PACKAGES, "");
-            ModuleConfig.setHideConfig(SettingsActivity.this, checked, hidePackages, spoofPackages);
+            syncCurrentHideConfigToModule();
             refreshHideA11yUi();
         };
         if (switchHideA11y != null) {
@@ -573,6 +586,12 @@ public class SettingsActivity extends AppCompatActivity {
         }
         if (hideA11ySpoofBtn != null) {
             hideA11ySpoofBtn.setOnClickListener(v -> showHideAccessibilityAppsDialog(true));
+        }
+        if (hideA11yVisibleServicesLayout != null) {
+            hideA11yVisibleServicesLayout.setOnClickListener(v -> showVisibleServicesDialog());
+        }
+        if (hideA11yVisibleServicesBtn != null) {
+            hideA11yVisibleServicesBtn.setOnClickListener(v -> showVisibleServicesDialog());
         }
         if (hideA11ySelfTestLayout != null) {
             hideA11ySelfTestLayout.setOnClickListener(v -> runHideAccessibilitySelfTest());
@@ -1385,6 +1404,17 @@ public class SettingsActivity extends AppCompatActivity {
         }
     }
 
+    private void syncCurrentHideConfigToModule() {
+        boolean hideEnable = sp.getBoolean(ModuleConfig.PREF_HIDE_ENABLE, false);
+        String hidePackages = sp.getString(ModuleConfig.PREF_HIDE_PACKAGES, "");
+        String spoofPackages = sp.getString(ModuleConfig.PREF_HIDE_SPOOF_PACKAGES, "");
+        String visibleMode = ModuleConfig.normalizeVisibleMode(
+                sp.getString(ModuleConfig.PREF_HIDE_VISIBLE_MODE, ModuleConfig.VISIBLE_MODE_AUTO));
+        String visibleServices = sp.getString(ModuleConfig.PREF_HIDE_VISIBLE_SERVICES, "");
+        ModuleConfig.setHideConfig(this, hideEnable, hidePackages, spoofPackages,
+                visibleMode, visibleServices);
+    }
+
     private void refreshHideA11yUi() {
         boolean hideEnable = sp.getBoolean(ModuleConfig.PREF_HIDE_ENABLE, false);
         String pkgs = sp.getString(ModuleConfig.PREF_HIDE_PACKAGES, "");
@@ -1394,15 +1424,15 @@ public class SettingsActivity extends AppCompatActivity {
 
         if (hideA11yDesc != null) {
             if (!hideEnable) {
-                hideA11yDesc.setText("对指定应用隐藏无障碍或伪装系统读屏");
+                hideA11yDesc.setText("控制指定应用能看到哪些无障碍服务");
             } else if (hideCount == 0 && spoofCount == 0) {
                 hideA11yDesc.setText("已开启 · 尚未选择目标应用");
             } else if (hideCount > 0 && spoofCount > 0) {
-                hideA11yDesc.setText("已开启 · 完全隐藏 " + hideCount + " 个 / 读屏伪装 " + spoofCount + " 个");
+                hideA11yDesc.setText("已隐藏 " + hideCount + " 个应用，另有 " + spoofCount + " 个仅显示指定服务");
             } else if (hideCount > 0) {
-                hideA11yDesc.setText("已开启 · 完全隐藏 " + hideCount + " 个应用");
+                hideA11yDesc.setText("已对 " + hideCount + " 个应用隐藏全部无障碍服务");
             } else {
-                hideA11yDesc.setText("已开启 · 系统读屏伪装 " + spoofCount + " 个应用");
+                hideA11yDesc.setText("已对 " + spoofCount + " 个应用仅显示指定服务");
             }
         }
         if (hideA11yAppsLayout != null) {
@@ -1410,43 +1440,157 @@ public class SettingsActivity extends AppCompatActivity {
         }
         if (hideA11yAppsDesc != null) {
             if (hideCount > 0) {
-                hideA11yAppsDesc.setText("已选 " + hideCount + " 个应用");
+                hideA11yAppsDesc.setText("已选 " + hideCount + " 个应用，均看不到无障碍服务");
             } else {
-                hideA11yAppsDesc.setText("彻底隐藏无障碍，无障碍工具在该应用内可能无法读取页面");
+                hideA11yAppsDesc.setText("所选应用会认为无障碍已关闭，可能影响页面读取");
             }
         }
         if (hideA11ySpoofLayout != null) {
             hideA11ySpoofLayout.setVisibility(hideEnable ? View.VISIBLE : View.GONE);
         }
-        updateHideSpoofDescText(spoofCount);
+        if (hideA11ySpoofDesc != null) {
+            if (spoofCount > 0) {
+                hideA11ySpoofDesc.setText("已选 " + spoofCount + " 个应用，仅能看到下方服务");
+            } else {
+                hideA11ySpoofDesc.setText("解决微信等应用限制读取页面，仅展示下方服务");
+            }
+        }
+        if (hideA11yVisibleServicesLayout != null) {
+            hideA11yVisibleServicesLayout.setVisibility(hideEnable ? View.VISIBLE : View.GONE);
+        }
+        updateHideVisibleServicesDescText();
         requestHideStatsForUi();
     }
 
-    private void updateHideSpoofDescText(int spoofCount) {
-        if (hideA11ySpoofDesc == null) {
+    private void updateHideVisibleServicesDescText() {
+        if (hideA11yVisibleServicesDesc == null) {
             return;
         }
-        String targetDisplay = !mCachedSpoofTargetLabel.isEmpty()
-                ? mCachedSpoofTargetLabel
-                : mCachedSpoofTarget;
-        if (spoofCount > 0) {
-            if (!targetDisplay.isEmpty()) {
-                hideA11ySpoofDesc.setText("已选 " + spoofCount + " 个应用（" + targetDisplay + "）");
-            } else if (mHideStatsLoaded) {
-                hideA11ySpoofDesc.setText("已选 " + spoofCount + " 个应用 · 未检测到系统无障碍套件");
-            } else {
-                hideA11ySpoofDesc.setText("已选 " + spoofCount + " 个应用");
+        String visibleMode = ModuleConfig.normalizeVisibleMode(
+                sp.getString(ModuleConfig.PREF_HIDE_VISIBLE_MODE, ModuleConfig.VISIBLE_MODE_AUTO));
+        List<String> manualConfigured = ModuleConfig.parseVisibleServices(
+                sp.getString(ModuleConfig.PREF_HIDE_VISIBLE_SERVICES, ""));
+
+        // 若尚未从 system_server 拉到回执，先用本机 AccessibilityManager 快速计算本地预览避免空白
+        List<VisibleServiceOption> localOptions = null;
+        String effectiveLabels = mCachedVisibleEffectiveLabels;
+        String recommendedLabels = mCachedVisibleRecommendedLabels;
+        int missingCount = mCachedVisibleMissingCount;
+        int effectiveCount = effectiveLabels.isEmpty() ? 0 : effectiveLabels.split("、").length;
+
+        if (!mHideStatsLoaded || (effectiveLabels.isEmpty() && recommendedLabels.isEmpty())) {
+            localOptions = loadInstalledVisibleServiceOptions();
+            List<String> localRec = new ArrayList<>();
+            java.util.LinkedHashSet<String> seenRec = new java.util.LinkedHashSet<>();
+            java.util.Map<String, VisibleServiceOption> byComp = new java.util.HashMap<>();
+            VisibleServiceOption topAuto = null;
+            for (VisibleServiceOption opt : localOptions) {
+                byComp.put(opt.componentName, opt);
+                if (opt.score >= 500 && seenRec.add(opt.label) && localRec.size() < 3) {
+                    localRec.add(opt.label);
+                }
+                if (opt.score >= 0 && (topAuto == null || opt.score > topAuto.score)) {
+                    topAuto = opt;
+                }
             }
+            if (recommendedLabels.isEmpty() && !localRec.isEmpty()) {
+                recommendedLabels = joinStringList(localRec, "、");
+            }
+            if (ModuleConfig.VISIBLE_MODE_AUTO.equals(visibleMode)) {
+                if (effectiveLabels.isEmpty() && topAuto != null) {
+                    effectiveLabels = topAuto.label;
+                    effectiveCount = 1;
+                }
+            } else {
+                List<String> resolvedManualLabels = new ArrayList<>();
+                int localMissing = 0;
+                for (String comp : manualConfigured) {
+                    VisibleServiceOption hit = byComp.get(comp);
+                    if (hit != null) {
+                        resolvedManualLabels.add(hit.label);
+                    } else {
+                        localMissing++;
+                    }
+                }
+                effectiveLabels = joinStringList(resolvedManualLabels, "、");
+                effectiveCount = resolvedManualLabels.size();
+                missingCount = localMissing;
+            }
+        }
+
+        if (ModuleConfig.VISIBLE_MODE_AUTO.equals(visibleMode)) {
+            if (!effectiveLabels.isEmpty()) {
+                String otherRec = buildOtherRecommendedSuffix(recommendedLabels, effectiveLabels);
+                hideA11yVisibleServicesDesc.setText(otherRec.isEmpty()
+                        ? "自动选择 " + effectiveLabels
+                        : "自动选择 " + effectiveLabels + "。另推荐 " + otherRec);
+            } else {
+                hideA11yVisibleServicesDesc.setText("未找到推荐系统服务，可手动选择");
+            }
+            return;
+        }
+
+        // 手动模式
+        int totalCfg = Math.max(manualConfigured.size(), mCachedVisibleConfiguredCount);
+        if (totalCfg == 0) {
+            hideA11yVisibleServicesDesc.setText(recommendedLabels.isEmpty()
+                    ? "尚未选择服务，当前按隐藏全部服务处理"
+                    : "尚未选择服务。推荐 " + recommendedLabels);
+        } else if (effectiveCount == 0) {
+            hideA11yVisibleServicesDesc.setText("所选服务均不可用，当前已隐藏全部服务");
+        } else if (missingCount > 0) {
+            hideA11yVisibleServicesDesc.setText("已选 " + totalCfg + " 项，其中 " + missingCount + " 项暂不可用");
+        } else if (effectiveCount == 1) {
+            String otherRec = buildOtherRecommendedSuffix(recommendedLabels, effectiveLabels);
+            hideA11yVisibleServicesDesc.setText(otherRec.isEmpty()
+                    ? "已选 " + effectiveLabels
+                    : "已选 " + effectiveLabels + "。推荐 " + otherRec);
         } else {
-            if (mHideStatsLoaded && targetDisplay.isEmpty()) {
-                hideA11ySpoofDesc.setText("未检测到系统无障碍套件，请先安装 Android 无障碍套件");
-            } else {
-                hideA11ySpoofDesc.setText("解决微信等应用限制读取页面，同时隐藏第三方服务");
-            }
+            String firstLabel = effectiveLabels.split("、")[0];
+            hideA11yVisibleServicesDesc.setText("已选 " + firstLabel + " 等 " + effectiveCount + " 项");
         }
     }
 
-    /** 向 system_server 异步拉取防检测累计拦截次数与自动伪装目标并刷新副标题。 */
+    private static String buildOtherRecommendedSuffix(String recommendedLabels, String selectedLabels) {
+        if (recommendedLabels == null || recommendedLabels.isEmpty()) {
+            return "";
+        }
+        java.util.Set<String> selectedSet = new java.util.HashSet<>();
+        if (selectedLabels != null && !selectedLabels.isEmpty()) {
+            for (String s : selectedLabels.split("、")) {
+                if (s != null && !s.trim().isEmpty()) {
+                    selectedSet.add(s.trim());
+                }
+            }
+        }
+        List<String> others = new ArrayList<>();
+        for (String r : recommendedLabels.split("、")) {
+            String trimmed = r == null ? "" : r.trim();
+            if (!trimmed.isEmpty() && !selectedSet.contains(trimmed)) {
+                others.add(trimmed);
+                if (others.size() >= 2) {
+                    break;
+                }
+            }
+        }
+        return joinStringList(others, "、");
+    }
+
+    private static String joinStringList(List<String> list, String sep) {
+        if (list == null || list.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < list.size(); i++) {
+            if (i > 0) {
+                sb.append(sep);
+            }
+            sb.append(list.get(i));
+        }
+        return sb.toString();
+    }
+
+    /** 向 system_server 异步拉取防检测累计拦截次数与可见服务快照状态并刷新副标题。 */
     private void requestHideStatsForUi() {
         if (hideA11ySelfTestDesc == null || sp == null || !sp.getBoolean("lsposed_mode", false)) {
             return;
@@ -1461,21 +1605,424 @@ public class SettingsActivity extends AppCompatActivity {
                     return;
                 }
                 long hits = resultData.getLong(HideSelfTestService.RES_HITS, 0L);
-                hideA11ySelfTestDesc.setText("本次开机已拦截目标应用检测 " + hits + " 次");
+                hideA11ySelfTestDesc.setText("本次开机已拦截 " + hits + " 次检测");
                 mHideStatsLoaded = true;
-                mCachedSpoofTarget = resultData.getString(HideSelfTestService.RES_SPOOF_TARGET, "");
-                mCachedSpoofTargetLabel = resultData.getString(HideSelfTestService.RES_SPOOF_TARGET_LABEL, "");
-                int spoofCount = ModuleConfig.countHidePackages(
-                        sp.getString(ModuleConfig.PREF_HIDE_SPOOF_PACKAGES, ""));
-                updateHideSpoofDescText(spoofCount);
+                mCachedVisibleEffectiveServices = resultData.getString(
+                        HideSelfTestService.RES_VISIBLE_EFFECTIVE_SERVICES,
+                        resultData.getString(HideSelfTestService.RES_SPOOF_TARGET, ""));
+                mCachedVisibleEffectiveLabels = resultData.getString(
+                        HideSelfTestService.RES_VISIBLE_EFFECTIVE_LABELS,
+                        resultData.getString(HideSelfTestService.RES_SPOOF_TARGET_LABEL, ""));
+                mCachedVisibleRecommendedLabels = resultData.getString(
+                        HideSelfTestService.RES_VISIBLE_RECOMMENDED_LABELS, "");
+                mCachedVisibleConfiguredCount = resultData.getInt(
+                        HideSelfTestService.RES_VISIBLE_CONFIGURED_COUNT, 0);
+                mCachedVisibleMissingCount = resultData.getInt(
+                        HideSelfTestService.RES_VISIBLE_MISSING_COUNT, 0);
+                updateHideVisibleServicesDescText();
             }
         };
         ModuleConfig.requestHideStats(this, rr);
     }
 
+    private static final class VisibleServiceOption {
+        final String componentName;
+        final String packageName;
+        final String label;
+        final boolean isSystemApp;
+        final int feedbackType;
+        final int score;
+
+        VisibleServiceOption(String componentName, String packageName, String label,
+                boolean isSystemApp, int feedbackType, int score) {
+            this.componentName = componentName;
+            this.packageName = packageName;
+            this.label = label;
+            this.isSystemApp = isSystemApp;
+            this.feedbackType = feedbackType;
+            this.score = score;
+        }
+    }
+
+    private List<VisibleServiceOption> loadInstalledVisibleServiceOptions() {
+        List<VisibleServiceOption> out = new ArrayList<>();
+        try {
+            AccessibilityManager am = (AccessibilityManager) getSystemService(Context.ACCESSIBILITY_SERVICE);
+            PackageManager pm = getPackageManager();
+            if (am == null) {
+                return out;
+            }
+            List<AccessibilityServiceInfo> installed = am.getInstalledAccessibilityServiceList();
+            if (installed == null) {
+                return out;
+            }
+            java.util.HashSet<String> seen = new java.util.HashSet<>();
+            for (AccessibilityServiceInfo info : installed) {
+                if (info == null) {
+                    continue;
+                }
+                android.content.pm.ResolveInfo ri = info.getResolveInfo();
+                android.content.pm.ServiceInfo si = ri != null ? ri.serviceInfo : null;
+                if (si == null || si.packageName == null || si.name == null) {
+                    continue;
+                }
+                String comp = ModuleConfig.normalizeServiceComponent(si.packageName + "/" + si.name);
+                if (comp == null || !seen.add(comp)) {
+                    continue;
+                }
+                boolean isSystemApp = si.applicationInfo != null
+                        && ((si.applicationInfo.flags & (android.content.pm.ApplicationInfo.FLAG_SYSTEM
+                                | android.content.pm.ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0);
+                boolean isTool = false;
+                try {
+                    java.lang.reflect.Method m = info.getClass().getMethod("isAccessibilityTool");
+                    isTool = Boolean.TRUE.equals(m.invoke(info));
+                } catch (Throwable ignored) {
+                }
+                int score = ModuleConfig.scoreVisibleServiceCandidate(
+                        si.packageName, si.name, isSystemApp, info.feedbackType, isTool);
+                String label = "";
+                try {
+                    CharSequence cs = ri.loadLabel(pm);
+                    if (cs != null) {
+                        label = cs.toString().trim();
+                    }
+                } catch (Throwable ignored) {
+                }
+                if (label.isEmpty()) {
+                    int dot = si.name.lastIndexOf('.');
+                    label = dot >= 0 && dot + 1 < si.name.length()
+                            ? si.name.substring(dot + 1) : si.name;
+                }
+                out.add(new VisibleServiceOption(
+                        comp, si.packageName, label, isSystemApp, info.feedbackType, score));
+            }
+        } catch (Throwable ignored) {
+        }
+        Collections.sort(out, (a, b) -> {
+            if (b.score != a.score) {
+                return Integer.compare(b.score, a.score);
+            }
+            return a.label.compareToIgnoreCase(b.label);
+        });
+        return out;
+    }
+
+    /** 弹出「选择可见服务」对话框：支持自动选择与手动多选（三级分区 + 第三方服务默认折叠与防误选提示）。 */
+    private void showVisibleServicesDialog() {
+        View dialogView = getLayoutInflater().inflate(R.layout.dialog_visible_services, null);
+        android.widget.RadioGroup rgMode = dialogView.findViewById(R.id.rg_visible_service_mode);
+        android.widget.RadioButton rbAuto = dialogView.findViewById(R.id.rb_visible_mode_auto);
+        android.widget.RadioButton rbManual = dialogView.findViewById(R.id.rb_visible_mode_manual);
+        TextView tvSummary = dialogView.findViewById(R.id.tv_visible_services_selected_summary);
+        LinearLayout container = dialogView.findViewById(R.id.container_visible_services);
+
+        List<VisibleServiceOption> allOptions = loadInstalledVisibleServiceOptions();
+        java.util.Map<String, VisibleServiceOption> byComp = new java.util.HashMap<>();
+        List<VisibleServiceOption> recommended = new ArrayList<>();
+        List<VisibleServiceOption> otherSystem = new ArrayList<>();
+        List<VisibleServiceOption> thirdParty = new ArrayList<>();
+        VisibleServiceOption autoPicked = null;
+        for (VisibleServiceOption opt : allOptions) {
+            byComp.put(opt.componentName, opt);
+            if (opt.score >= 500) {
+                recommended.add(opt);
+            } else if (opt.score >= 0) {
+                otherSystem.add(opt);
+            } else {
+                thirdParty.add(opt);
+            }
+            if (opt.score >= 0 && (autoPicked == null || opt.score > autoPicked.score)) {
+                autoPicked = opt;
+            }
+        }
+        final VisibleServiceOption finalAutoPicked = autoPicked;
+
+        String savedMode = ModuleConfig.normalizeVisibleMode(
+                sp.getString(ModuleConfig.PREF_HIDE_VISIBLE_MODE, ModuleConfig.VISIBLE_MODE_AUTO));
+        final boolean[] isManualMode = { ModuleConfig.VISIBLE_MODE_MANUAL.equals(savedMode) };
+        final java.util.Set<String> selectedServices = new java.util.LinkedHashSet<>(
+                ModuleConfig.parseVisibleServices(
+                        sp.getString(ModuleConfig.PREF_HIDE_VISIBLE_SERVICES, "")));
+        final boolean[] thirdPartyExpanded = { false };
+        final boolean[] thirdPartyWarnedOnce = { false };
+        for (VisibleServiceOption tp : thirdParty) {
+            if (selectedServices.contains(tp.componentName)) {
+                thirdPartyExpanded[0] = true;
+                break;
+            }
+        }
+
+        List<String> missingManualComps = new ArrayList<>();
+        for (String comp : selectedServices) {
+            if (!byComp.containsKey(comp)) {
+                missingManualComps.add(comp);
+            }
+        }
+
+        if (isManualMode[0]) {
+            rbManual.setChecked(true);
+        } else {
+            rbAuto.setChecked(true);
+        }
+
+        final Runnable[] renderHolder = new Runnable[1];
+        Runnable updateSummary = () -> {
+            if (!isManualMode[0]) {
+                tvSummary.setText(finalAutoPicked != null
+                        ? "当前自动选择：" + finalAutoPicked.label + "（点击下方服务可切换为手动多选）"
+                        : "未找到推荐系统服务，可切换手动选择或点击下方服务");
+            } else if (selectedServices.isEmpty()) {
+                tvSummary.setText("已选 0 项（未选服务时，目标应用将按隐藏全部服务处理）");
+            } else {
+                tvSummary.setText("已手动选择 " + selectedServices.size() + " 项服务");
+            }
+        };
+
+        renderHolder[0] = () -> {
+            container.removeAllViews();
+            updateSummary.run();
+
+            // 0. 暂不可用的已选服务（保留给用户取消勾选，不静默抹掉）
+            List<String> currentMissing = new ArrayList<>();
+            for (String comp : selectedServices) {
+                if (!byComp.containsKey(comp)) {
+                    currentMissing.add(comp);
+                }
+            }
+            if (!currentMissing.isEmpty()) {
+                addVisibleServiceSectionHeader(container, "已选但暂不可用（可取消勾选）");
+                for (String comp : currentMissing) {
+                    addVisibleServiceCheckboxRow(container, comp, "应用已卸载或停用", true,
+                            isManualMode[0], false, (btn, checked) -> {
+                                if (!checked) {
+                                    selectedServices.remove(comp);
+                                    renderHolder[0].run();
+                                }
+                            });
+                }
+            }
+
+            // 1. 推荐系统服务
+            if (!recommended.isEmpty()) {
+                addVisibleServiceSectionHeader(container, "推荐系统服务");
+                for (VisibleServiceOption opt : recommended) {
+                    boolean checked = isManualMode[0]
+                            ? selectedServices.contains(opt.componentName)
+                            : (finalAutoPicked != null && finalAutoPicked.componentName.equals(opt.componentName));
+                    String sub = opt.packageName + ((opt.feedbackType & 1) != 0 ? " · 语音读屏" : " · 系统服务");
+                    addVisibleServiceCheckboxRow(container, opt.label, sub, checked,
+                            isManualMode[0], false, (btn, isChecked) -> {
+                                if (!isManualMode[0]) {
+                                    isManualMode[0] = true;
+                                    rbManual.setChecked(true);
+                                    selectedServices.clear();
+                                    if (isChecked) {
+                                        selectedServices.add(opt.componentName);
+                                    }
+                                    renderHolder[0].run();
+                                    return;
+                                }
+                                if (isChecked) {
+                                    selectedServices.add(opt.componentName);
+                                } else {
+                                    selectedServices.remove(opt.componentName);
+                                }
+                                updateSummary.run();
+                            });
+                }
+            }
+
+            // 2. 其他系统服务
+            if (!otherSystem.isEmpty()) {
+                addVisibleServiceSectionHeader(container, "其他系统服务");
+                for (VisibleServiceOption opt : otherSystem) {
+                    boolean checked = isManualMode[0]
+                            ? selectedServices.contains(opt.componentName)
+                            : (finalAutoPicked != null && finalAutoPicked.componentName.equals(opt.componentName));
+                    addVisibleServiceCheckboxRow(container, opt.label, opt.packageName, checked,
+                            isManualMode[0], false, (btn, isChecked) -> {
+                                if (!isManualMode[0]) {
+                                    isManualMode[0] = true;
+                                    rbManual.setChecked(true);
+                                    selectedServices.clear();
+                                    if (isChecked) {
+                                        selectedServices.add(opt.componentName);
+                                    }
+                                    renderHolder[0].run();
+                                    return;
+                                }
+                                if (isChecked) {
+                                    selectedServices.add(opt.componentName);
+                                } else {
+                                    selectedServices.remove(opt.componentName);
+                                }
+                                updateSummary.run();
+                            });
+                }
+            }
+
+            // 3. 第三方服务（默认折叠 + 首次勾选弹防误选提醒）
+            if (!thirdParty.isEmpty()) {
+                TextView foldHeader = new TextView(this);
+                foldHeader.setText((thirdPartyExpanded[0] ? "▼ 第三方服务（谨慎勾选，共 " : "▶ 第三方服务（默认折叠，共 ")
+                        + thirdParty.size() + " 项）");
+                foldHeader.setTextSize(13f);
+                foldHeader.setTextColor(getResources().getColor(R.color.text_secondary));
+                foldHeader.setPadding(dp(8), dp(12), dp(8), dp(6));
+                foldHeader.setOnClickListener(v -> {
+                    thirdPartyExpanded[0] = !thirdPartyExpanded[0];
+                    renderHolder[0].run();
+                });
+                container.addView(foldHeader);
+
+                if (thirdPartyExpanded[0]) {
+                    for (VisibleServiceOption opt : thirdParty) {
+                        boolean checked = isManualMode[0] && selectedServices.contains(opt.componentName);
+                        addVisibleServiceCheckboxRow(container, opt.label,
+                                opt.packageName + " · 第三方服务", checked,
+                                isManualMode[0], true, (btn, isChecked) -> {
+                                    if (!isChecked) {
+                                        selectedServices.remove(opt.componentName);
+                                        updateSummary.run();
+                                        return;
+                                    }
+                                    Runnable applyCheck = () -> {
+                                        if (!isManualMode[0]) {
+                                            isManualMode[0] = true;
+                                            rbManual.setChecked(true);
+                                            selectedServices.clear();
+                                        }
+                                        selectedServices.add(opt.componentName);
+                                        renderHolder[0].run();
+                                    };
+                                    if (!thirdPartyWarnedOnce[0]) {
+                                        btn.setChecked(false);
+                                        new MaterialAlertDialogBuilder(SettingsActivity.this)
+                                                .setTitle("确认显示第三方服务")
+                                                .setMessage("勾选后，目标应用将能够检测到「" + opt.label
+                                                        + "」，可能会重新限制页面读取。希望隐藏的服务请勿勾选。")
+                                                .setPositiveButton("仍要显示", (d2, w2) -> {
+                                                    thirdPartyWarnedOnce[0] = true;
+                                                    applyCheck.run();
+                                                })
+                                                .setNegativeButton("取消", null)
+                                                .show();
+                                    } else {
+                                        applyCheck.run();
+                                    }
+                                });
+                    }
+                }
+            }
+
+            if (recommended.isEmpty() && otherSystem.isEmpty() && thirdParty.isEmpty() && currentMissing.isEmpty()) {
+                TextView empty = new TextView(this);
+                empty.setText("未在当前设备上发现已安装的无障碍服务。");
+                empty.setTextColor(getResources().getColor(R.color.text_secondary));
+                empty.setTextSize(13f);
+                empty.setPadding(dp(10), dp(16), dp(10), dp(16));
+                container.addView(empty);
+            }
+        };
+
+        rgMode.setOnCheckedChangeListener((group, checkedId) -> {
+            boolean manual = checkedId == R.id.rb_visible_mode_manual;
+            if (isManualMode[0] != manual) {
+                isManualMode[0] = manual;
+                // 首次从自动切到手动且尚无手动记录时，预填当前自动选中的服务方便用户微调
+                if (manual && selectedServices.isEmpty() && finalAutoPicked != null) {
+                    selectedServices.add(finalAutoPicked.componentName);
+                }
+                renderHolder[0].run();
+            }
+        });
+
+        renderHolder[0].run();
+
+        new MaterialAlertDialogBuilder(this)
+                .setTitle("选择可见服务")
+                .setView(dialogView)
+                .setPositiveButton("保存", (d, which) -> {
+                    String newMode = isManualMode[0]
+                            ? ModuleConfig.VISIBLE_MODE_MANUAL
+                            : ModuleConfig.VISIBLE_MODE_AUTO;
+                    String formattedServices = ModuleConfig.formatVisibleServices(selectedServices);
+                    sp.edit()
+                            .putString(ModuleConfig.PREF_HIDE_VISIBLE_MODE, newMode)
+                            .putString(ModuleConfig.PREF_HIDE_VISIBLE_SERVICES, formattedServices)
+                            .apply();
+                    mHideStatsLoaded = false;
+                    syncCurrentHideConfigToModule();
+                    refreshHideA11yUi();
+                    Toast.makeText(SettingsActivity.this,
+                            isManualMode[0]
+                                    ? (selectedServices.isEmpty()
+                                            ? "已保存手动模式（当前未选服务，将降级为隐藏全部服务）"
+                                            : "已保存 " + selectedServices.size() + " 项可见服务")
+                                    : "已切换为自动选择推荐服务",
+                            Toast.LENGTH_SHORT).show();
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void addVisibleServiceSectionHeader(LinearLayout container, String title) {
+        TextView tv = new TextView(this);
+        tv.setText(title);
+        tv.setTextSize(12f);
+        tv.setTextColor(getResources().getColor(R.color.text_secondary));
+        tv.setPadding(dp(8), dp(10), dp(8), dp(4));
+        container.addView(tv);
+    }
+
+    private void addVisibleServiceCheckboxRow(LinearLayout container, String title, String subtitle,
+            boolean checked, boolean manualMode, boolean isThirdParty,
+            android.widget.CompoundButton.OnCheckedChangeListener listener) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(4), dp(6), dp(8), dp(6));
+
+        android.widget.CheckBox cb = new android.widget.CheckBox(this);
+        cb.setChecked(checked);
+        if (!manualMode && !isThirdParty) {
+            cb.setAlpha(0.75f);
+        }
+        cb.setOnCheckedChangeListener(listener);
+
+        LinearLayout textBox = new LinearLayout(this);
+        textBox.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        lp.setMarginStart(dp(6));
+        textBox.setLayoutParams(lp);
+
+        TextView tvTitle = new TextView(this);
+        tvTitle.setText(title);
+        tvTitle.setTextSize(14f);
+        tvTitle.setTextColor(getResources().getColor(R.color.text_primary));
+
+        TextView tvSub = new TextView(this);
+        tvSub.setText(subtitle);
+        tvSub.setTextSize(11.5f);
+        tvSub.setTextColor(getResources().getColor(R.color.text_secondary));
+
+        textBox.addView(tvTitle);
+        textBox.addView(tvSub);
+        row.addView(cb);
+        row.addView(textBox);
+        row.setOnClickListener(v -> cb.toggle());
+        container.addView(row);
+    }
+
+    private int dp(int value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
     /**
-     * 拉起阅后即焚的 {@code :hide_probe} 隔离冷进程，端到端验证全部 4 项防无障碍检测 API
-     * 及 {@code system_server} 钩子命中证明（不污染主进程与用户黑名单）。
+     * 拉起两个物理隔离的阅后即焚冷进程（{@code :hide_probe} 与 {@code :hide_probe_visible}），
+     * 串行端到端验证「隐藏全部服务」与「仅显示指定服务」两套模式及 {@code system_server} 钩子命中证明。
      */
     private void runHideAccessibilitySelfTest() {
         if (!ModuleConfig.isModuleLoaded(this)) {
@@ -1486,12 +2033,14 @@ public class SettingsActivity extends AppCompatActivity {
         // 读取主进程看到的真实系统状态作为对照基线（主进程 PID 不在自检范围内）
         int realEnabledCount = 0;
         boolean realAmEnabled = false;
+        boolean realTouchExploration = false;
         int realSecureInt = -1;
         int realSecureServiceCount = -1;
         try {
             AccessibilityManager am = (AccessibilityManager) getSystemService(Context.ACCESSIBILITY_SERVICE);
             if (am != null) {
                 realAmEnabled = am.isEnabled();
+                realTouchExploration = am.isTouchExplorationEnabled();
                 List<AccessibilityServiceInfo> en = am.getEnabledAccessibilityServiceList(
                         AccessibilityServiceInfo.FEEDBACK_ALL_MASK);
                 realEnabledCount = en == null ? 0 : en.size();
@@ -1517,14 +2066,15 @@ public class SettingsActivity extends AppCompatActivity {
         } catch (Throwable ignored) {
         }
         final boolean baselineEnabled = realAmEnabled;
+        final boolean baselineTouchExploration = realTouchExploration;
         final int baselineEnabledCount = realEnabledCount;
         final int baselineSecureInt = realSecureInt;
         final int baselineSecureServiceCount = realSecureServiceCount;
         final long selfTestStartElapsedMs = android.os.SystemClock.elapsedRealtime();
 
         final AlertDialog loadingDialog = new MaterialAlertDialogBuilder(this)
-                .setTitle("防无障碍检测自检")
-                .setMessage("正在模拟目标应用检测防隐藏效果...")
+                .setTitle("一键自检")
+                .setMessage("正在依次验证「隐藏全部服务」与「仅显示指定服务」...")
                 .setCancelable(false)
                 .show();
 
@@ -1539,10 +2089,10 @@ public class SettingsActivity extends AppCompatActivity {
                 loadingDialog.dismiss();
             }
             long waitedMs = Math.max(0L, android.os.SystemClock.elapsedRealtime() - selfTestStartElapsedMs);
-            String msg = "未在 4 秒内收到自检结果，请确认 LSPosed 模块已激活且未限制本应用后台运行。";
+            String msg = "未在 6 秒内收到完整自检结果，请确认 LSPosed 模块已激活且未限制本应用后台运行。";
             StringBuilder diag = new StringBuilder();
             diag.append("防检测自检超时\n").append(msg).append("\n\n--- 底层诊断信息 ---\n");
-            diag.append("stage=timeout_4000ms (waitedMs=").append(waitedMs).append(")\n");
+            diag.append("stage=timeout_6000ms (waitedMs=").append(waitedMs).append(")\n");
             appendHideSelfTestEnvDiag(diag, baselineEnabled, baselineEnabledCount,
                     baselineSecureInt, baselineSecureServiceCount);
             final String timeoutDiag = diag.toString();
@@ -1555,28 +2105,77 @@ public class SettingsActivity extends AppCompatActivity {
                     .setNegativeButton("重新自检", (d, w) -> runHideAccessibilitySelfTest())
                     .show();
         };
-        mainHandler.postDelayed(timeoutTask, 4000L);
+        mainHandler.postDelayed(timeoutTask, 6000L);
 
-        android.os.ResultReceiver receiver = new android.os.ResultReceiver(mainHandler) {
+        android.os.ResultReceiver hideReceiver = new android.os.ResultReceiver(mainHandler) {
             @Override
-            protected void onReceiveResult(int resultCode, Bundle resultData) {
+            protected void onReceiveResult(int resultCode, Bundle hideData) {
                 if (completed[0]) {
                     return;
                 }
-                completed[0] = true;
-                mainHandler.removeCallbacks(timeoutTask);
-                if (loadingDialog.isShowing()) {
-                    loadingDialog.dismiss();
+                if (hideData == null || !hideData.getBoolean(HideSelfTestService.RES_ARMED, false)) {
+                    completed[0] = true;
+                    mainHandler.removeCallbacks(timeoutTask);
+                    if (loadingDialog.isShowing()) {
+                        loadingDialog.dismiss();
+                    }
+                    long totalMs = Math.max(0L,
+                            android.os.SystemClock.elapsedRealtime() - selfTestStartElapsedMs);
+                    showHideSelfTestReportDialog(hideData, null, baselineEnabled,
+                            baselineTouchExploration, baselineEnabledCount,
+                            baselineSecureInt, baselineSecureServiceCount, totalMs);
+                    return;
                 }
-                long totalMs = Math.max(0L, android.os.SystemClock.elapsedRealtime() - selfTestStartElapsedMs);
-                showHideSelfTestReportDialog(resultData, baselineEnabled, baselineEnabledCount,
-                        baselineSecureInt, baselineSecureServiceCount, totalMs);
+
+                // 第 1 轮完成，立刻启动物理隔离的第 2 轮冷进程验证“仅显示指定服务”
+                android.os.ResultReceiver visibleReceiver = new android.os.ResultReceiver(mainHandler) {
+                    @Override
+                    protected void onReceiveResult(int rCode2, Bundle visibleData) {
+                        if (completed[0]) {
+                            return;
+                        }
+                        completed[0] = true;
+                        mainHandler.removeCallbacks(timeoutTask);
+                        if (loadingDialog.isShowing()) {
+                            loadingDialog.dismiss();
+                        }
+                        long totalMs = Math.max(0L,
+                                android.os.SystemClock.elapsedRealtime() - selfTestStartElapsedMs);
+                        showHideSelfTestReportDialog(hideData, visibleData, baselineEnabled,
+                                baselineTouchExploration, baselineEnabledCount,
+                                baselineSecureInt, baselineSecureServiceCount, totalMs);
+                    }
+                };
+                try {
+                    Intent visibleIntent = new Intent(SettingsActivity.this,
+                            HideSelfTestService.VisibleProbeService.class);
+                    visibleIntent.putExtra(HideSelfTestService.EXTRA_MODE,
+                            HideSelfTestService.MODE_VISIBLE);
+                    visibleIntent.putExtra(HideSelfTestService.EXTRA_RECEIVER, visibleReceiver);
+                    startService(visibleIntent);
+                } catch (Throwable t) {
+                    completed[0] = true;
+                    mainHandler.removeCallbacks(timeoutTask);
+                    if (loadingDialog.isShowing()) {
+                        loadingDialog.dismiss();
+                    }
+                    long totalMs = Math.max(0L,
+                            android.os.SystemClock.elapsedRealtime() - selfTestStartElapsedMs);
+                    Bundle errVisible = new Bundle();
+                    errVisible.putBoolean(HideSelfTestService.RES_ARMED, false);
+                    errVisible.putString(HideSelfTestService.RES_ERROR,
+                            "启动指定服务自检进程失败: " + t.getClass().getSimpleName());
+                    showHideSelfTestReportDialog(hideData, errVisible, baselineEnabled,
+                            baselineTouchExploration, baselineEnabledCount,
+                            baselineSecureInt, baselineSecureServiceCount, totalMs);
+                }
             }
         };
 
         try {
             Intent intent = new Intent(this, HideSelfTestService.class);
-            intent.putExtra(HideSelfTestService.EXTRA_RECEIVER, receiver);
+            intent.putExtra(HideSelfTestService.EXTRA_MODE, HideSelfTestService.MODE_HIDE);
+            intent.putExtra(HideSelfTestService.EXTRA_RECEIVER, hideReceiver);
             startService(intent);
         } catch (Throwable t) {
             completed[0] = true;
@@ -1604,26 +2203,27 @@ public class SettingsActivity extends AppCompatActivity {
         }
     }
 
-    private void showHideSelfTestReportDialog(Bundle data, boolean baselineEnabled,
+    private void showHideSelfTestReportDialog(Bundle hideData, Bundle visibleData,
+            boolean baselineEnabled, boolean baselineTouchExploration,
             int baselineEnabledCount, int baselineSecureInt, int baselineSecureServiceCount,
             long totalMs) {
-        if (data == null || !data.getBoolean(HideSelfTestService.RES_ARMED, false)) {
-            String err = data == null ? "未返回有效数据"
-                    : data.getString(HideSelfTestService.RES_ERROR, "模块未响应自检指令");
+        if (hideData == null || !hideData.getBoolean(HideSelfTestService.RES_ARMED, false)) {
+            String err = hideData == null ? "未返回有效数据"
+                    : hideData.getString(HideSelfTestService.RES_ERROR, "模块未响应自检指令");
             StringBuilder diag = new StringBuilder();
             diag.append("防检测自检失败\n").append(err).append("\n\n--- 底层诊断信息 ---\n");
             diag.append("stage=arm_failed (totalMs=").append(totalMs).append(")\n");
-            if (data != null) {
-                diag.append("probePid=").append(data.getInt(HideSelfTestService.RES_PROBE_PID, -1))
-                        .append(", procAgeMs=").append(data.getLong(HideSelfTestService.RES_PROC_AGE_MS, -1L))
-                        .append(", armMs=").append(data.getLong(HideSelfTestService.RES_ARM_MS, -1L))
+            if (hideData != null) {
+                diag.append("probePid=").append(hideData.getInt(HideSelfTestService.RES_PROBE_PID, -1))
+                        .append(", procAgeMs=").append(hideData.getLong(HideSelfTestService.RES_PROC_AGE_MS, -1L))
+                        .append(", armMs=").append(hideData.getLong(HideSelfTestService.RES_ARM_MS, -1L))
                         .append('\n');
-                String serverFp = data.getString(HideSelfTestService.RES_SERVER_FP, "");
+                String serverFp = hideData.getString(HideSelfTestService.RES_SERVER_FP, "");
                 if (!serverFp.isEmpty()) {
-                    diag.append("server: ver=").append(data.getString(HideSelfTestService.RES_SERVER_VER, ""))
+                    diag.append("server: ver=").append(hideData.getString(HideSelfTestService.RES_SERVER_VER, ""))
                             .append(", fp=").append(serverFp)
-                            .append(", hotReload=").append(data.getInt(HideSelfTestService.RES_HOT_RELOAD_COUNT, -1))
-                            .append(", fw=").append(data.getString(HideSelfTestService.RES_FRAMEWORK, ""))
+                            .append(", hotReload=").append(hideData.getInt(HideSelfTestService.RES_HOT_RELOAD_COUNT, -1))
+                            .append(", fw=").append(hideData.getString(HideSelfTestService.RES_FRAMEWORK, ""))
                             .append('\n');
                 }
             }
@@ -1641,35 +2241,13 @@ public class SettingsActivity extends AppCompatActivity {
             return;
         }
 
-        boolean amEnabled = data.getBoolean(HideSelfTestService.RES_AM_ENABLED, true);
-        int enabledCount = data.getInt(HideSelfTestService.RES_ENABLED_LIST_COUNT, -1);
-        int secureInt = data.getInt(HideSelfTestService.RES_SECURE_ENABLED_INT, -1);
-        String secureStr = data.getString(HideSelfTestService.RES_SECURE_SERVICES_STR, "");
-        String hooks = data.getString(HideSelfTestService.RES_HOOKS, "未挂载");
-        String mountIssues = data.getString(HideSelfTestService.RES_MOUNT_ISSUES, "");
-        String lastError = data.getString(HideSelfTestService.RES_LAST_ERROR, "");
-        String selfTestState = data.getString(HideSelfTestService.RES_SELF_TEST_STATE, "");
-        String selfTestTrace = data.getString(HideSelfTestService.RES_SELF_TEST_TRACE, "");
-        boolean pmBound = data.getBoolean(HideSelfTestService.RES_PM_BOUND, false);
-        String moduleEnabledCached = data.getString(HideSelfTestService.RES_MODULE_ENABLED_CACHED, "");
-        String serverFp = data.getString(HideSelfTestService.RES_SERVER_FP, "");
-        String serverVer = data.getString(HideSelfTestService.RES_SERVER_VER, "");
-        int hotReloadCount = data.getInt(HideSelfTestService.RES_HOT_RELOAD_COUNT, -1);
-        String framework = data.getString(HideSelfTestService.RES_FRAMEWORK, "");
-        String pointHitsRaw = data.getString(HideSelfTestService.RES_SELF_TEST_HITS, "");
-        boolean hideEnabled = data.getBoolean(HideSelfTestService.RES_HIDE_ENABLED, false);
-        int blockedCount = data.getInt(HideSelfTestService.RES_BLOCKED_COUNT, 0);
-        int spoofCount = data.getInt(HideSelfTestService.RES_SPOOF_COUNT, 0);
-        String spoofTarget = data.getString(HideSelfTestService.RES_SPOOF_TARGET, "");
-        long queries = data.getLong(HideSelfTestService.RES_QUERIES, 0L);
-        long hits = data.getLong(HideSelfTestService.RES_HITS, 0L);
-        String lastHit = data.getString(HideSelfTestService.RES_LAST_HIT, "");
-        int probePid = data.getInt(HideSelfTestService.RES_PROBE_PID, -1);
-        long procAgeMs = data.getLong(HideSelfTestService.RES_PROC_AGE_MS, -1L);
-        long armMs = data.getLong(HideSelfTestService.RES_ARM_MS, -1L);
-        boolean stopOk = data.getBoolean(HideSelfTestService.RES_STOP_OK, true);
-        long stopMs = data.getLong(HideSelfTestService.RES_STOP_MS, -1L);
-        String probeError = data.getString(HideSelfTestService.RES_ERROR, "");
+        // ── 1. 隐藏全部服务（4 项实测 + 命中证明） ────────────────────────────
+        boolean amEnabled = hideData.getBoolean(HideSelfTestService.RES_AM_ENABLED, true);
+        int enabledCount = hideData.getInt(HideSelfTestService.RES_ENABLED_LIST_COUNT, -1);
+        int secureInt = hideData.getInt(HideSelfTestService.RES_SECURE_ENABLED_INT, -1);
+        String secureStr = hideData.getString(HideSelfTestService.RES_SECURE_SERVICES_STR, "");
+        String pointHitsRaw = hideData.getString(HideSelfTestService.RES_SELF_TEST_HITS, "");
+        boolean stopOk = hideData.getBoolean(HideSelfTestService.RES_STOP_OK, true);
 
         long hitAddClient = parseSelfTestPointHit(pointHitsRaw, "addClient");
         long hitEnabledList = parseSelfTestPointHit(pointHitsRaw, "getEnabledList");
@@ -1680,60 +2258,154 @@ public class SettingsActivity extends AppCompatActivity {
         boolean okEnabledList = enabledCount == 0 && hitEnabledList > 0;
         boolean okSecureFlag = secureInt == 0 && hitSecureFlag > 0;
         boolean okSecureList = (secureStr == null || secureStr.isEmpty()) && hitSecureList > 0;
-        boolean allPass = stopOk && okAddClient && okEnabledList && okSecureFlag && okSecureList;
+        int hidePassCount = (okAddClient ? 1 : 0) + (okEnabledList ? 1 : 0)
+                + (okSecureFlag ? 1 : 0) + (okSecureList ? 1 : 0);
+        boolean hidePass = stopOk && hidePassCount == 4;
 
-        // 面向用户的清晰中文结论（隐藏内部方法名与底层计数，避免阅读混乱）
+        // ── 2. 仅显示指定服务（4 项实测 + 反馈筛选 + 未误开触摸探索） ─────────────
+        Bundle metaSrc = (visibleData != null && visibleData.getBoolean(HideSelfTestService.RES_ARMED, false))
+                ? visibleData : hideData;
+        String expectedServices = ModuleConfig.formatVisibleServices(
+                ModuleConfig.parseVisibleServices(
+                        metaSrc.getString(HideSelfTestService.RES_VISIBLE_EFFECTIVE_SERVICES, "")));
+        String expectedLabels = metaSrc.getString(HideSelfTestService.RES_VISIBLE_EFFECTIVE_LABELS, "");
+        String visibleMode = metaSrc.getString(HideSelfTestService.RES_VISIBLE_MODE, ModuleConfig.VISIBLE_MODE_AUTO);
+        int expectedFeedbackMask = metaSrc.getInt(HideSelfTestService.RES_VISIBLE_FEEDBACK_MASK, 0);
+        boolean expectVisibleNonEmpty = !expectedServices.isEmpty();
+
+        boolean visArmed = visibleData != null && visibleData.getBoolean(HideSelfTestService.RES_ARMED, false);
+        boolean visStopOk = visibleData != null && visibleData.getBoolean(HideSelfTestService.RES_STOP_OK, true);
+        boolean visAmEnabled = visibleData != null && visibleData.getBoolean(HideSelfTestService.RES_AM_ENABLED, false);
+        boolean visTouchExploration = visibleData != null
+                && visibleData.getBoolean(HideSelfTestService.RES_AM_TOUCH_EXPLORATION, false);
+        String visEnabledComps = visibleData == null ? ""
+                : ModuleConfig.formatVisibleServices(ModuleConfig.parseVisibleServices(
+                        visibleData.getString(HideSelfTestService.RES_ENABLED_LIST_COMPONENTS, "")));
+        int visSpokenCount = visibleData == null ? -1
+                : visibleData.getInt(HideSelfTestService.RES_SPOKEN_LIST_COUNT, -1);
+        int visZeroCount = visibleData == null ? -1
+                : visibleData.getInt(HideSelfTestService.RES_ZERO_FEEDBACK_LIST_COUNT, -1);
+        int visSecureInt = visibleData == null ? -1
+                : visibleData.getInt(HideSelfTestService.RES_SECURE_ENABLED_INT, -1);
+        String visSecureStr = visibleData == null ? ""
+                : ModuleConfig.formatVisibleServices(ModuleConfig.parseVisibleServices(
+                        visibleData.getString(HideSelfTestService.RES_SECURE_SERVICES_STR, "")));
+        String visPointHits = visibleData == null ? ""
+                : visibleData.getString(HideSelfTestService.RES_SELF_TEST_HITS, "");
+
+        long visHitAddClient = parseSelfTestPointHit(visPointHits, "addClient");
+        long visHitEnabledList = parseSelfTestPointHit(visPointHits, "getEnabledList");
+        long visHitSecureFlag = parseSelfTestPointHit(visPointHits, "GET_secure(accessibility_enabled)");
+        long visHitSecureList = parseSelfTestPointHit(visPointHits, "GET_secure(enabled_accessibility_services)");
+
+        boolean okVisAmEnabled = visArmed && (visAmEnabled == expectVisibleNonEmpty) && visHitAddClient > 0;
+        boolean okVisNoSpuriousTouch = visArmed && (baselineTouchExploration || !visTouchExploration);
+        boolean okVisEnabledList = visArmed && expectedServices.equals(visEnabledComps) && visHitEnabledList > 0;
+        boolean okVisSecureFlag = visArmed
+                && (visSecureInt == (expectVisibleNonEmpty ? 1 : 0)) && visHitSecureFlag > 0;
+        boolean okVisSecureList = visArmed && expectedServices.equals(visSecureStr) && visHitSecureList > 0;
+        boolean expectSpokenNonEmpty = expectVisibleNonEmpty
+                && (expectedFeedbackMask == -1 || (expectedFeedbackMask & 1) != 0);
+        boolean okVisFeedbackFilter = visArmed && visZeroCount == 0
+                && (expectSpokenNonEmpty ? visSpokenCount > 0 : visSpokenCount == 0);
+        int visPassCount = (okVisAmEnabled ? 1 : 0) + (okVisEnabledList ? 1 : 0)
+                + (okVisSecureFlag ? 1 : 0) + (okVisSecureList ? 1 : 0);
+        boolean visPass = visArmed && visStopOk && visPassCount == 4
+                && okVisNoSpuriousTouch && okVisFeedbackFilter;
+
+        boolean allPass = hidePass && visPass;
+
+        String hooks = metaSrc.getString(HideSelfTestService.RES_HOOKS, "未挂载");
+        String mountIssues = metaSrc.getString(HideSelfTestService.RES_MOUNT_ISSUES, "");
+        String lastError = metaSrc.getString(HideSelfTestService.RES_LAST_ERROR, "");
+        String selfTestState = hideData.getString(HideSelfTestService.RES_SELF_TEST_STATE, "");
+        String selfTestTrace = hideData.getString(HideSelfTestService.RES_SELF_TEST_TRACE, "");
+        boolean pmBound = metaSrc.getBoolean(HideSelfTestService.RES_PM_BOUND, false);
+        String moduleEnabledCached = metaSrc.getString(HideSelfTestService.RES_MODULE_ENABLED_CACHED, "");
+        String serverFp = metaSrc.getString(HideSelfTestService.RES_SERVER_FP, "");
+        String serverVer = metaSrc.getString(HideSelfTestService.RES_SERVER_VER, "");
+        int hotReloadCount = metaSrc.getInt(HideSelfTestService.RES_HOT_RELOAD_COUNT, -1);
+        String framework = metaSrc.getString(HideSelfTestService.RES_FRAMEWORK, "");
+        boolean hideEnabled = metaSrc.getBoolean(HideSelfTestService.RES_HIDE_ENABLED, false);
+        int blockedCount = metaSrc.getInt(HideSelfTestService.RES_BLOCKED_COUNT, 0);
+        int spoofCount = metaSrc.getInt(HideSelfTestService.RES_SPOOF_COUNT, 0);
+        long queries = metaSrc.getLong(HideSelfTestService.RES_QUERIES, 0L);
+        long hits = metaSrc.getLong(HideSelfTestService.RES_HITS, 0L);
+        String lastHit = metaSrc.getString(HideSelfTestService.RES_LAST_HIT, "");
+        int probePid = hideData.getInt(HideSelfTestService.RES_PROBE_PID, -1);
+        long procAgeMs = hideData.getLong(HideSelfTestService.RES_PROC_AGE_MS, -1L);
+        long armMs = hideData.getLong(HideSelfTestService.RES_ARM_MS, -1L);
+        long stopMs = hideData.getLong(HideSelfTestService.RES_STOP_MS, -1L);
+        String probeError = hideData.getString(HideSelfTestService.RES_ERROR, "");
+
+        // 面向用户的清晰中文结论
         StringBuilder userReport = new StringBuilder();
         if (allPass) {
-            userReport.append("✅ 防无障碍检测工作正常！");
-        } else if (!stopOk) {
-            userReport.append("⚠️ 结束自检回执超时，服务端命中统计未收回，建议点击「复制诊断」排查");
+            userReport.append("✅ 防无障碍检测两项模式均工作正常！");
+        } else if (!stopOk || !visStopOk) {
+            userReport.append("⚠️ 结束自检回执超时，建议点击「复制诊断」排查");
         } else {
             userReport.append("⚠️ 部分检测项未通过，建议点击「复制诊断」排查");
         }
-        userReport.append("\n\n");
-        userReport.append("模拟目标应用检测结果：\n");
+
+        userReport.append("\n\n【隐藏全部服务】").append(hidePass ? "4/4 通过" : hidePassCount + "/4 异常").append('\n');
         userReport.append(okAddClient
-                ? "✅ 无障碍总状态：未开启\n"
-                : "❌ 无障碍总状态：" + (amEnabled ? "仍显示已开启" : "未触发底层拦截") + "\n");
+                ? "✅ 无障碍状态：已关闭\n"
+                : "❌ 无障碍状态：" + (amEnabled ? "仍显示已开启" : "未触发底层拦截") + "\n");
         userReport.append(okEnabledList
-                ? "✅ 已开启无障碍列表：0 个\n"
-                : "❌ 已开启无障碍列表：" + (enabledCount > 0 ? "仍可见 " + enabledCount + " 个" : "未触发底层拦截") + "\n");
+                ? "✅ 已开启服务：0 项\n"
+                : "❌ 已开启服务：" + (enabledCount > 0 ? "仍可见 " + enabledCount + " 项" : "未触发底层拦截") + "\n");
         userReport.append(okSecureFlag
-                ? "✅ 系统无障碍开关：已关闭\n"
-                : "❌ 系统无障碍开关：" + (secureInt != 0 ? "未隐藏（值为 " + secureInt + "）" : "未触发底层拦截") + "\n");
+                ? "✅ 系统开关：已关闭\n"
+                : "❌ 系统开关：" + (secureInt != 0 ? "未隐藏（值为 " + secureInt + "）" : "未触发底层拦截") + "\n");
         userReport.append(okSecureList
-                ? "✅ 系统启用服务记录：空\n"
-                : "❌ 系统启用服务记录：" + (secureStr != null && !secureStr.isEmpty() ? "未隐藏" : "未触发底层拦截") + "\n");
+                ? "✅ 系统服务列表：空\n"
+                : "❌ 系统服务列表：" + (secureStr != null && !secureStr.isEmpty() ? "未隐藏" : "未触发底层拦截") + "\n");
+
+        userReport.append("\n【仅显示指定服务】");
+        if (!expectVisibleNonEmpty) {
+            userReport.append(visPass ? "已降级隐藏 · 4/4 通过" : "异常（当前无可用服务）").append('\n');
+        } else {
+            userReport.append(visPass ? "4/4 通过" : visPassCount + "/4 异常").append('\n');
+        }
+        String displayLabel = expectedLabels.isEmpty() ? "无可用服务（已降级隐藏）" : expectedLabels;
+        userReport.append(okVisAmEnabled
+                ? "✅ 无障碍状态：" + (expectVisibleNonEmpty ? "已开启" : "已降级关闭") + "\n"
+                : "❌ 无障碍状态：与配置不符（实测 " + (visAmEnabled ? "已开启" : "已关闭") + "）\n");
+        userReport.append(okVisEnabledList
+                ? "✅ 已开启服务：" + displayLabel + "\n"
+                : "❌ 已开启服务：与所选不一致\n");
+        userReport.append(okVisSecureFlag
+                ? "✅ 系统开关：" + (expectVisibleNonEmpty ? "已开启" : "已降级关闭") + "\n"
+                : "❌ 系统开关：与配置不符（实测 " + visSecureInt + "）\n");
+        userReport.append(okVisSecureList
+                ? "✅ 系统服务列表：与所选一致\n"
+                : "❌ 系统服务列表：与所选不一致\n");
+        userReport.append(okVisFeedbackFilter
+                ? "✅ 反馈类型筛选：正常\n"
+                : "❌ 反馈类型筛选：异常（spoken=" + visSpokenCount + ", zero=" + visZeroCount + "）\n");
+        if (!okVisNoSpuriousTouch) {
+            userReport.append("❌ 触摸浏览状态：误开启（请升级重启后重试）\n");
+        }
 
         userReport.append("\n");
         if (baselineEnabledCount > 0 || baselineEnabled) {
-            userReport.append("系统对照：本机实际已开启 ")
-                    .append(baselineEnabledCount)
-                    .append(" 个无障碍服务")
-                    .append(allPass ? "，自检已全部隐藏。\n" : "。\n");
+            userReport.append("系统对照：本机实际开启 ").append(baselineEnabledCount).append(" 项服务。\n");
         } else {
-            userReport.append("系统对照：当前本机未开启无障碍服务")
-                    .append(allPass ? "，底层拦截均已确认触发。\n" : "。\n");
+            userReport.append("系统对照：本机当前未开启无障碍服务。\n");
         }
-
         if (!hideEnabled) {
-            userReport.append("当前保护：防检测总开关未开启（本次仅验证底层能力）");
-        } else if (blockedCount == 0) {
-            userReport.append("当前保护：已开启，但尚未选择目标应用");
-        } else if (hits > 0) {
-            userReport.append("当前保护：已开启 · 保护 ")
-                    .append(blockedCount)
-                    .append(" 个应用（本次开机已真实拦截目标应用检测 ")
-                    .append(hits)
-                    .append(" 次）");
+            userReport.append("当前保护：防检测总开关未开启（本次仅验证底层能力）。\n");
+        } else if (blockedCount == 0 && spoofCount == 0) {
+            userReport.append("当前保护：已开启，尚未选择目标应用。\n");
         } else {
-            userReport.append("当前保护：已开启 · 保护 ")
-                    .append(blockedCount)
-                    .append(" 个应用（暂未收到目标应用检测请求）");
+            userReport.append("当前保护：隐藏全部 ").append(blockedCount)
+                    .append(" 个应用 / 仅显示指定 ").append(spoofCount)
+                    .append(" 个应用（本次开机累计拦截 ").append(hits).append(" 次）。\n");
         }
+        userReport.append("自检通过表示模块返回结果符合配置，具体应用兼容性请以实际使用为准。");
 
-        // 完整技术诊断文本仅放进「复制诊断」，方便排障反馈
+        // 完整技术诊断文本仅放进「复制诊断」与日志持久化
         StringBuilder diagReport = new StringBuilder(userReport);
         diagReport.append("\n\n--- 底层诊断信息 ---\n");
         appendHideSelfTestEnvDiag(diagReport, baselineEnabled, baselineEnabledCount,
@@ -1745,18 +2417,32 @@ public class SettingsActivity extends AppCompatActivity {
                 .append(", hotReload=").append(hotReloadCount)
                 .append(", fw=").append(framework.isEmpty() ? "<legacy>" : framework)
                 .append('\n');
-        diagReport.append("timing: totalMs=").append(totalMs)
+        diagReport.append("hideRound: totalMs=").append(totalMs)
                 .append(", probePid=").append(probePid)
                 .append(", procAgeMs=").append(procAgeMs)
                 .append(", armMs=").append(armMs)
                 .append(", stopOk=").append(stopOk)
                 .append(", stopMs=").append(stopMs)
+                .append(", hits={").append(pointHitsRaw).append("}\n");
+        diagReport.append("hideValues: amEnabled=").append(amEnabled)
+                .append(", enabledCount=").append(enabledCount)
+                .append(", secureInt=").append(secureInt)
+                .append(", secureServices=").append((secureStr == null || secureStr.isEmpty()) ? "<empty>" : secureStr)
                 .append('\n');
-        diagReport.append("amEnabled=").append(amEnabled).append(" (addClient=").append(hitAddClient).append(")\n");
-        diagReport.append("enabledListCount=").append(enabledCount).append(" (getEnabledList=").append(hitEnabledList).append(")\n");
-        diagReport.append("secureEnabledInt=").append(secureInt).append(" (GET_secure_flag=").append(hitSecureFlag).append(")\n");
-        diagReport.append("secureServices=").append((secureStr == null || secureStr.isEmpty()) ? "<empty>" : secureStr)
-                .append(" (GET_secure_list=").append(hitSecureList).append(")\n");
+        diagReport.append("visibleRound: armed=").append(visArmed)
+                .append(", stopOk=").append(visStopOk)
+                .append(", mode=").append(visibleMode)
+                .append(", expected=").append(expectedServices.isEmpty() ? "<empty>" : expectedServices)
+                .append(", expectedMask=").append(expectedFeedbackMask)
+                .append(", hits={").append(visPointHits).append("}\n");
+        diagReport.append("visibleValues: amEnabled=").append(visAmEnabled)
+                .append(", touchExploration=").append(visTouchExploration)
+                .append(", enabledComps=").append(visEnabledComps.isEmpty() ? "<empty>" : visEnabledComps)
+                .append(", spokenCount=").append(visSpokenCount)
+                .append(", zeroCount=").append(visZeroCount)
+                .append(", secureInt=").append(visSecureInt)
+                .append(", secureServices=").append(visSecureStr.isEmpty() ? "<empty>" : visSecureStr)
+                .append('\n');
         diagReport.append("hooks=").append(hooks).append('\n');
         if (!mountIssues.isEmpty()) {
             diagReport.append("mountIssues=").append(mountIssues).append('\n');
@@ -1776,9 +2462,10 @@ public class SettingsActivity extends AppCompatActivity {
                 .append(", moduleEnabledCached=").append(moduleEnabledCached.isEmpty() ? "<legacy>" : moduleEnabledCached)
                 .append('\n');
         diagReport.append("config: hideEnabled=").append(hideEnabled)
-                .append(", blockedCount=").append(blockedCount)
-                .append(", spoofCount=").append(spoofCount)
-                .append(", spoofTarget=").append(spoofTarget.isEmpty() ? "<none>" : spoofTarget)
+                .append(", hideAllCount=").append(blockedCount)
+                .append(", visibleAppsCount=").append(spoofCount)
+                .append(", visibleMode=").append(visibleMode)
+                .append(", visibleServices=").append(expectedServices.isEmpty() ? "<none>" : expectedServices)
                 .append(", queries=").append(queries)
                 .append(", hits=").append(hits);
         if (lastHit != null && !lastHit.isEmpty()) {
@@ -1787,11 +2474,21 @@ public class SettingsActivity extends AppCompatActivity {
 
         final String finalUserReport = userReport.toString();
         final String finalDiagReport = diagReport.toString();
-        final String savedStatus = allPass ? "PASS" : (!stopOk ? "STOP_TIMEOUT" : "ABNORMAL");
+        final String savedStatus = allPass ? "PASS" : ((!stopOk || !visStopOk) ? "STOP_TIMEOUT" : "ABNORMAL");
         ModuleConfig.saveLastHideSelfTestDiag(this, savedStatus, finalDiagReport);
         if (hideA11ySelfTestDesc != null) {
-            hideA11ySelfTestDesc.setText("本次开机已拦截目标应用检测 " + hits + " 次");
+            hideA11ySelfTestDesc.setText("本次开机已拦截 " + hits + " 次检测");
         }
+        mHideStatsLoaded = true;
+        mCachedVisibleEffectiveServices = expectedServices;
+        mCachedVisibleEffectiveLabels = expectedLabels;
+        mCachedVisibleRecommendedLabels = metaSrc.getString(
+                HideSelfTestService.RES_VISIBLE_RECOMMENDED_LABELS, "");
+        mCachedVisibleConfiguredCount = metaSrc.getInt(
+                HideSelfTestService.RES_VISIBLE_CONFIGURED_COUNT, 0);
+        mCachedVisibleMissingCount = metaSrc.getInt(
+                HideSelfTestService.RES_VISIBLE_MISSING_COUNT, 0);
+        updateHideVisibleServicesDescText();
 
         new MaterialAlertDialogBuilder(this)
                 .setTitle(allPass ? "防检测自检通过" : "防检测自检异常")
@@ -1884,9 +2581,9 @@ public class SettingsActivity extends AppCompatActivity {
 
         if (tvHint != null) {
             if (spoofMode) {
-                tvHint.setText("勾选的应用仅能看到本机已安装的系统读屏（优先随选朗读，无需实际开启），可解决微信等应用限制读取页面并隐藏第三方服务。与「完全隐藏应用」互斥，重开目标应用生效。");
+                tvHint.setText("勾选的应用只能看到你在「向应用显示的服务」中指定的服务（无需实际开启），其余第三方服务会被隐藏。与「隐藏全部服务」互斥，重开目标应用生效。");
             } else {
-                tvHint.setText("勾选的应用将无法检测到无障碍服务，无障碍工具在其中也可能无法读取页面或生效；若仍需读取页面，请改用「系统读屏伪装」。重开目标应用生效。");
+                tvHint.setText("勾选的应用将无法检测到无障碍服务，无障碍工具在其中也可能无法读取页面或生效；若仍需读取页面，请改用「仅显示指定服务」。重开目标应用生效。");
             }
         }
 
@@ -2037,7 +2734,7 @@ public class SettingsActivity extends AppCompatActivity {
         }
 
         AlertDialog dialog = new MaterialAlertDialogBuilder(this)
-                .setTitle(spoofMode ? "系统读屏伪装" : "完全隐藏应用")
+                .setTitle("选择目标应用")
                 .setView(dialogView)
                 .setPositiveButton("确定", (d, which) -> {
                     String formattedCurrent = ModuleConfig.formatHidePackages(selectedSet);
@@ -2050,19 +2747,15 @@ public class SettingsActivity extends AppCompatActivity {
                             .putString(currentPrefKey, formattedCurrent)
                             .putString(oppositePrefKey, oppositeNew)
                             .apply();
-                    String hidePkgs = spoofMode ? oppositeNew : formattedCurrent;
-                    String spoofPkgs = spoofMode ? formattedCurrent : oppositeNew;
-                    ModuleConfig.setHideConfig(SettingsActivity.this,
-                            sp.getBoolean(ModuleConfig.PREF_HIDE_ENABLE, false),
-                            hidePkgs, spoofPkgs);
+                    syncCurrentHideConfigToModule();
                     refreshHideA11yUi();
                     String baseMsg = selectedSet.isEmpty()
-                            ? (spoofMode ? "已清空系统读屏伪装名单" : "已清空完全隐藏名单")
+                            ? (spoofMode ? "已清空仅显示指定服务名单" : "已清空隐藏全部服务名单")
                             : "已保存 " + selectedSet.size() + " 个应用";
                     if (movedCount > 0) {
                         baseMsg += spoofMode
-                                ? "（已从完全隐藏应用移出 " + movedCount + " 个）"
-                                : "（已从系统读屏伪装移出 " + movedCount + " 个）";
+                                ? "（已从隐藏全部服务移出 " + movedCount + " 个）"
+                                : "（已从仅显示指定服务移出 " + movedCount + " 个）";
                     }
                     Toast.makeText(SettingsActivity.this, baseMsg, Toast.LENGTH_SHORT).show();
                 })

@@ -117,6 +117,8 @@ public class AutoRepairEntry extends XposedModule {
     static final String KEY_HIDE_ENABLE = "a11y_module_hide_enable";
     static final String KEY_HIDE_PACKAGES = "a11y_module_hide_packages";
     static final String KEY_HIDE_SPOOF_PACKAGES = "a11y_module_hide_spoof_packages";
+    static final String KEY_HIDE_VISIBLE_MODE = "a11y_module_hide_visible_mode";
+    static final String KEY_HIDE_VISIBLE_SERVICES = "a11y_module_hide_visible_services";
     static final String KEY_CMD_ACK = "a11y_module_cmd_ack";
     static final String KEY_TOAST = "a11y_module_toast";
     static final String KEY_LOADED = "a11y_module_loaded";
@@ -1799,6 +1801,16 @@ public class AutoRepairEntry extends XposedModule {
                         }
                         return;
                     }
+                    if (KEY_HIDE_VISIBLE_MODE.equals(key)) {
+                        ModuleConfigStore.refreshHideVisibleModeCache();
+                        AccessibilityHideGuard.invalidateAndRebuildVisibleSnapshots();
+                        return;
+                    }
+                    if (KEY_HIDE_VISIBLE_SERVICES.equals(key)) {
+                        ModuleConfigStore.refreshHideVisibleServicesCache();
+                        AccessibilityHideGuard.invalidateAndRebuildVisibleSnapshots();
+                        return;
+                    }
                     if (SETTING_LOW_POWER.equals(key)
                             || (ModuleConfigStore.isColorOsSuperPowerSupported()
                             && RepairPolicy.isSuperPowerSaveKey(key))) {
@@ -2389,8 +2401,7 @@ public class AutoRepairEntry extends XposedModule {
             return;
         }
 
-        if ("sync_hide".equals(action)) {
-            // 协议格式：<enable>|<hidePackages>|<spoofPackages>（向后兼容旧版 2 段 <enable>|<hidePackages>）
+        if ("sync_hide".equals(action) || "sync_hide_v2".equals(action)) {
             String prevEnable = ModuleConfigStore.getHideEnableCache() != null
                     ? ModuleConfigStore.getHideEnableCache()
                     : ModuleConfigStore.readConfig(KEY_HIDE_ENABLE);
@@ -2400,41 +2411,60 @@ public class AutoRepairEntry extends XposedModule {
             String prevSpoofPkgs = ModuleConfigStore.getHideSpoofPackagesCache() != null
                     ? ModuleConfigStore.getHideSpoofPackagesCache()
                     : ModuleConfigStore.readConfig(KEY_HIDE_SPOOF_PACKAGES);
+            String prevVisibleMode = ModuleConfigStore.getHideVisibleModeCache() != null
+                    ? ModuleConfigStore.getHideVisibleModeCache()
+                    : ModuleConfigStore.readConfig(KEY_HIDE_VISIBLE_MODE);
+            String prevVisibleServices = ModuleConfigStore.getHideVisibleServicesCache() != null
+                    ? ModuleConfigStore.getHideVisibleServicesCache()
+                    : ModuleConfigStore.readConfig(KEY_HIDE_VISIBLE_SERVICES);
 
-            AccessibilityHideGuard.SyncHidePayload parsed =
-                    AccessibilityHideGuard.parseSyncHidePayload(component, prevSpoofPkgs);
+            AccessibilityHideGuard.SyncHidePayload parsed = "sync_hide_v2".equals(action)
+                    ? AccessibilityHideGuard.parseSyncHideV2Payload(component)
+                    : AccessibilityHideGuard.parseSyncHidePayload(
+                            component, prevSpoofPkgs, prevVisibleMode, prevVisibleServices);
             String normEnable = parsed.enable;
             String pkgs = parsed.hidePackages;
             String spoofPkgs = parsed.spoofPackages;
+            String visibleMode = parsed.visibleMode;
+            String visibleServices = parsed.visibleServices;
 
+            boolean visibleCfgChanged = !visibleMode.equals(
+                    AccessibilityHideGuard.normalizeVisibleMode(prevVisibleMode))
+                    || !visibleServices.equals(prevVisibleServices == null ? "" : prevVisibleServices);
             boolean changed = !normEnable.equals(prevEnable)
                     || !pkgs.equals(prevPkgs == null ? "" : prevPkgs)
-                    || !spoofPkgs.equals(prevSpoofPkgs == null ? "" : prevSpoofPkgs);
+                    || !spoofPkgs.equals(prevSpoofPkgs == null ? "" : prevSpoofPkgs)
+                    || visibleCfgChanged;
 
             ModuleConfigStore.setHideEnableCache(normEnable);
             ModuleConfigStore.setHidePackagesCache(pkgs);
             ModuleConfigStore.setHideSpoofPackagesCache(spoofPkgs);
+            ModuleConfigStore.setHideVisibleModeCache(visibleMode);
+            ModuleConfigStore.setHideVisibleServicesCache(visibleServices);
             if (ctx != null) {
                 ModuleConfigStore.writeSecureSetting(KEY_HIDE_ENABLE, normEnable);
                 ModuleConfigStore.writeSecureSetting(KEY_HIDE_PACKAGES, pkgs);
                 ModuleConfigStore.writeSecureSetting(KEY_HIDE_SPOOF_PACKAGES, spoofPkgs);
+                ModuleConfigStore.writeSecureSetting(KEY_HIDE_VISIBLE_MODE, visibleMode);
+                ModuleConfigStore.writeSecureSetting(KEY_HIDE_VISIBLE_SERVICES, visibleServices);
             }
-            if ("1".equals(normEnable) && !ModuleConfigStore.getHideSpoofPackagesSet().isEmpty()) {
-                AccessibilityHideGuard.refreshSpoofTargetIfNeeded(true);
+            if (visibleCfgChanged || ("1".equals(normEnable)
+                    && !ModuleConfigStore.getHideSpoofPackagesSet().isEmpty())) {
+                AccessibilityHideGuard.invalidateAndRebuildVisibleSnapshots();
             }
             int pkgCount = ModuleConfigStore.getHidePackagesSet().size();
             int spoofCount = ModuleConfigStore.getHideSpoofPackagesSet().size();
             if (changed) {
-                String spoofInfo = spoofCount > 0
-                        ? ", spoof=" + spoofCount
-                                + "(" + AccessibilityHideGuard.getCachedSpoofTargetComponent() + ")"
-                        : ", spoof=0";
+                String visibleInfo = ", visibleApps=" + spoofCount
+                        + ", visibleMode=" + visibleMode
+                        + "(" + AccessibilityHideGuard.getCachedSpoofTargetComponent() + ")";
                 EventLogBuffer.event("配置",
                         "模块已生效防无障碍检测配置: enabled=" + ("1".equals(normEnable))
-                                + ", hide=" + pkgCount + spoofInfo);
+                                + ", hideAll=" + pkgCount + visibleInfo);
             } else {
-                EventLogBuffer.log("sync_hide unchanged: enabled=" + normEnable
-                        + " hide=" + pkgCount + " spoof=" + spoofCount);
+                EventLogBuffer.log(action + " unchanged: enabled=" + normEnable
+                        + " hideAll=" + pkgCount + " visibleApps=" + spoofCount
+                        + " visibleMode=" + visibleMode);
             }
             notifyCommandAck();
             return;
@@ -2442,12 +2472,21 @@ public class AutoRepairEntry extends XposedModule {
 
         if ("hide_self_test_start".equals(action)) {
             int pid = -1;
+            int mode = AccessibilityHideGuard.SELF_TEST_MODE_HIDE;
+            int pipe = component.indexOf('|');
+            String pidStr = pipe >= 0 ? component.substring(0, pipe) : component;
+            String modeStr = pipe >= 0 ? component.substring(pipe + 1) : "";
             try {
-                pid = Integer.parseInt(component);
+                pid = Integer.parseInt(pidStr.trim());
             } catch (Throwable ignored) {
             }
+            if ("visible".equalsIgnoreCase(modeStr.trim())) {
+                mode = AccessibilityHideGuard.SELF_TEST_MODE_VISIBLE;
+                // 在冷进程启动探测前强制刷新一次最新快照，确保可见服务与自检期望严格对齐
+                AccessibilityHideGuard.invalidateAndRebuildVisibleSnapshots();
+            }
             if (pid > 0) {
-                AccessibilityHideGuard.startSelfTest(pid);
+                AccessibilityHideGuard.startSelfTest(pid, mode);
             }
             if (receiver != null) {
                 Bundle b = AccessibilityHideGuard.buildSelfTestResultBundle("");

@@ -330,7 +330,7 @@
                                         android:id="@+id/hide_a11y_desc"
                                         android:layout_width="wrap_content"
                                         android:layout_height="wrap_content"
-                                        android:text="对指定应用隐藏无障碍或伪装系统读屏"
+                                        android:text="控制指定应用能看到哪些无障碍服务"
                                         android:textColor="@color/text_secondary"
                                         android:textSize="13sp"
                                         android:layout_marginTop="2dp" />
@@ -344,7 +344,7 @@
                                     android:focusable="false" />
                             </LinearLayout>
 
-                            <!-- 子设置 1：选择完全隐藏无障碍的目标应用 -->
+                            <!-- 子设置 1：隐藏全部服务（目标应用名单） -->
                             <LinearLayout
                                 android:id="@+id/hide_a11y_apps_layout"
                                 android:layout_width="match_parent"
@@ -370,7 +370,7 @@
                                     <TextView
                                         android:layout_width="wrap_content"
                                         android:layout_height="wrap_content"
-                                        android:text="完全隐藏应用"
+                                        android:text="隐藏全部服务"
                                         android:textColor="@color/text_primary"
                                         android:textSize="15sp" />
 
@@ -378,7 +378,7 @@
                                         android:id="@+id/hide_a11y_apps_desc"
                                         android:layout_width="wrap_content"
                                         android:layout_height="wrap_content"
-                                        android:text="彻底隐藏无障碍，无障碍工具在该应用内可能无法读取页面"
+                                        android:text="所选应用会认为无障碍已关闭，可能影响页面读取"
                                         android:textColor="@color/text_secondary"
                                         android:textSize="13sp"
                                         android:layout_marginTop="2dp" />
@@ -390,24 +390,24 @@
                                     android:layout_width="wrap_content"
                                     android:layout_height="wrap_content"
                                     android:minWidth="0dp"
-                                    android:paddingLeft="16dp"
-                                    android:paddingRight="16dp"
-                                    android:text="设置"
-                                    android:textSize="14sp" />
+                                    android:paddingLeft="14dp"
+                                    android:paddingRight="14dp"
+                                    android:text="选应用"
+                                    android:textSize="13sp" />
                             </LinearLayout>
 
-                            <!-- 子设置 2：伪装系统读屏（暴露控件树并隐藏第三方无障碍） -->
+                            <!-- 子设置 2：仅显示指定服务（目标应用名单） -->
                             <LinearLayout
                                 android:id="@+id/hide_a11y_spoof_layout"
                                 android:layout_width="match_parent"
                                 android:layout_height="wrap_content"
                                 android:gravity="center_vertical"
                                 android:visibility="gone"
-                                android:minHeight="64dp"
+                                android:minHeight="60dp"
                                 android:paddingLeft="20dp"
                                 android:paddingRight="16dp"
                                 android:paddingTop="8dp"
-                                android:paddingBottom="8dp"
+                                android:paddingBottom="4dp"
                                 android:background="?android:attr/selectableItemBackground"
                                 android:clickable="true"
                                 android:focusable="true">
@@ -422,7 +422,7 @@
                                     <TextView
                                         android:layout_width="wrap_content"
                                         android:layout_height="wrap_content"
-                                        android:text="系统读屏伪装"
+                                        android:text="仅显示指定服务"
                                         android:textColor="@color/text_primary"
                                         android:textSize="15sp" />
 
@@ -430,7 +430,7 @@
                                         android:id="@+id/hide_a11y_spoof_desc"
                                         android:layout_width="wrap_content"
                                         android:layout_height="wrap_content"
-                                        android:text="解决微信等应用限制读取页面，同时隐藏第三方服务"
+                                        android:text="解决微信等应用限制读取页面，仅展示下方服务"
                                         android:textColor="@color/text_secondary"
                                         android:textSize="13sp"
                                         android:layout_marginTop="2dp" />
@@ -442,13 +442,72 @@
                                     android:layout_width="wrap_content"
                                     android:layout_height="wrap_content"
                                     android:minWidth="0dp"
-                                    android:paddingLeft="16dp"
-                                    android:paddingRight="16dp"
-                                    android:text="设置"
-                                    android:textSize="14sp" />
+                                    android:paddingLeft="14dp"
+                                    android:paddingRight="14dp"
+                                    android:text="选应用"
+                                    android:textSize="13sp" />
                             </LinearLayout>
 
-                            <!-- 子设置 2：防检测一键自检（独立冷启动子进程实测 4 项检测 API + 服务端命中证明） -->
+                            <!-- 子设置 2-1：向应用显示的服务（视觉从属缩进，自动推荐或手动多选） -->
+                            <LinearLayout
+                                android:id="@+id/hide_a11y_visible_services_layout"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:gravity="center_vertical"
+                                android:visibility="gone"
+                                android:minHeight="58dp"
+                                android:paddingLeft="36dp"
+                                android:paddingRight="16dp"
+                                android:paddingTop="4dp"
+                                android:paddingBottom="10dp"
+                                android:background="?android:attr/selectableItemBackground"
+                                android:clickable="true"
+                                android:focusable="true">
+
+                                <View
+                                    android:layout_width="2dp"
+                                    android:layout_height="34dp"
+                                    android:layout_marginEnd="12dp"
+                                    android:alpha="0.35"
+                                    android:background="?attr/colorPrimary" />
+
+                                <LinearLayout
+                                    android:layout_width="0dp"
+                                    android:layout_height="wrap_content"
+                                    android:layout_weight="1"
+                                    android:orientation="vertical"
+                                    android:paddingRight="16dp">
+
+                                    <TextView
+                                        android:layout_width="wrap_content"
+                                        android:layout_height="wrap_content"
+                                        android:text="向应用显示的服务"
+                                        android:textColor="@color/text_primary"
+                                        android:textSize="14sp" />
+
+                                    <TextView
+                                        android:id="@+id/hide_a11y_visible_services_desc"
+                                        android:layout_width="wrap_content"
+                                        android:layout_height="wrap_content"
+                                        android:text="自动选择推荐的系统服务，也可手动多选"
+                                        android:textColor="@color/text_secondary"
+                                        android:textSize="12sp"
+                                        android:layout_marginTop="2dp" />
+                                </LinearLayout>
+
+                                <com.google.android.material.button.MaterialButton
+                                    android:id="@+id/hide_a11y_visible_services_btn"
+                                    style="@style/Widget.Material3.Button"
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="wrap_content"
+                                    android:minWidth="0dp"
+                                    android:paddingLeft="14dp"
+                                    android:paddingRight="14dp"
+                                    android:text="选服务"
+                                    android:textSize="13sp" />
+                            </LinearLayout>
+
+                            <!-- 子设置 3：防检测一键自检（双模式冷启动隔离进程验证） -->
                             <LinearLayout
                                 android:id="@+id/hide_a11y_self_test_layout"
                                 android:layout_width="match_parent"
@@ -473,7 +532,7 @@
                                     <TextView
                                         android:layout_width="wrap_content"
                                         android:layout_height="wrap_content"
-                                        android:text="防检测一键自检"
+                                        android:text="一键自检"
                                         android:textColor="@color/text_primary"
                                         android:textSize="15sp" />
 
@@ -481,7 +540,7 @@
                                         android:id="@+id/hide_a11y_self_test_desc"
                                         android:layout_width="wrap_content"
                                         android:layout_height="wrap_content"
-                                        android:text="本次开机已拦截目标应用检测 0 次"
+                                        android:text="本次开机已拦截 0 次检测"
                                         android:textColor="@color/text_secondary"
                                         android:textSize="12sp"
                                         android:layout_marginTop="2dp" />
