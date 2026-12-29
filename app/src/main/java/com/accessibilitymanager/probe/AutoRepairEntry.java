@@ -403,6 +403,7 @@ public class AutoRepairEntry extends XposedModule {
         sInstalled = false;
         initAndInstall(targetLoader, true);
 
+        int newHookCount = sMountedHookIds.size();
         List<String> unhooked = unhookStaleHandles(
                 param != null ? param.getOldHookHandles() : null, sMountedHookIds);
         String unhookedSummary = joinStrings(unhooked);
@@ -410,12 +411,25 @@ public class AutoRepairEntry extends XposedModule {
             EventLogBuffer.log("hot reload unhooked stale handles: " + unhookedSummary);
         }
 
+        if (newHookCount == 0 && oldHookCount > 0) {
+            EventLogBuffer.event("警告",
+                    "热重载新代未能重新挂载任何 Hook (旧代Hook=" + oldHookCount
+                            + ", loader=" + targetLoader + ")，已跳过卸载旧代句柄，建议重启设备恢复",
+                    "action=hot_reload_mount_failed count=" + sHotReloadCount
+                            + " inheritedConns=" + AmsInspector.connectionCount()
+                            + " oldHooks=" + oldHookCount
+                            + " newHooks=0 loader=" + targetLoader);
+            return;
+        }
+
         EventLogBuffer.event("配置",
                 "模块已热重载生效 (第" + sHotReloadCount + "次, 继承连接="
-                        + AmsInspector.connectionCount() + ", 原子替换Hook=" + oldHookCount
+                        + AmsInspector.connectionCount() + ", 新挂载Hook=" + newHookCount
+                        + "/旧代" + oldHookCount
                         + (unhooked.isEmpty() ? "" : ", 卸载残留Hook=" + unhooked.size()) + ")",
                 "action=hot_reloaded count=" + sHotReloadCount
                         + " inheritedConns=" + AmsInspector.connectionCount()
+                        + " newHooks=" + newHookCount
                         + " oldHooks=" + oldHookCount
                         + " unhooked=" + unhooked.size()
                         + (unhookedSummary.isEmpty() ? "" : " unhookedIds=" + unhookedSummary));
@@ -424,19 +438,27 @@ public class AutoRepairEntry extends XposedModule {
     /**
      * 清理热重载后新代不再挂载的旧代 Hook 句柄，防止残留僵尸钩子继续拦截。
      *
-     * <p>1. 解决的真实场景与 OEM 行为：当版本演进下线了旧 Hook（例如把
-     *    {@code ActivityStartController.obtainStarter} 改为仅兜底挂载而只保留
-     *    {@code ActivityStarter.execute}）时，LSPosed 热重载仅会按 ID 原子替换新代也注册的 Hook；
-     *    未在新代重注册的旧代句柄若不显式 {@code unhook()}，会带着已被置空的 {@code sHandler == null}
-     *    继续在系统线程同步执行，甚至抢先篡改 Intent 导致新代主钩子失效。
-     * <p>2. 前置假设与判断边界：仅当 {@code oldHandles} 非空时比对 {@code handle.getId()}
-     *    与新代 {@code activeHookIds}；命中活跃 ID 的旧句柄由框架原子替换保留，未命中的一律卸载。
-     * <p>3. 兜底补偿策略：单个句柄 {@code unhook()} 异常只记录日志并继续处理其余句柄，绝不阻塞热重载完成。
+     * <p>1. 解决的真实场景与 OEM 行为：
+     *    - 正常版本演进下线旧 Hook（如把 {@code ActivityStartController.obtainStarter} 改为仅兜底挂载）时，
+     *      需卸载未在新代重新注册的旧代句柄，避免残留句柄带着已置空的旧状态继续拦截系统线程；
+     *    - 实测真我 RMX8899（Android 17）热重载日志暴露：若因 ClassLoader 异常导致新代一个 Hook 都没挂上
+     *      （{@code activeHookIds} 为空），无条件卸载旧句柄会把全部 11 个正常 Hook 一次性清空，引发全量保活与防检测失灵。
+     * <p>2. 前置假设与判断边界：
+     *    仅当 {@code oldHandles} 非空且新代 {@code activeHookIds} <b>至少成功挂载了 1 个 Hook</b> 时，
+     *    才比对并卸载未命中的旧代句柄；若 {@code activeHookIds} 为空直接熔断跳过。
+     * <p>3. 兜底补偿策略：
+     *    - {@code activeHookIds} 为空时记录告警日志并返回空列表，严禁在挂载失败时把旧代句柄全部卸光；
+     *    - 单个句柄 {@code unhook()} 异常只记录日志并继续处理其余句柄，绝不阻塞热重载完成。
      */
     static List<String> unhookStaleHandles(
             List<XposedInterface.HookHandle> oldHandles, Set<String> activeHookIds) {
         List<String> unhooked = new ArrayList<>();
         if (oldHandles == null || oldHandles.isEmpty()) {
+            return unhooked;
+        }
+        if (activeHookIds == null || activeHookIds.isEmpty()) {
+            EventLogBuffer.log("skip unhooking stale handles: new generation mounted 0 hooks (oldCount="
+                    + oldHandles.size() + ")");
             return unhooked;
         }
         for (XposedInterface.HookHandle handle : oldHandles) {
@@ -448,7 +470,7 @@ public class AutoRepairEntry extends XposedModule {
                 id = handle.getId();
             } catch (Throwable ignored) {
             }
-            if (id != null && activeHookIds != null && activeHookIds.contains(id)) {
+            if (id != null && activeHookIds.contains(id)) {
                 continue;
             }
             String label = id != null && !id.isEmpty() ? id : String.valueOf(handle.getExecutable());
@@ -599,28 +621,87 @@ public class AutoRepairEntry extends XposedModule {
         }
     }
 
+    /**
+     * 为热重载挑选真正属于 {@code services.jar}（可加载 {@link #CONNECTION_CLASS}）的 {@link ClassLoader}。
+     *
+     * <p>1. 解决的真实场景与 OEM/ART 行为（真我 RMX8899 / Android 17 真机实证回归修复）：
+     *    {@code param.getOldHookHandles()} 包含挂在 {@code framework.jar} 类
+     *    （{@code android.content.ContentProvider$Transport}，其加载器为 {@code BootClassLoader}）的防检测句柄，
+     *    以及挂在 {@code services.jar} 类（{@code com.android.server.*}，其加载器为 {@code PathClassLoader}）的保活句柄。
+     *    此前直接取 {@code oldHookHandles} 的第一个非空 ClassLoader，一旦哈希顺序把
+     *    {@code a11y_hide_transport_call_0} 排在首位，就会拿到 {@code BootClassLoader}，随后
+     *    {@code loadClass(AccessibilityServiceConnection)} 必然抛出 {@code ClassNotFoundException}，
+     *    导致热重载全部 11 个钩子挂载失败。
+     * <p>2. 前置假设与判断边界：
+     *    按可信度依次收集候选加载器（旧代保存的 {@code sClassLoader} → 已捕获连接实例的 ClassLoader
+     *    → {@code com.android.server.*} 旧句柄 ClassLoader → 其他旧句柄 ClassLoader → 线程/系统 ClassLoader），
+     *    并实际调用 {@code Class.forName(CONNECTION_CLASS, false, cl)} 验明正身。
+     * <p>3. 兜底补偿策略：
+     *    若全部候选均无法加载 {@link #CONNECTION_CLASS}（极端 ROM 改名），回退首个非空候选并由外层记录异常，
+     *    且配合 {@link #unhookStaleHandles} 熔断保护避免卸载全部旧代句柄。
+     */
     private static ClassLoader resolveHotReloadClassLoader(
             XposedModuleInterface.HotReloadedParam param) {
+        List<ClassLoader> candidates = new ArrayList<>();
+        addUniqueClassLoader(candidates, ModuleConfigStore.getClassLoader());
+        addUniqueClassLoader(candidates, AmsInspector.findConnectionClassLoader());
         if (param != null && param.getOldHookHandles() != null) {
+            List<ClassLoader> otherHandleLoaders = new ArrayList<>();
             for (XposedInterface.HookHandle handle : param.getOldHookHandles()) {
-                if (handle != null && handle.getExecutable() != null) {
-                    ClassLoader cl = handle.getExecutable().getDeclaringClass().getClassLoader();
-                    if (cl != null) {
-                        return cl;
-                    }
+                if (handle == null || handle.getExecutable() == null) {
+                    continue;
+                }
+                Class<?> decl = handle.getExecutable().getDeclaringClass();
+                ClassLoader cl = decl.getClassLoader();
+                if (decl.getName().startsWith("com.android.server.")) {
+                    addUniqueClassLoader(candidates, cl);
+                } else {
+                    addUniqueClassLoader(otherHandleLoaders, cl);
+                }
+            }
+            for (ClassLoader cl : otherHandleLoaders) {
+                addUniqueClassLoader(candidates, cl);
+            }
+        }
+        addUniqueClassLoader(candidates, Thread.currentThread().getContextClassLoader());
+        addUniqueClassLoader(candidates, ClassLoader.getSystemClassLoader());
+        return pickServicesClassLoader(candidates, CONNECTION_CLASS);
+    }
+
+    private static void addUniqueClassLoader(List<ClassLoader> list, ClassLoader cl) {
+        if (cl != null && !list.contains(cl)) {
+            list.add(cl);
+        }
+    }
+
+    /**
+     * 从候选 ClassLoader 列表中选出首个能实际加载 {@code requiredClassName} 的加载器（纯逻辑，供单测回归）。
+     *
+     * <p>优先过滤掉无法加载 {@code services.jar} 目标类的 {@code BootClassLoader} 等父加载器；
+     * 若无一命中则回退首个非空候选，保证调用方行为确定。
+     */
+    static ClassLoader pickServicesClassLoader(List<ClassLoader> candidates,
+            String requiredClassName) {
+        if (candidates == null || candidates.isEmpty()) {
+            return ClassLoader.getSystemClassLoader();
+        }
+        ClassLoader firstNonNull = null;
+        for (ClassLoader cl : candidates) {
+            if (cl == null) {
+                continue;
+            }
+            if (firstNonNull == null) {
+                firstNonNull = cl;
+            }
+            if (requiredClassName != null && !requiredClassName.isEmpty()) {
+                try {
+                    Class.forName(requiredClassName, false, cl);
+                    return cl;
+                } catch (Throwable ignored) {
                 }
             }
         }
-        ClassLoader cached = ModuleConfigStore.getClassLoader();
-        if (cached != null) {
-            return cached;
-        }
-        ClassLoader connLoader = AmsInspector.findConnectionClassLoader();
-        if (connLoader != null) {
-            return connLoader;
-        }
-        ClassLoader ctxLoader = Thread.currentThread().getContextClassLoader();
-        return ctxLoader != null ? ctxLoader : ClassLoader.getSystemClassLoader();
+        return firstNonNull != null ? firstNonNull : ClassLoader.getSystemClassLoader();
     }
 
     private synchronized void initAndInstall(ClassLoader classLoader, boolean isHotReload) {

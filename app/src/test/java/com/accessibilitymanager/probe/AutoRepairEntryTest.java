@@ -1631,6 +1631,49 @@ public class AutoRepairEntryTest {
         assertTrue(dump.contains("[UserState #1 userId=999 mInstalledServices 不可读]"));
     }
 
+    @Test
+    public void pickServicesClassLoader_skipsBootLikeLoaderThatCannotLoadTargetServiceClass() {
+        // 模拟真我 RMX8899 热重载现场：首个候选是无法加载 services.jar 类的 BootClassLoader，
+        // 第二个候选才是持有目标类的 services.jar ClassLoader，必须跳过前者选中后者。
+        ClassLoader bootLike = new ClassLoader(null) {
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                throw new ClassNotFoundException(name);
+            }
+        };
+        ClassLoader servicesLike = AutoRepairEntry.class.getClassLoader();
+
+        ClassLoader picked = AutoRepairEntry.pickServicesClassLoader(
+                Arrays.asList(bootLike, servicesLike),
+                AutoRepairEntry.class.getName());
+        assertSame(servicesLike, picked);
+
+        // 所有候选均无法加载目标类时，兜底返回首个非空候选
+        ClassLoader fallback = AutoRepairEntry.pickServicesClassLoader(
+                Arrays.asList(null, bootLike),
+                "com.nonexistent.RomRenamedClass");
+        assertSame(bootLike, fallback);
+    }
+
+    @Test
+    public void unhookStaleHandles_skipsUnhookingWhenNewGenerationMountedZeroHooks() {
+        // 回归保护：若热重载新代挂载失败导致 activeHookIds 为空，严禁把旧代所有 Hook 全部卸载
+        List<String> unhookedOrder = new ArrayList<>();
+        XposedInterface.HookHandle oldHide = new FakeHookHandle(
+                AccessibilityHideGuard.HOOK_ID_ADD_CLIENT, false, unhookedOrder);
+        XposedInterface.HookHandle oldRepair = new FakeHookHandle(
+                AutoRepairEntry.HOOK_ID_BINDER_DIED, false, unhookedOrder);
+
+        List<String> resEmpty = AutoRepairEntry.unhookStaleHandles(
+                Arrays.asList(oldHide, oldRepair), Collections.<String>emptySet());
+        List<String> resNull = AutoRepairEntry.unhookStaleHandles(
+                Arrays.asList(oldHide, oldRepair), null);
+
+        assertTrue(resEmpty.isEmpty());
+        assertTrue(resNull.isEmpty());
+        assertTrue(unhookedOrder.isEmpty());
+    }
+
     private static final class FakeHookHandle implements XposedInterface.HookHandle {
         private final String id;
         private final boolean throwOnUnhook;
