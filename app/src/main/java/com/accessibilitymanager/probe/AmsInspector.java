@@ -1611,12 +1611,60 @@ final class AmsInspector {
     }
 
     static ClassLoader findConnectionClassLoader() {
+        List<ClassLoader> loaders = findConnectionClassLoaders();
+        return loaders.isEmpty() ? null : loaders.get(0);
+    }
+
+    /**
+     * 收集当前已知连接与已观测 {@code UserState} 采样连接类所属的全部去重 {@link ClassLoader}。
+     *
+     * <p>1. 解决的真实场景与 OEM 行为：热重载跨代交接时，部分连接可能是测试桩或由不同子加载器加载，
+     *    只返回首个连接的 ClassLoader 可能漏掉真正持有 {@code services.jar} 目标类的加载器；
+     *    同时冷启动早期 {@code sConnections} 为空时，{@code sObservedUserStates} 中已记录的
+     *    {@code sampleConnectionClass} 同样可以提供真实的 {@code services.jar} 加载器。
+     * <p>2. 前置假设与判断边界：跳过 null 与重复引用，保持“已知连接优先、被动观测类其次”的顺序。
+     * <p>3. 兜底补偿策略：无可用连接或读取异常时返回空列表，交由外层继续尝试旧句柄与系统加载器。
+     */
+    static List<ClassLoader> findConnectionClassLoaders() {
+        List<ClassLoader> result = new ArrayList<>();
         for (Object conn : sConnections.values()) {
-            if (conn != null && conn.getClass().getClassLoader() != null) {
-                return conn.getClass().getClassLoader();
+            if (conn == null) {
+                continue;
+            }
+            try {
+                ClassLoader cl = conn.getClass().getClassLoader();
+                if (cl != null && !result.contains(cl)) {
+                    result.add(cl);
+                }
+            } catch (Throwable ignored) {
             }
         }
-        return null;
+        synchronized (sObservedUserStatesLock) {
+            for (ObservedUserState entry : sObservedUserStates) {
+                if (entry == null || entry.sampleConnectionClass == null) {
+                    continue;
+                }
+                try {
+                    ClassLoader cl = entry.sampleConnectionClass.getClassLoader();
+                    if (cl != null && !result.contains(cl)) {
+                        result.add(cl);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        return result;
+    }
+
+    /** 返回当前已知连接对象的只读快照，供热重载候选 ClassLoader 做 {@code isInstance} 身份校验。 */
+    static List<Object> snapshotConnectionsForHotReload() {
+        List<Object> result = new ArrayList<>(sConnections.size());
+        for (Object conn : sConnections.values()) {
+            if (conn != null) {
+                result.add(conn);
+            }
+        }
+        return result;
     }
 
     static void saveHotReloadState(Map<String, Object> state) {

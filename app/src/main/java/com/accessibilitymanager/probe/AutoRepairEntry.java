@@ -25,12 +25,15 @@ import android.view.KeyEvent;
 
 import com.accessibilitymanager.BuildConfig;
 
+import java.lang.reflect.Executable;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -170,8 +173,20 @@ public class AutoRepairEntry extends XposedModule {
 
     private static volatile AutoRepairEntry sModuleInstance;
     private static volatile HandlerThread sHandlerThread;
-    private static Handler sHandler;
+    private static volatile Handler sHandler;
     private static boolean sInstalled;
+    /** 核心保活钩子（binderDied + initializeService）是否已完整挂载。 */
+    private static volatile boolean sCoreHooksMounted;
+    /**
+     * 当前运行代是否已进入热重载退休态。
+     *
+     * <p>1. 解决的真实场景与并发边界：在 {@code onHotReloading()} 停止旧代 {@code HandlerThread}
+     *    与清空状态后、到新代调用旧句柄 {@code unhook()} 之前的微秒级窗口内，或极端框架未能及时卸载旧句柄时，
+     *    系统线程仍可能回调旧代钩子。
+     * <p>2. 兜底策略：一旦置为 {@code true}，旧代所有系统热路径回调立刻纯透传放行，绝不再消费状态
+     *    或同步触发 {@code startActivity}。
+     */
+    private static volatile boolean sRetired;
     private static volatile String sProcessName;
     private static volatile boolean sIsSystemServer;
     private static volatile int sHotReloadCount;
@@ -197,6 +212,7 @@ public class AutoRepairEntry extends XposedModule {
     private static volatile boolean sManagerLaunchable = true;
     private static volatile long sManagerCheckedAt;
     private static final Set<String> sMountedHookIds = new LinkedHashSet<>();
+    private static final Map<String, Executable> sMountedHooksById = new LinkedHashMap<>();
     private static volatile String sMountedRedirectHooks = "";
     private static volatile Field sStarterRequestField;
     private static volatile Field sRequestIntentField;
@@ -246,6 +262,7 @@ public class AutoRepairEntry extends XposedModule {
     @Override
     public void onModuleLoaded(XposedModuleInterface.ModuleLoadedParam param) {
         sModuleInstance = this;
+        sRetired = false;
         sProcessName = param.getProcessName();
         sIsSystemServer = param.isSystemServer();
         EventLogBuffer.log("Modern API " + safeApiVersion() + " loaded in " + sProcessName
@@ -345,20 +362,26 @@ public class AutoRepairEntry extends XposedModule {
         //    把整包 Dex（Debug 包约 10.5MB）以 InMemoryDexClassLoader 映射进 system_server 的
         //    [anon:dalvik-DEX data]，旧代匿名 Dex 难以卸载导致内存随热重载次数持续累加。
         // 2. 前置假设与判断边界：通过 PackageManager 读取刚安装完成的新 APK meta-data 指纹，
-        //    并与当前运行代的 BuildConfig.PROBE_FINGERPRINT 比对；若完全一致说明本次未改动任何
-        //    probe/ 或 META-INF/xposed/ 代码，直接返回 false 跳过热重载、保留当前全部运行态。
-        // 3. 兜底补偿策略：若指纹读取失败/为空或不一致，一律放行热重载，绝不漏掉 system_server 逻辑更新。
+        //    仅当指纹完全一致且当前运行代核心保活 Hook 完整挂载（sCoreHooksMounted && mounted > 0）时，
+        //    才跳过热重载；若当前代处于 0 挂载或核心 Hook 缺失的降级态，必须放行同指纹热重载以便自愈。
+        // 3. 兜底补偿策略：若指纹读取失败/为空、指纹不一致或当前代不健康，一律放行热重载。
         String installedFingerprint = readInstalledProbeFingerprint();
-        if (!RepairPolicy.shouldHotReloadForFingerprint(PROBE_FINGERPRINT, installedFingerprint)) {
-            EventLogBuffer.log("[配置] 跳过热重载：system_server 探针指纹未变更 (fp="
-                    + PROBE_FINGERPRINT + ")");
+        if (!RepairPolicy.shouldAllowHotReload(
+                PROBE_FINGERPRINT, installedFingerprint, sCoreHooksMounted, sMountedHookIds.size())) {
+            EventLogBuffer.log("[配置] 跳过热重载：system_server 探针指纹未变更且运行态健康 (fp="
+                    + PROBE_FINGERPRINT + ", hooks=" + sMountedHookIds.size() + ")");
             return false;
         }
         EventLogBuffer.log("onHotReloading in "
                 + (sProcessName != null ? sProcessName : "system_server")
                 + " (connections=" + AmsInspector.connectionCount()
                 + ", hotReloadCount=" + sHotReloadCount
+                + ", coreMounted=" + sCoreHooksMounted
+                + ", hooks=" + sMountedHookIds.size()
                 + ", fp=" + PROBE_FINGERPRINT + " -> " + installedFingerprint + ")");
+
+        // 0. 先标记退休态，确保停止旧代 HandlerThread 期间系统线程命中的任何旧钩子一律纯透传
+        sRetired = true;
 
         // 1. 先刷新事件缓冲并停止旧代线程与系统监听器，确保快照时不存在并发写入
         EventLogBuffer.flushEventsNow();
@@ -385,11 +408,12 @@ public class AutoRepairEntry extends XposedModule {
 
     /**
      * 热重载完成阶段（运行在新代实例中）：
-     * 恢复上一代连接、状态与事件缓冲，原子替换 Hook 并立即重新注册监听。
+     * 恢复上一代连接、状态与事件缓冲，原子替换 Hook 并清理全部未由新代接管的退休旧代句柄。
      */
     @Override
     public synchronized void onHotReloaded(XposedModuleInterface.HotReloadedParam param) {
         sModuleInstance = this;
+        sRetired = false;
         sProcessName = param.getProcessName();
         sIsSystemServer = param.isSystemServer();
         int oldHookCount = param.getOldHookHandles() != null
@@ -399,26 +423,40 @@ public class AutoRepairEntry extends XposedModule {
         sHotReloadCount++;
         sLastHotReloadAt = System.currentTimeMillis();
 
-        ClassLoader targetLoader = resolveHotReloadClassLoader(param);
+        StringBuilder loaderDiag = new StringBuilder();
+        ClassLoader targetLoader = resolveHotReloadClassLoader(param, loaderDiag);
         sInstalled = false;
-        initAndInstall(targetLoader, true);
+        InstallResult installResult = initAndInstall(targetLoader, true);
 
-        int newHookCount = sMountedHookIds.size();
+        int newHookCount = installResult.mountedCount;
+        // 无论新代挂载了多少 Hook（哪怕是 0），都必须清理未由新代以相同 (id, Executable) 接管的退休旧代句柄：
+        // 旧代在 onHotReloading() 中已停止 HandlerThread 并清空内存态，保留退休旧句柄非但无法恢复保活/防检测，
+        // 还会留下僵尸回调继续拦截系统线程。
         List<String> unhooked = unhookStaleHandles(
-                param != null ? param.getOldHookHandles() : null, sMountedHookIds);
+                param != null ? param.getOldHookHandles() : null, sMountedHooksById);
         String unhookedSummary = joinStrings(unhooked);
         if (!unhooked.isEmpty()) {
             EventLogBuffer.log("hot reload unhooked stale handles: " + unhookedSummary);
         }
 
-        if (newHookCount == 0 && oldHookCount > 0) {
+        if (newHookCount == 0 || !installResult.coreMounted) {
             EventLogBuffer.event("警告",
-                    "热重载新代未能重新挂载任何 Hook (旧代Hook=" + oldHookCount
-                            + ", loader=" + targetLoader + ")，已跳过卸载旧代句柄，建议重启设备恢复",
+                    "热重载未能完整挂载核心 Hook (新挂载=" + newHookCount
+                            + "/旧代" + oldHookCount
+                            + ", coreMounted=" + installResult.coreMounted
+                            + ", 已清理退休旧句柄=" + unhooked.size()
+                            + ", reason=" + installResult.failureReason
+                            + ")，允许再次覆盖安装尝试自愈或重启恢复",
                     "action=hot_reload_mount_failed count=" + sHotReloadCount
                             + " inheritedConns=" + AmsInspector.connectionCount()
                             + " oldHooks=" + oldHookCount
-                            + " newHooks=0 loader=" + targetLoader);
+                            + " newHooks=" + newHookCount
+                            + " coreMounted=" + installResult.coreMounted
+                            + " unhooked=" + unhooked.size()
+                            + " loader=" + targetLoader
+                            + (loaderDiag.length() > 0 ? " loaderDiag=[" + loaderDiag + "]" : "")
+                            + (installResult.failureReason.isEmpty()
+                                    ? "" : " reason=" + installResult.failureReason));
             return;
         }
 
@@ -431,34 +469,32 @@ public class AutoRepairEntry extends XposedModule {
                         + " inheritedConns=" + AmsInspector.connectionCount()
                         + " newHooks=" + newHookCount
                         + " oldHooks=" + oldHookCount
+                        + " coreMounted=true"
                         + " unhooked=" + unhooked.size()
                         + (unhookedSummary.isEmpty() ? "" : " unhookedIds=" + unhookedSummary));
     }
 
     /**
-     * 清理热重载后新代不再挂载的旧代 Hook 句柄，防止残留僵尸钩子继续拦截。
+     * 清理热重载后新代未接管的全部旧代 Hook 句柄，杜绝退休僵尸钩子继续在 system_server 热路径执行。
      *
-     * <p>1. 解决的真实场景与 OEM 行为：
-     *    - 正常版本演进下线旧 Hook（如把 {@code ActivityStartController.obtainStarter} 改为仅兜底挂载）时，
-     *      需卸载未在新代重新注册的旧代句柄，避免残留句柄带着已置空的旧状态继续拦截系统线程；
-     *    - 实测真我 RMX8899（Android 17）热重载日志暴露：若因 ClassLoader 异常导致新代一个 Hook 都没挂上
-     *      （{@code activeHookIds} 为空），无条件卸载旧句柄会把全部 11 个正常 Hook 一次性清空，引发全量保活与防检测失灵。
+     * <p>1. 解决的真实场景与 OEM/LSPosed 行为：
+     *    - 正常版本演进下线旧 Hook 或变更重载签名时，需卸载未在新代重新注册的旧代句柄；
+     *    - 若因异常导致新代挂载失败（{@code activeHooksById} 为空），旧代此前已在 {@code onHotReloading()}
+     *      中停止 {@code HandlerThread}、置空 {@code sHandler} 并清空内存状态，绝不能跳过卸载企图“保底”——
+     *      保留退休旧句柄既无法继续保活/防检测，还可能在系统线程触发脏回调。
      * <p>2. 前置假设与判断边界：
-     *    仅当 {@code oldHandles} 非空且新代 {@code activeHookIds} <b>至少成功挂载了 1 个 Hook</b> 时，
-     *    才比对并卸载未命中的旧代句柄；若 {@code activeHookIds} 为空直接熔断跳过。
+     *    - 仅当旧句柄的 {@code id} 存在于 {@code activeHooksById} 且对应的 {@link Executable} 一致
+     *      （当两边 {@code Executable} 均非空时按 {@code equals} 比对）时，认为已被新代原地接管而保留；
+     *    - 若 {@code activeHooksById} 为空或任一条件不匹配，一律卸载旧句柄。
      * <p>3. 兜底补偿策略：
-     *    - {@code activeHookIds} 为空时记录告警日志并返回空列表，严禁在挂载失败时把旧代句柄全部卸光；
-     *    - 单个句柄 {@code unhook()} 异常只记录日志并继续处理其余句柄，绝不阻塞热重载完成。
+     *    每个旧句柄的 {@code getId()}、{@code getExecutable()}、{@code unhook()} 全部独立捕获异常，
+     *    单个损坏句柄绝不阻断其余旧句柄的清理。
      */
     static List<String> unhookStaleHandles(
-            List<XposedInterface.HookHandle> oldHandles, Set<String> activeHookIds) {
+            List<XposedInterface.HookHandle> oldHandles,
+            Map<String, Executable> activeHooksById) {
         List<String> unhooked = new ArrayList<>();
         if (oldHandles == null || oldHandles.isEmpty()) {
-            return unhooked;
-        }
-        if (activeHookIds == null || activeHookIds.isEmpty()) {
-            EventLogBuffer.log("skip unhooking stale handles: new generation mounted 0 hooks (oldCount="
-                    + oldHandles.size() + ")");
             return unhooked;
         }
         for (XposedInterface.HookHandle handle : oldHandles) {
@@ -466,14 +502,22 @@ public class AutoRepairEntry extends XposedModule {
                 continue;
             }
             String id = null;
+            Executable oldExec = null;
             try {
                 id = handle.getId();
             } catch (Throwable ignored) {
             }
-            if (id != null && activeHookIds.contains(id)) {
-                continue;
+            try {
+                oldExec = handle.getExecutable();
+            } catch (Throwable ignored) {
             }
-            String label = id != null && !id.isEmpty() ? id : String.valueOf(handle.getExecutable());
+            if (id != null && activeHooksById != null && activeHooksById.containsKey(id)) {
+                Executable activeExec = activeHooksById.get(id);
+                if (activeExec == null || oldExec == null || activeExec.equals(oldExec)) {
+                    continue;
+                }
+            }
+            String label = id != null && !id.isEmpty() ? id : String.valueOf(oldExec);
             try {
                 handle.unhook();
                 unhooked.add(label);
@@ -482,6 +526,19 @@ public class AutoRepairEntry extends XposedModule {
             }
         }
         return unhooked;
+    }
+
+    /** 兼容仅传入 ID 集合的旧调用签名：转为 null Executable 映射复用同一清理逻辑。 */
+    static List<String> unhookStaleHandles(
+            List<XposedInterface.HookHandle> oldHandles, Set<String> activeHookIds) {
+        if (activeHookIds == null || activeHookIds.isEmpty()) {
+            return unhookStaleHandles(oldHandles, Collections.<String, Executable>emptyMap());
+        }
+        Map<String, Executable> map = new LinkedHashMap<>(activeHookIds.size());
+        for (String id : activeHookIds) {
+            map.put(id, null);
+        }
+        return unhookStaleHandles(oldHandles, map);
     }
 
     private static String readInstalledProbeFingerprint() {
@@ -545,6 +602,10 @@ public class AutoRepairEntry extends XposedModule {
                     } catch (InterruptedException e) {
                         Thread.currentThread().interrupt();
                     }
+                    if (thread.isAlive()) {
+                        EventLogBuffer.log("hot reload warning: old HandlerThread still alive after "
+                                + HOT_RELOAD_JOIN_TIMEOUT_MS + "ms join");
+                    }
                 }
             } catch (Throwable ignored) {
             }
@@ -582,6 +643,7 @@ public class AutoRepairEntry extends XposedModule {
 
     private static void clearInMemoryStateForHotReload() {
         sInstalled = false;
+        sCoreHooksMounted = false;
         sScanPending = false;
         sHeartbeatRetryPending = false;
         sPowerSaveInitialized = false;
@@ -589,6 +651,7 @@ public class AutoRepairEntry extends XposedModule {
         sLastDebugKillAt = 0L;
         sLastDebugCmdValue = null;
         sMountedHookIds.clear();
+        sMountedHooksById.clear();
         sMountedRedirectHooks = "";
         sStarterRequestField = null;
         sRequestIntentField = null;
@@ -628,35 +691,50 @@ public class AutoRepairEntry extends XposedModule {
      *    {@code param.getOldHookHandles()} 包含挂在 {@code framework.jar} 类
      *    （{@code android.content.ContentProvider$Transport}，其加载器为 {@code BootClassLoader}）的防检测句柄，
      *    以及挂在 {@code services.jar} 类（{@code com.android.server.*}，其加载器为 {@code PathClassLoader}）的保活句柄。
-     *    此前直接取 {@code oldHookHandles} 的第一个非空 ClassLoader，一旦哈希顺序把
-     *    {@code a11y_hide_transport_call_0} 排在首位，就会拿到 {@code BootClassLoader}，随后
+     *    此前直接取 {@code oldHookHandles} 的第一个非空 ClassLoader，一旦迭代顺序把
+     *    {@code Transport.call} 排在首位，就会拿到 {@code BootClassLoader}，随后
      *    {@code loadClass(AccessibilityServiceConnection)} 必然抛出 {@code ClassNotFoundException}，
-     *    导致热重载全部 11 个钩子挂载失败。
+     *    导致热重载全部钩子挂载失败。
      * <p>2. 前置假设与判断边界：
-     *    按可信度依次收集候选加载器（旧代保存的 {@code sClassLoader} → 已捕获连接实例的 ClassLoader
-     *    → {@code com.android.server.*} 旧句柄 ClassLoader → 其他旧句柄 ClassLoader → 线程/系统 ClassLoader），
-     *    并实际调用 {@code Class.forName(CONNECTION_CLASS, false, cl)} 验明正身。
+     *    - 按可信度依次收集候选加载器（旧代保存的 {@code sClassLoader} → 全部已知连接与已观测
+     *      {@code UserState} 采样类的 ClassLoader → {@code com.android.server.*} 旧句柄 ClassLoader
+     *      → 其他旧句柄 ClassLoader → 线程/系统 ClassLoader）；
+     *    - 逐个句柄独立捕获反射异常，并实际调用 {@code Class.forName(CONNECTION_CLASS, false, cl)} 验明正身；
+     *    - 若已继承连接实例，优先选中 {@code loadedClass.isInstance(sampleConn)} 成立的加载器。
      * <p>3. 兜底补偿策略：
-     *    若全部候选均无法加载 {@link #CONNECTION_CLASS}（极端 ROM 改名），回退首个非空候选并由外层记录异常，
-     *    且配合 {@link #unhookStaleHandles} 熔断保护避免卸载全部旧代句柄。
+     *    若全部候选均无法加载 {@link #CONNECTION_CLASS}，返回 {@code null} 并把候选失败原因写入诊断缓冲，
+     *    绝不返回已知无效的 {@code BootClassLoader} 污染 {@link ModuleConfigStore} 缓存。
      */
     private static ClassLoader resolveHotReloadClassLoader(
-            XposedModuleInterface.HotReloadedParam param) {
+            XposedModuleInterface.HotReloadedParam param, StringBuilder diagOut) {
         List<ClassLoader> candidates = new ArrayList<>();
         addUniqueClassLoader(candidates, ModuleConfigStore.getClassLoader());
-        addUniqueClassLoader(candidates, AmsInspector.findConnectionClassLoader());
+        for (ClassLoader connLoader : AmsInspector.findConnectionClassLoaders()) {
+            addUniqueClassLoader(candidates, connLoader);
+        }
         if (param != null && param.getOldHookHandles() != null) {
             List<ClassLoader> otherHandleLoaders = new ArrayList<>();
             for (XposedInterface.HookHandle handle : param.getOldHookHandles()) {
-                if (handle == null || handle.getExecutable() == null) {
+                if (handle == null) {
                     continue;
                 }
-                Class<?> decl = handle.getExecutable().getDeclaringClass();
-                ClassLoader cl = decl.getClassLoader();
-                if (decl.getName().startsWith("com.android.server.")) {
-                    addUniqueClassLoader(candidates, cl);
-                } else {
-                    addUniqueClassLoader(otherHandleLoaders, cl);
+                try {
+                    Executable exec = handle.getExecutable();
+                    if (exec == null) {
+                        continue;
+                    }
+                    Class<?> decl = exec.getDeclaringClass();
+                    if (decl == null) {
+                        continue;
+                    }
+                    ClassLoader cl = decl.getClassLoader();
+                    if (decl.getName().startsWith("com.android.server.")) {
+                        addUniqueClassLoader(candidates, cl);
+                    } else {
+                        addUniqueClassLoader(otherHandleLoaders, cl);
+                    }
+                } catch (Throwable t) {
+                    EventLogBuffer.log("inspect oldHookHandle ClassLoader failed: " + t);
                 }
             }
             for (ClassLoader cl : otherHandleLoaders) {
@@ -665,7 +743,11 @@ public class AutoRepairEntry extends XposedModule {
         }
         addUniqueClassLoader(candidates, Thread.currentThread().getContextClassLoader());
         addUniqueClassLoader(candidates, ClassLoader.getSystemClassLoader());
-        return pickServicesClassLoader(candidates, CONNECTION_CLASS);
+        return pickServicesClassLoader(
+                candidates,
+                CONNECTION_CLASS,
+                AmsInspector.snapshotConnectionsForHotReload(),
+                diagOut);
     }
 
     private static void addUniqueClassLoader(List<ClassLoader> list, ClassLoader cl) {
@@ -675,52 +757,113 @@ public class AutoRepairEntry extends XposedModule {
     }
 
     /**
-     * 从候选 ClassLoader 列表中选出首个能实际加载 {@code requiredClassName} 的加载器（纯逻辑，供单测回归）。
+     * 从候选 ClassLoader 列表中选出能实际加载 {@code requiredClassName} 的加载器（纯逻辑，供单测回归）。
      *
-     * <p>优先过滤掉无法加载 {@code services.jar} 目标类的 {@code BootClassLoader} 等父加载器；
-     * 若无一命中则回退首个非空候选，保证调用方行为确定。
+     * <p>1. 解决场景：过滤掉 {@code BootClassLoader} 等无法加载 {@code services.jar} 目标类的加载器；
+     * <p>2. 前置边界：当全部候选均无法加载目标类时返回 {@code null}，绝不回退到已知无效的候选加载器，
+     *    避免把 {@code BootClassLoader} 当成有效加载器写进持久化缓存。
      */
     static ClassLoader pickServicesClassLoader(List<ClassLoader> candidates,
             String requiredClassName) {
-        if (candidates == null || candidates.isEmpty()) {
-            return ClassLoader.getSystemClassLoader();
+        return pickServicesClassLoader(candidates, requiredClassName, null, null);
+    }
+
+    static ClassLoader pickServicesClassLoader(
+            List<ClassLoader> candidates,
+            String requiredClassName,
+            Collection<?> sampleInstances,
+            StringBuilder diagOut) {
+        if (candidates == null || candidates.isEmpty()
+                || requiredClassName == null || requiredClassName.isEmpty()) {
+            return null;
         }
-        ClassLoader firstNonNull = null;
+        ClassLoader fallbackLoadable = null;
+        boolean hasSamples = sampleInstances != null && !sampleInstances.isEmpty();
         for (ClassLoader cl : candidates) {
             if (cl == null) {
                 continue;
             }
-            if (firstNonNull == null) {
-                firstNonNull = cl;
-            }
-            if (requiredClassName != null && !requiredClassName.isEmpty()) {
-                try {
-                    Class.forName(requiredClassName, false, cl);
+            try {
+                Class<?> resolved = Class.forName(requiredClassName, false, cl);
+                if (!hasSamples) {
                     return cl;
-                } catch (Throwable ignored) {
+                }
+                for (Object sample : sampleInstances) {
+                    if (sample != null && resolved.isInstance(sample)) {
+                        return cl;
+                    }
+                }
+                if (fallbackLoadable == null) {
+                    fallbackLoadable = cl;
+                }
+            } catch (Throwable t) {
+                if (diagOut != null) {
+                    if (diagOut.length() > 0) {
+                        diagOut.append("; ");
+                    }
+                    diagOut.append(cl.getClass().getSimpleName())
+                            .append("->")
+                            .append(t.getClass().getSimpleName());
                 }
             }
         }
-        return firstNonNull != null ? firstNonNull : ClassLoader.getSystemClassLoader();
+        return fallbackLoadable;
     }
 
-    private synchronized void initAndInstall(ClassLoader classLoader, boolean isHotReload) {
-        if (sInstalled) {
-            return;
-        }
-        sInstalled = true;
-        sModuleInstance = this;
-        if (classLoader != null) {
-            ModuleConfigStore.setClassLoader(classLoader);
+    private static boolean canLoadClass(ClassLoader cl, String className) {
+        if (cl == null || className == null || className.isEmpty()) {
+            return false;
         }
         try {
-            installHooks(classLoader, isHotReload);
-        } catch (Throwable t) {
-            EventLogBuffer.log("install failed: " + t);
+            Class.forName(className, false, cl);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
         }
     }
 
-    private void installHooks(ClassLoader classLoader, boolean isHotReload) {
+    /** 单次 Hook 挂载执行结果，供 {@code initAndInstall} 与 {@code onHotReloaded} 精确判定成功或降级。 */
+    private static final class InstallResult {
+        final int mountedCount;
+        final boolean coreMounted;
+        final String failureReason;
+
+        InstallResult(int mountedCount, boolean coreMounted, String failureReason) {
+            this.mountedCount = mountedCount;
+            this.coreMounted = coreMounted;
+            this.failureReason = failureReason == null ? "" : failureReason;
+        }
+    }
+
+    private synchronized InstallResult initAndInstall(ClassLoader classLoader, boolean isHotReload) {
+        if (sInstalled && sCoreHooksMounted) {
+            return new InstallResult(sMountedHookIds.size(), true, "");
+        }
+        sModuleInstance = this;
+        sRetired = false;
+
+        // 1. 先幂等启动运行期资源（HandlerThread / Receiver / Observer 调度），避免失败重试时重复建线程
+        ensureRuntimeResourcesStarted(isHotReload);
+
+        // 2. 仅当 classLoader 通过 CONNECTION_CLASS 加载校验后才写入缓存，防止 BootClassLoader 污染 sClassLoader
+        boolean validLoader = canLoadClass(classLoader, CONNECTION_CLASS);
+        if (validLoader) {
+            ModuleConfigStore.setClassLoader(classLoader);
+        }
+
+        // 3. 执行 Hook 挂载，只有核心保活钩子完整挂齐才置 sInstalled=true；失败时允许后续回调或同指纹热重载自愈
+        InstallResult result = installAllHooks(validLoader ? classLoader : null, isHotReload);
+        sCoreHooksMounted = result.coreMounted;
+        sInstalled = result.coreMounted;
+        return result;
+    }
+
+    private void ensureRuntimeResourcesStarted(boolean isHotReload) {
+        HandlerThread existingThread = sHandlerThread;
+        Handler existingHandler = sHandler;
+        if (existingThread != null && existingThread.isAlive() && existingHandler != null) {
+            return;
+        }
         try {
             HandlerThread thread = new HandlerThread("A11yAutoRepair");
             // system_server 的默认未捕获异常处理器会直接杀死整机系统进程。
@@ -749,13 +892,27 @@ public class AutoRepairEntry extends XposedModule {
         } catch (Throwable t) {
             EventLogBuffer.log("handler thread init skipped or failed: " + t);
         }
+    }
+
+    private InstallResult installAllHooks(ClassLoader classLoader, boolean isHotReload) {
+        // 先清空旧记录，确保无论 classLoader == null 还是中途失败，都不会残留脏的挂载状态
+        sMountedHookIds.clear();
+        sMountedHooksById.clear();
+        sMountedRedirectHooks = "";
+        sCoreHooksMounted = false;
 
         if (classLoader == null) {
-            return;
+            String reason = "invalid_or_null_services_classloader";
+            if (!isHotReload) {
+                EventLogBuffer.event("失败", "Hook 挂载跳过: 未找到可加载 services.jar 的 ClassLoader");
+            } else {
+                EventLogBuffer.log("hook re-bind skipped during hot reload: " + reason);
+            }
+            return new InstallResult(0, false, reason);
         }
 
-        sMountedHookIds.clear();
-        sMountedRedirectHooks = "";
+        Map<String, Executable> mounted = new LinkedHashMap<>();
+        String failureReason = "";
 
         try {
             Class<?> connClass = classLoader.loadClass(CONNECTION_CLASS);
@@ -767,6 +924,9 @@ public class AutoRepairEntry extends XposedModule {
                         .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                         .intercept(chain -> {
                             Object result = chain.proceed();
+                            if (sRetired) {
+                                return result;
+                            }
                             boolean perf = HookPerfStats.isEnabled();
                             long t0 = perf ? System.nanoTime() : 0L;
                             postEvent(true, chain.getThisObject());
@@ -775,7 +935,7 @@ public class AutoRepairEntry extends XposedModule {
                             }
                             return result;
                         });
-                sMountedHookIds.add(HOOK_ID_BINDER_DIED);
+                mounted.put(HOOK_ID_BINDER_DIED, binderDiedMethod);
             } else {
                 EventLogBuffer.event("失败", "未找到 binderDied 方法");
             }
@@ -787,6 +947,9 @@ public class AutoRepairEntry extends XposedModule {
                         .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                         .intercept(chain -> {
                             Object result = chain.proceed();
+                            if (sRetired) {
+                                return result;
+                            }
                             boolean perf = HookPerfStats.isEnabled();
                             long t0 = perf ? System.nanoTime() : 0L;
                             postEvent(false, chain.getThisObject());
@@ -795,7 +958,7 @@ public class AutoRepairEntry extends XposedModule {
                             }
                             return result;
                         });
-                sMountedHookIds.add(HOOK_ID_INIT_SERVICE);
+                mounted.put(HOOK_ID_INIT_SERVICE, initServiceMethod);
             } else {
                 EventLogBuffer.event("失败", "未找到 initializeService 方法");
             }
@@ -807,6 +970,9 @@ public class AutoRepairEntry extends XposedModule {
                         .setId(HOOK_ID_BIND_LOCKED)
                         .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                         .intercept(chain -> {
+                            if (sRetired) {
+                                return chain.proceed();
+                            }
                             boolean perf = HookPerfStats.isEnabled();
                             long t0 = perf ? System.nanoTime() : 0L;
                             Object conn = chain.getThisObject();
@@ -825,7 +991,7 @@ public class AutoRepairEntry extends XposedModule {
                             }
                             return chain.proceed();
                         });
-                sMountedHookIds.add(HOOK_ID_BIND_LOCKED);
+                mounted.put(HOOK_ID_BIND_LOCKED, bindLockedMethod);
             }
 
             Method unbindLockedMethod = AmsInspector.findMethod(connClass, "unbindLocked");
@@ -834,6 +1000,9 @@ public class AutoRepairEntry extends XposedModule {
                         .setId(HOOK_ID_UNBIND_LOCKED)
                         .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                         .intercept(chain -> {
+                            if (sRetired) {
+                                return chain.proceed();
+                            }
                             boolean perf = HookPerfStats.isEnabled();
                             long t0 = perf ? System.nanoTime() : 0L;
                             Object conn = chain.getThisObject();
@@ -852,24 +1021,35 @@ public class AutoRepairEntry extends XposedModule {
                             }
                             return chain.proceed();
                         });
-                sMountedHookIds.add(HOOK_ID_UNBIND_LOCKED);
+                mounted.put(HOOK_ID_UNBIND_LOCKED, unbindLockedMethod);
             }
 
             // 系统无障碍设置跳转拦截、防无障碍检测与调试级按键派发观测：独立安装，挂载失败不影响服务保活主链路
-            installAccessibilitySettingsRedirect(classLoader);
-            AccessibilityHideGuard.installHooks(this, classLoader, sMountedHookIds);
-            installKeyEventTraceHooks(classLoader, connClass);
+            installAccessibilitySettingsRedirect(classLoader, mounted);
+            AccessibilityHideGuard.installHooks(this, classLoader, mounted);
+            installKeyEventTraceHooks(classLoader, connClass, mounted);
 
             if (!isHotReload) {
                 EventLogBuffer.event("配置", "Modern API 102 模块已加载");
             }
         } catch (Throwable t) {
+            failureReason = t.getClass().getSimpleName()
+                    + (t.getMessage() == null ? "" : (": " + t.getMessage()));
             if (!isHotReload) {
                 EventLogBuffer.event("失败", "Hook 挂载异常: " + t);
             } else {
                 EventLogBuffer.log("hook re-bind skipped or failed during hot reload: " + t);
             }
         }
+
+        sMountedHooksById.putAll(mounted);
+        sMountedHookIds.addAll(mounted.keySet());
+        boolean coreMounted = mounted.containsKey(HOOK_ID_BINDER_DIED)
+                && mounted.containsKey(HOOK_ID_INIT_SERVICE);
+        if (!coreMounted && failureReason.isEmpty()) {
+            failureReason = "missing_core_hooks";
+        }
+        return new InstallResult(mounted.size(), coreMounted, failureReason);
     }
 
     /**
@@ -886,8 +1066,9 @@ public class AutoRepairEntry extends XposedModule {
      * <p>3. 兜底补偿策略：任何类加载、方法查找或反射异常均捕获并降级跳过，绝不影响输入事件正常派发
      *    及服务保活主链路。
      */
-    private void installKeyEventTraceHooks(ClassLoader classLoader, Class<?> connClass) {
-        int mounted = 0;
+    private void installKeyEventTraceHooks(ClassLoader classLoader, Class<?> connClass,
+            Map<String, Executable> mounted) {
+        int mountedCount = 0;
         try {
             Method onKeyEventMethod = AmsInspector.findMethod(
                     connClass, "onKeyEvent", KeyEvent.class, int.class);
@@ -897,7 +1078,7 @@ public class AutoRepairEntry extends XposedModule {
                         .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                         .intercept(chain -> {
                             Object res = chain.proceed();
-                            if (!ModuleConfigStore.isDebugCacheEnabled()) {
+                            if (sRetired || !ModuleConfigStore.isDebugCacheEnabled()) {
                                 return res;
                             }
                             long t0 = System.nanoTime();
@@ -929,8 +1110,8 @@ public class AutoRepairEntry extends XposedModule {
                             HookPerfStats.KEY_ON_KEY_EVENT.record(System.nanoTime() - t0, worked);
                             return res;
                         });
-                sMountedHookIds.add(HOOK_ID_ON_KEY_EVENT);
-                mounted++;
+                mounted.put(HOOK_ID_ON_KEY_EVENT, onKeyEventMethod);
+                mountedCount++;
             }
         } catch (Throwable t) {
             EventLogBuffer.log("hook onKeyEvent failed: " + t);
@@ -944,7 +1125,7 @@ public class AutoRepairEntry extends XposedModule {
                         .setId(HOOK_ID_KEY_RESULT)
                         .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                         .intercept(chain -> {
-                            if (ModuleConfigStore.isDebugCacheEnabled()) {
+                            if (!sRetired && ModuleConfigStore.isDebugCacheEnabled()) {
                                 long t0 = System.nanoTime();
                                 try {
                                     Object conn = chain.getThisObject();
@@ -966,8 +1147,8 @@ public class AutoRepairEntry extends XposedModule {
                             }
                             return chain.proceed();
                         });
-                sMountedHookIds.add(HOOK_ID_KEY_RESULT);
-                mounted++;
+                mounted.put(HOOK_ID_KEY_RESULT, setResultMethod);
+                mountedCount++;
             }
         } catch (Throwable t) {
             EventLogBuffer.log("hook setOnKeyEventResult failed: " + t);
@@ -982,7 +1163,7 @@ public class AutoRepairEntry extends XposedModule {
                         .setId(HOOK_ID_KEY_TIMEOUT)
                         .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                         .intercept(chain -> {
-                            if (ModuleConfigStore.isDebugCacheEnabled()) {
+                            if (!sRetired && ModuleConfigStore.isDebugCacheEnabled()) {
                                 long t0 = System.nanoTime();
                                 boolean worked = false;
                                 try {
@@ -1023,14 +1204,14 @@ public class AutoRepairEntry extends XposedModule {
                             }
                             return chain.proceed();
                         });
-                sMountedHookIds.add(HOOK_ID_KEY_TIMEOUT);
-                mounted++;
+                mounted.put(HOOK_ID_KEY_TIMEOUT, handleMessageMethod);
+                mountedCount++;
             }
         } catch (Throwable t) {
             EventLogBuffer.log("hook KeyEventDispatcher.handleMessage failed: " + t);
         }
 
-        EventLogBuffer.log("[配置] 按键派发观测钩子已挂载 (" + mounted + "/3)");
+        EventLogBuffer.log("[配置] 按键派发观测钩子已挂载 (" + mountedCount + "/3)");
     }
 
     /**
@@ -1050,7 +1231,8 @@ public class AutoRepairEntry extends XposedModule {
      *   <li>钩子内部任何异常都按原 Intent 放行，绝不因为一次界面跳转导致 system_server 异常。</li>
      * </ul>
      */
-    private void installAccessibilitySettingsRedirect(ClassLoader classLoader) {
+    private void installAccessibilitySettingsRedirect(
+            ClassLoader classLoader, Map<String, Executable> mountedHooks) {
         try {
             int mounted = 0;
             List<String> mountedNames = new ArrayList<>();
@@ -1062,7 +1244,7 @@ public class AutoRepairEntry extends XposedModule {
                 if (execute != null) {
                     executeMounted = installActivityStarterExecuteHook(execute);
                     if (executeMounted) {
-                        sMountedHookIds.add(HOOK_ID_REDIRECT_SETTINGS + "_execute");
+                        mountedHooks.put(HOOK_ID_REDIRECT_SETTINGS + "_execute", execute);
                         mountedNames.add("execute");
                         mounted++;
                     }
@@ -1081,10 +1263,11 @@ public class AutoRepairEntry extends XposedModule {
                     EventLogBuffer.log("load ActivityStartController failed: " + t);
                 }
                 for (int i = 0; i < obtainStarters.size(); i++) {
+                    Method target = obtainStarters.get(i);
                     String hookId = HOOK_ID_REDIRECT_SETTINGS + "_obtain_" + i;
                     String hookSource = "obtain_" + i;
-                    if (installIntentRedirectHook(obtainStarters.get(i), hookId, hookSource)) {
-                        sMountedHookIds.add(hookId);
+                    if (installIntentRedirectHook(target, hookId, hookSource)) {
+                        mountedHooks.put(hookId, target);
                         mountedNames.add(hookSource);
                         mounted++;
                     }
@@ -1102,7 +1285,7 @@ public class AutoRepairEntry extends XposedModule {
                         String hookSource = "atms_" + mounted;
                         String hookId = HOOK_ID_REDIRECT_SETTINGS + "_" + hookSource;
                         if (installIntentRedirectHook(method, hookId, hookSource)) {
-                            sMountedHookIds.add(hookId);
+                            mountedHooks.put(hookId, method);
                             mountedNames.add(hookSource);
                             mounted++;
                         }
@@ -1138,6 +1321,9 @@ public class AutoRepairEntry extends XposedModule {
                     .setId(HOOK_ID_REDIRECT_SETTINGS + "_execute")
                     .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                     .intercept(chain -> {
+                        if (sRetired) {
+                            return chain.proceed();
+                        }
                         boolean perf = HookPerfStats.isEnabled();
                         long t0 = perf ? System.nanoTime() : 0L;
                         boolean intercepted = false;
@@ -1216,6 +1402,9 @@ public class AutoRepairEntry extends XposedModule {
                     .setId(hookId)
                     .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                     .intercept(chain -> {
+                        if (sRetired) {
+                            return chain.proceed();
+                        }
                         int intentIndex = -1;
                         List<Object> args;
                         try {
@@ -1351,7 +1540,10 @@ public class AutoRepairEntry extends XposedModule {
             EventLogBuffer.log("[拦截] 非主用户无障碍设置跳转放行: userId=" + userId);
             return false;
         }
-        postSystemManagerLaunch();
+        if (!postSystemManagerLaunch()) {
+            // 退休态或模块 Handler 未就绪时绝不吞掉原跳转，放行系统默认无障碍设置页
+            return false;
+        }
         postRedirectLog(hookSource);
         return true;
     }
@@ -1373,14 +1565,28 @@ public class AutoRepairEntry extends XposedModule {
         }
     }
 
-    private static void postSystemManagerLaunch() {
-        Handler handler = sHandler;
-        Runnable task = AutoRepairEntry::startManagerAsSystem;
-        if (handler != null) {
-            handler.post(task);
-        } else {
-            task.run();
+    /**
+     * 通过模块专用 {@code HandlerThread} 异步以 system 身份启动管理器。
+     *
+     * <p>1. 解决的真实场景与系统死锁/重入风险：
+     *    本方法在 {@code ActivityStarter.execute()} 内部调用（持有 ATMS / WM 关键锁链）。
+     *    热重载退休阶段或线程未就绪时 {@code sHandler == null}，若同步回退到 {@code task.run()}，
+     *    会在当前系统线程内重入 {@code context.startActivity()}，引发锁重入/阻塞甚至吞掉用户的跳转请求。
+     * <p>2. 前置假设与判断边界：
+     *    仅当当前代未退休（{@code !sRetired}）且 {@code sHandler != null} 时才异步投递；
+     *    否则返回 {@code false}，由外层原样放行原始系统设置跳转。
+     * <p>3. 兜底补偿策略：投递失败或已退休时绝不静默吞掉跳转，保障用户始终可正常进入无障碍设置。
+     */
+    static boolean postSystemManagerLaunch() {
+        if (sRetired) {
+            return false;
         }
+        Handler handler = sHandler;
+        if (handler == null) {
+            EventLogBuffer.log("[拦截] 模块 Handler 未就绪，放行原始无障碍设置跳转以避免同步重入 startActivity");
+            return false;
+        }
+        return handler.post(AutoRepairEntry::startManagerAsSystem);
     }
 
     /**
@@ -1456,7 +1662,7 @@ public class AutoRepairEntry extends XposedModule {
     }
 
     private static void postEvent(boolean died, Object connection) {
-        if (connection == null) {
+        if (sRetired || connection == null) {
             return;
         }
         try {
@@ -3032,6 +3238,7 @@ public class AutoRepairEntry extends XposedModule {
     }
 
     static void resetForTesting() {
+        sRetired = false;
         stopActiveResourcesForHotReload();
         clearInMemoryStateForHotReload();
         ModuleConfigStore.resetForTesting();
@@ -3044,6 +3251,18 @@ public class AutoRepairEntry extends XposedModule {
         sLastHotReloadAt = 0L;
         sManagerLaunchable = true;
         sManagerCheckedAt = 0L;
+    }
+
+    static void setRetiredForTesting(boolean retired) {
+        sRetired = retired;
+    }
+
+    static boolean isInstalledForTesting() {
+        return sInstalled;
+    }
+
+    static boolean isCoreHooksMountedForTesting() {
+        return sCoreHooksMounted;
     }
 
     static void setEventSessionForTesting(String session) {

@@ -1632,7 +1632,7 @@ public class AutoRepairEntryTest {
     }
 
     @Test
-    public void pickServicesClassLoader_skipsBootLikeLoaderThatCannotLoadTargetServiceClass() {
+    public void pickServicesClassLoader_skipsBootLikeLoaderAndReturnsNullWhenAllInvalid() {
         // 模拟真我 RMX8899 热重载现场：首个候选是无法加载 services.jar 类的 BootClassLoader，
         // 第二个候选才是持有目标类的 services.jar ClassLoader，必须跳过前者选中后者。
         ClassLoader bootLike = new ClassLoader(null) {
@@ -1648,46 +1648,221 @@ public class AutoRepairEntryTest {
                 AutoRepairEntry.class.getName());
         assertSame(servicesLike, picked);
 
-        // 所有候选均无法加载目标类时，兜底返回首个非空候选
+        // 带 sampleInstance 校验时，能够加载且 isInstance 匹配应直接命中
+        StringBuilder okDiag = new StringBuilder();
+        ClassLoader pickedWithSample = AutoRepairEntry.pickServicesClassLoader(
+                Arrays.asList(bootLike, servicesLike),
+                AutoRepairEntry.class.getName(),
+                Collections.singletonList(new AutoRepairEntry()),
+                okDiag);
+        assertSame(servicesLike, pickedWithSample);
+
+        // 所有候选均无法加载目标类时必须返回 null（绝不返回已知无效的 BootClassLoader 污染缓存）
+        StringBuilder failDiag = new StringBuilder();
         ClassLoader fallback = AutoRepairEntry.pickServicesClassLoader(
                 Arrays.asList(null, bootLike),
-                "com.nonexistent.RomRenamedClass");
-        assertSame(bootLike, fallback);
+                "com.nonexistent.RomRenamedClass",
+                null,
+                failDiag);
+        assertNull(fallback);
+        assertTrue("失败诊断应包含候选加载器异常信息", failDiag.toString().contains("ClassNotFoundException"));
     }
 
     @Test
-    public void unhookStaleHandles_skipsUnhookingWhenNewGenerationMountedZeroHooks() {
-        // 回归保护：若热重载新代挂载失败导致 activeHookIds 为空，严禁把旧代所有 Hook 全部卸载
-        List<String> unhookedOrder = new ArrayList<>();
+    public void unhookStaleHandles_unhooksRetiredHandlesOnZeroMountAndChecksExecutablePair()
+            throws Exception {
+        java.lang.reflect.Method methodA = Object.class.getMethod("toString");
+        java.lang.reflect.Method methodB = Object.class.getMethod("hashCode");
+
+        // 1. 当新代 0 挂载（activeHooksById 为空或 null）时，必须卸载所有退休旧句柄，杜绝僵尸 Hook 残留
+        List<String> unhookedOnZero = new ArrayList<>();
         XposedInterface.HookHandle oldHide = new FakeHookHandle(
-                AccessibilityHideGuard.HOOK_ID_ADD_CLIENT, false, unhookedOrder);
+                AccessibilityHideGuard.HOOK_ID_ADD_CLIENT, methodA, false, false, unhookedOnZero);
         XposedInterface.HookHandle oldRepair = new FakeHookHandle(
-                AutoRepairEntry.HOOK_ID_BINDER_DIED, false, unhookedOrder);
+                AutoRepairEntry.HOOK_ID_BINDER_DIED, methodB, false, false, unhookedOnZero);
 
         List<String> resEmpty = AutoRepairEntry.unhookStaleHandles(
-                Arrays.asList(oldHide, oldRepair), Collections.<String>emptySet());
-        List<String> resNull = AutoRepairEntry.unhookStaleHandles(
-                Arrays.asList(oldHide, oldRepair), null);
+                Arrays.asList(oldHide, oldRepair),
+                Collections.<String, java.lang.reflect.Executable>emptyMap());
+        assertEquals(2, resEmpty.size());
+        assertEquals(Arrays.asList(
+                AccessibilityHideGuard.HOOK_ID_ADD_CLIENT,
+                AutoRepairEntry.HOOK_ID_BINDER_DIED), unhookedOnZero);
 
-        assertTrue(resEmpty.isEmpty());
-        assertTrue(resNull.isEmpty());
-        assertTrue(unhookedOrder.isEmpty());
+        // 2. 相同 id 且 Executable 一致 -> 保留；相同 id 但 Executable 不同 -> 卸载；损坏句柄异常需被隔离
+        List<String> unhookedMixed = new ArrayList<>();
+        XposedInterface.HookHandle keptSamePair = new FakeHookHandle(
+                "hook_same", methodA, false, false, unhookedMixed);
+        XposedInterface.HookHandle staleDiffExec = new FakeHookHandle(
+                "hook_diff_exec", methodA, false, false, unhookedMixed);
+        XposedInterface.HookHandle brokenInspect = new FakeHookHandle(
+                "hook_broken", methodB, true, true, unhookedMixed);
+        XposedInterface.HookHandle staleOther = new FakeHookHandle(
+                "hook_removed", methodB, false, false, unhookedMixed);
+
+        Map<String, java.lang.reflect.Executable> activeMap = new HashMap<>();
+        activeMap.put("hook_same", methodA);
+        activeMap.put("hook_diff_exec", methodB);
+
+        List<String> resMixed = AutoRepairEntry.unhookStaleHandles(
+                Arrays.asList(keptSamePair, staleDiffExec, brokenInspect, staleOther), activeMap);
+        assertEquals(Arrays.asList("hook_diff_exec", "hook_removed"), resMixed);
+        assertEquals(Arrays.asList("hook_diff_exec", "hook_removed"), unhookedMixed);
+    }
+
+    @Test
+    public void shouldAllowHotReload_allowsSameFingerprintWhenPreviousGenerationFailed() {
+        // 指纹一致且核心 Hook 完整挂载 -> 跳过热重载以节省匿名 Dex 内存
+        assertFalse(RepairPolicy.shouldAllowHotReload(
+                "a1b2c3d4e5f60718", "a1b2c3d4e5f60718", true, 11));
+        // 指纹一致但核心 Hook 未挂齐或 0 挂载 -> 必须放行同指纹覆盖安装以自愈
+        assertTrue(RepairPolicy.shouldAllowHotReload(
+                "a1b2c3d4e5f60718", "a1b2c3d4e5f60718", false, 0));
+        assertTrue(RepairPolicy.shouldAllowHotReload(
+                "a1b2c3d4e5f60718", "a1b2c3d4e5f60718", false, 3));
+        assertTrue(RepairPolicy.shouldAllowHotReload(
+                "a1b2c3d4e5f60718", "a1b2c3d4e5f60718", true, 0));
+        // 指纹变更 -> 始终放行
+        assertTrue(RepairPolicy.shouldAllowHotReload(
+                "a1b2c3d4e5f60718", "ffffffff00000001", true, 11));
+    }
+
+    @Test
+    public void postSystemManagerLaunch_neverRunsSynchronouslyWhenRetiredOrHandlerMissing() {
+        // 默认测试态 sHandler == null：必须返回 false 放行原跳转，绝不同步触发 startActivity
+        assertFalse(AutoRepairEntry.postSystemManagerLaunch());
+
+        AutoRepairEntry.setRetiredForTesting(true);
+        assertFalse(AutoRepairEntry.postSystemManagerLaunch());
+    }
+
+    @Test
+    public void onHotReloaded_zeroMountDoesNotStickInstalledOrPoisonClassLoaderOrClaimSuccess() {
+        // 模拟无效候选（JVM 下无法加载 Android services.jar 的 AccessibilityServiceConnection）
+        ClassLoader bootLike = new ClassLoader(null) {
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                throw new ClassNotFoundException(name);
+            }
+        };
+        List<String> unhookedSink = new ArrayList<>();
+        XposedInterface.HookHandle oldHandle = new FakeHookHandle(
+                AutoRepairEntry.HOOK_ID_BINDER_DIED, null, false, false, unhookedSink);
+
+        AutoRepairEntry entry = new AutoRepairEntry();
+        entry.onHotReloaded(new XposedModuleInterface.HotReloadedParam() {
+            @Override
+            public boolean isSystemServer() {
+                return true;
+            }
+
+            @Override
+            public String getProcessName() {
+                return "system_server";
+            }
+
+            @Override
+            public Bundle getExtras() {
+                return null;
+            }
+
+            @Override
+            public Object getSavedInstanceState() {
+                Map<String, Object> saved = new HashMap<>();
+                saved.put(AutoRepairEntry.STATE_CLASS_LOADER, bootLike);
+                return saved;
+            }
+
+            @Override
+            public List<XposedInterface.HookHandle> getOldHookHandles() {
+                return Collections.singletonList(oldHandle);
+            }
+        });
+
+        assertFalse("挂载失败后 sInstalled 不得卡死在 true", AutoRepairEntry.isInstalledForTesting());
+        assertFalse("挂载失败后核心 Hook 标志应为 false", AutoRepairEntry.isCoreHooksMountedForTesting());
+        assertEquals("退休旧代句柄必须全部被卸载",
+                Collections.singletonList(AutoRepairEntry.HOOK_ID_BINDER_DIED), unhookedSink);
+
+        // 即使旧代句柄数为 0 且新代挂载数为 0（0/0），也不得误报“模块已热重载生效”
+        AutoRepairEntry.resetForTesting();
+        entry.onHotReloaded(new XposedModuleInterface.HotReloadedParam() {
+            @Override
+            public boolean isSystemServer() {
+                return true;
+            }
+
+            @Override
+            public String getProcessName() {
+                return "system_server";
+            }
+
+            @Override
+            public Bundle getExtras() {
+                return null;
+            }
+
+            @Override
+            public Object getSavedInstanceState() {
+                return null;
+            }
+
+            @Override
+            public List<XposedInterface.HookHandle> getOldHookHandles() {
+                return Collections.emptyList();
+            }
+        });
+        List<String> events = AutoRepairEntry.getEventLinesForTesting();
+        boolean sawFailureWarn = false;
+        boolean sawFakeSuccess = false;
+        for (String line : events) {
+            if (line.contains("action=hot_reload_mount_failed")) {
+                sawFailureWarn = true;
+            }
+            if (line.contains("模块已热重载生效")) {
+                sawFakeSuccess = true;
+            }
+        }
+        assertTrue("0/0 挂载失败应记录告警事件", sawFailureWarn);
+        assertFalse("0/0 挂载失败严禁误报热重载生效", sawFakeSuccess);
+        assertNull("无效加载器绝不可写入 ModuleConfigStore 缓存", ModuleConfigStore.getClassLoader());
+    }
+
+    @Test
+    public void buildTransportCallHookId_isStableBySignature() throws Exception {
+        java.lang.reflect.Method m1 = String.class.getMethod("substring", int.class, int.class);
+        String id1 = AccessibilityHideGuard.buildTransportCallHookId(m1);
+        String id2 = AccessibilityHideGuard.buildTransportCallHookId(m1);
+        assertEquals(id1, id2);
+        assertEquals(AccessibilityHideGuard.HOOK_ID_TRANSPORT_CALL_PREFIX + "2_int_int", id1);
     }
 
     private static final class FakeHookHandle implements XposedInterface.HookHandle {
         private final String id;
+        private final java.lang.reflect.Executable executable;
+        private final boolean throwOnInspect;
         private final boolean throwOnUnhook;
         private final List<String> unhookedSink;
 
         FakeHookHandle(String id, boolean throwOnUnhook, List<String> unhookedSink) {
+            this(id, null, false, throwOnUnhook, unhookedSink);
+        }
+
+        FakeHookHandle(String id, java.lang.reflect.Executable executable,
+                boolean throwOnInspect, boolean throwOnUnhook, List<String> unhookedSink) {
             this.id = id;
+            this.executable = executable;
+            this.throwOnInspect = throwOnInspect;
             this.throwOnUnhook = throwOnUnhook;
             this.unhookedSink = unhookedSink;
         }
 
         @Override
         public java.lang.reflect.Executable getExecutable() {
-            return null;
+            if (throwOnInspect) {
+                throw new IllegalStateException("mock inspect error");
+            }
+            return executable;
         }
 
         @Override
@@ -1700,6 +1875,9 @@ public class AutoRepairEntryTest {
 
         @Override
         public String getId() {
+            if (throwOnInspect) {
+                throw new IllegalStateException("mock getId error");
+            }
             return id;
         }
 

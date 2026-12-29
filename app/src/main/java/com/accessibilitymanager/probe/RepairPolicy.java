@@ -1219,6 +1219,30 @@ public final class RepairPolicy {
     }
 
     /**
+     * 综合探针指纹与当前运行代健康态，判断是否应放行 LSPosed {@code system_server} 热重载。
+     *
+     * <p>1. 解决的真实场景与 LSPosed/ART 行为：
+     *    若上一轮冷启动或热重载因 ClassLoader 异常、ROM 临时竞态导致 0 挂载或核心保活 Hook
+     *    （{@code binderDied} / {@code initializeService}）未挂齐，此时即便覆盖安装的是同指纹 APK，
+     *    若继续按“指纹相同跳过”拦截，就会把运行代永久锁死在 0 Hook 降级状态直到重启。
+     * <p>2. 前置假设与判断边界：
+     *    仅当“探针指纹完全一致”<b>且</b>“当前运行代核心 Hook 完整挂载（{@code coreHooksMounted == true}）
+     *    且已挂载总数大于 0”时，才允许跳过热重载以节省 Dex 匿名内存。
+     * <p>3. 兜底补偿策略：
+     *    一旦运行代处于未挂齐核心 Hook 或 0 挂载状态，无条件返回 {@code true} 放行热重载，
+     *    允许通过同指纹覆盖安装完成自愈。
+     */
+    static boolean shouldAllowHotReload(String runningFingerprint,
+            String installedFingerprint,
+            boolean coreHooksMounted,
+            int mountedHookCount) {
+        if (!coreHooksMounted || mountedHookCount <= 0) {
+            return true;
+        }
+        return shouldHotReloadForFingerprint(runningFingerprint, installedFingerprint);
+    }
+
+    /**
      * 规范化 {@code Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES} 的读取结果，
      * 严格区分“真实读取失败”与“设置项不存在（等价于空列表）”。
      *

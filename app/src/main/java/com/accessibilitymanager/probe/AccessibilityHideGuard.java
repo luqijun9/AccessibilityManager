@@ -13,6 +13,7 @@ import android.os.SystemClock;
 import android.provider.Settings;
 import android.view.accessibility.AccessibilityManager;
 
+import java.lang.reflect.Executable;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -1226,6 +1227,19 @@ final class AccessibilityHideGuard {
      */
     static void installHooks(XposedModule module, ClassLoader classLoader,
             Set<String> mountedHookIds) {
+        Map<String, Executable> sink = new java.util.LinkedHashMap<>();
+        installHooks(module, classLoader, sink);
+        if (mountedHookIds != null) {
+            mountedHookIds.addAll(sink.keySet());
+        }
+    }
+
+    /**
+     * 挂载防无障碍检测全部钩子，并精确登记 {@code hookId -> Executable} 映射，
+     * 供热重载按 {@code (id, Executable)} 二元组校验并卸载旧代残留句柄。
+     */
+    static void installHooks(XposedModule module, ClassLoader classLoader,
+            Map<String, Executable> mountedHooksById) {
         sMountedSummary = "";
         sMountIssues = "";
         if (module == null || classLoader == null) {
@@ -1234,8 +1248,8 @@ final class AccessibilityHideGuard {
         }
         List<String> mounted = new ArrayList<>();
         List<String> issues = new ArrayList<>();
-        installAmsHideHooks(module, classLoader, mountedHookIds, mounted, issues);
-        installTransportCallHooks(module, classLoader, mountedHookIds, mounted, issues);
+        installAmsHideHooks(module, classLoader, mountedHooksById, mounted, issues);
+        installTransportCallHooks(module, classLoader, mountedHooksById, mounted, issues);
         sMountedSummary = joinNames(mounted, ",");
         sMountIssues = joinNames(issues, "; ");
         EventLogBuffer.log("[防检测] 隐藏无障碍钩子挂载完成: "
@@ -1243,8 +1257,28 @@ final class AccessibilityHideGuard {
                 + (sMountIssues.isEmpty() ? "" : " | issues=" + sMountIssues));
     }
 
+    /**
+     * 为 {@code ContentProvider$Transport.call} 重载生成与 {@code getDeclaredMethods()} 顺序无关的稳定 Hook ID。
+     *
+     * <p>1. 解决的真实场景与 ART 行为：{@link Class#getDeclaredMethods()} 不保证跨进程或热重载后的返回顺序；
+     *    若以枚举下标 {@code _0/_1} 命名，热重载前后同一 ID 可能指向不同重载，导致旧句柄比对失准。
+     * <p>2. 前置边界：结合参数个数与全限定参数类名生成确定性 ID，确保相同重载跨代始终同名。
+     */
+    static String buildTransportCallHookId(Method method) {
+        if (method == null) {
+            return HOOK_ID_TRANSPORT_CALL_PREFIX + "unknown";
+        }
+        Class<?>[] params = method.getParameterTypes();
+        StringBuilder sb = new StringBuilder(HOOK_ID_TRANSPORT_CALL_PREFIX);
+        sb.append(params.length);
+        for (Class<?> param : params) {
+            sb.append('_').append(param == null ? "null" : param.getName());
+        }
+        return sb.toString();
+    }
+
     private static void installAmsHideHooks(XposedModule module, ClassLoader classLoader,
-            Set<String> mountedHookIds, List<String> mounted, List<String> issues) {
+            Map<String, Executable> mountedHooksById, List<String> mounted, List<String> issues) {
         final Class<?> amsClass;
         try {
             amsClass = classLoader.loadClass(AMS_CLASS);
@@ -1347,7 +1381,9 @@ final class AccessibilityHideGuard {
                             }
                             return proceedResult;
                         });
-                mountedHookIds.add(HOOK_ID_ADD_CLIENT);
+                if (mountedHooksById != null) {
+                    mountedHooksById.put(HOOK_ID_ADD_CLIENT, addClient);
+                }
                 mounted.add("addClient");
             } catch (Throwable t) {
                 issues.add("hookAddClient:" + formatShortThrowable(t));
@@ -1441,7 +1477,9 @@ final class AccessibilityHideGuard {
                             }
                             return chain.proceed();
                         });
-                mountedHookIds.add(HOOK_ID_ENABLED_LIST);
+                if (mountedHooksById != null) {
+                    mountedHooksById.put(HOOK_ID_ENABLED_LIST, getEnabledList);
+                }
                 mounted.add("getEnabledList");
             } catch (Throwable t) {
                 issues.add("hookGetEnabledList:" + formatShortThrowable(t));
@@ -1455,7 +1493,7 @@ final class AccessibilityHideGuard {
     }
 
     private static void installTransportCallHooks(XposedModule module, ClassLoader classLoader,
-            Set<String> mountedHookIds, List<String> mounted, List<String> issues) {
+            Map<String, Executable> mountedHooksById, List<String> mounted, List<String> issues) {
         final Class<?> transportClass;
         try {
             transportClass = classLoader.loadClass(TRANSPORT_CLASS);
@@ -1472,7 +1510,6 @@ final class AccessibilityHideGuard {
             EventLogBuffer.log("[防检测] 枚举 Transport 方法失败: " + t);
             return;
         }
-        int idx = 0;
         int mountedTransportCount = 0;
         for (Method m : declared) {
             if (!"call".equals(m.getName()) || !Bundle.class.equals(m.getReturnType())) {
@@ -1482,8 +1519,7 @@ final class AccessibilityHideGuard {
             if (layout == null) {
                 continue;
             }
-            final String hookId = HOOK_ID_TRANSPORT_CALL_PREFIX + idx;
-            idx++;
+            final String hookId = buildTransportCallHookId(m);
             try {
                 module.hook(m)
                         .setId(hookId)
@@ -1558,7 +1594,9 @@ final class AccessibilityHideGuard {
                             }
                             return result;
                         });
-                mountedHookIds.add(hookId);
+                if (mountedHooksById != null) {
+                    mountedHooksById.put(hookId, m);
+                }
                 mounted.add("Transport.call(" + m.getParameterTypes().length + ")");
                 mountedTransportCount++;
             } catch (Throwable t) {
