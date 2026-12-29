@@ -699,11 +699,20 @@ public class LogActivity extends AppCompatActivity {
         descMap.put("battery_warning_dismissed", "电池优化警告已忽略");
         descMap.put("current_foreground_pkg", "当前前台应用包名记录");
         descMap.put("theme", "应用UI主题");
+        descMap.put(ModuleConfig.PREF_LAST_HIDE_SELF_TEST_STATUS, "最近一次防检测自检结果");
+        descMap.put(ModuleConfig.PREF_LAST_HIDE_SELF_TEST_TIME, "最近一次防检测自检时间戳");
 
         sb.append("--- [data] SharedPreferences ---\n");
         android.content.SharedPreferences sp = getSharedPreferences("data", android.content.Context.MODE_PRIVATE);
         for (java.util.Map.Entry<String, ?> entry : sp.getAll().entrySet()) {
             String key = entry.getKey();
+            if (ModuleConfig.PREF_LAST_HIDE_SELF_TEST_DIAG.equals(key)) {
+                Object val = entry.getValue();
+                int len = val instanceof String ? ((String) val).length() : 0;
+                sb.append("最近一次防检测自检诊断 (").append(key).append("): <见下方 Last Hide Self-Test Diagnostics，长度=")
+                        .append(len).append(">\n");
+                continue;
+            }
             String desc = descMap.get(key);
             if (desc != null) {
                 sb.append(desc).append(" (").append(key).append("): ").append(entry.getValue()).append("\n");
@@ -778,7 +787,9 @@ public class LogActivity extends AppCompatActivity {
 
         fullLog.append("=============== Accessibility Service Info ===============\n\n");
         fullLog.append(accessibilityInfo);
-        fullLog.append("\n\n=============== Application Logs ===============\n\n");
+        fullLog.append("\n=============== Last Hide Self-Test Diagnostics ===============\n\n");
+        fullLog.append(ModuleConfig.readLastHideSelfTestSection(this));
+        fullLog.append("\n=============== Application Logs ===============\n\n");
         fullLog.append(logText);
         return fullLog.toString();
     }

@@ -276,7 +276,7 @@ public class AutoRepairEntry extends XposedModule {
         b.putString("framework", safeFrameworkSummary());
     }
 
-    private static String safeFrameworkSummary() {
+    static String safeFrameworkSummary() {
         AutoRepairEntry mod = sModuleInstance;
         if (mod == null) {
             return "<unknown>";

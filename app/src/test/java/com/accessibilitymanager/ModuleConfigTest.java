@@ -97,5 +97,27 @@ public class ModuleConfigTest {
                 "",
                 ModuleConfig.subtractHidePackages("com.b.app", Arrays.asList("com.b.app")));
     }
+
+    @Test
+    public void formatAndTruncateLastHideSelfTestDiag_handlesEmptyNormalAndOversizedInputs() {
+        assertEquals("尚未执行过防无障碍检测自检\n",
+                ModuleConfig.formatLastHideSelfTestSection(null, 0L, null));
+        assertEquals("尚未执行过防无障碍检测自检\n",
+                ModuleConfig.formatLastHideSelfTestSection("PASS", 1000L, "   "));
+
+        String formatted = ModuleConfig.formatLastHideSelfTestSection(
+                "ABNORMAL", 1798508676841L, "  line1\nline2  ");
+        assertTrue(formatted.contains("记录状态: ABNORMAL"));
+        assertTrue(formatted.contains("(1798508676841)"));
+        assertTrue(formatted.contains("line1\nline2"));
+
+        StringBuilder huge = new StringBuilder();
+        for (int i = 0; i < 20_000; i++) {
+            huge.append('a');
+        }
+        String truncated = ModuleConfig.truncateSavedSelfTestDiag(huge.toString());
+        assertTrue(truncated.endsWith("\n...[已截断]"));
+        assertTrue(truncated.length() < huge.length());
+    }
 }
 

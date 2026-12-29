@@ -1546,6 +1546,7 @@ public class SettingsActivity extends AppCompatActivity {
             appendHideSelfTestEnvDiag(diag, baselineEnabled, baselineEnabledCount,
                     baselineSecureInt, baselineSecureServiceCount);
             final String timeoutDiag = diag.toString();
+            ModuleConfig.saveLastHideSelfTestDiag(SettingsActivity.this, "TIMEOUT", timeoutDiag);
             new MaterialAlertDialogBuilder(SettingsActivity.this)
                     .setTitle("自检超时")
                     .setMessage(msg)
@@ -1592,6 +1593,7 @@ public class SettingsActivity extends AppCompatActivity {
             appendHideSelfTestEnvDiag(diag, baselineEnabled, baselineEnabledCount,
                     baselineSecureInt, baselineSecureServiceCount);
             final String startErrDiag = diag.toString();
+            ModuleConfig.saveLastHideSelfTestDiag(this, "START_FAILED", startErrDiag);
             new MaterialAlertDialogBuilder(this)
                     .setTitle("防检测自检失败")
                     .setMessage(errMsg)
@@ -1628,6 +1630,7 @@ public class SettingsActivity extends AppCompatActivity {
             appendHideSelfTestEnvDiag(diag, baselineEnabled, baselineEnabledCount,
                     baselineSecureInt, baselineSecureServiceCount);
             final String armFailDiag = diag.toString();
+            ModuleConfig.saveLastHideSelfTestDiag(this, "ARM_FAILED", armFailDiag);
             new MaterialAlertDialogBuilder(this)
                     .setTitle("防检测自检失败")
                     .setMessage(err)
@@ -1784,6 +1787,8 @@ public class SettingsActivity extends AppCompatActivity {
 
         final String finalUserReport = userReport.toString();
         final String finalDiagReport = diagReport.toString();
+        final String savedStatus = allPass ? "PASS" : (!stopOk ? "STOP_TIMEOUT" : "ABNORMAL");
+        ModuleConfig.saveLastHideSelfTestDiag(this, savedStatus, finalDiagReport);
         if (hideA11ySelfTestDesc != null) {
             hideA11ySelfTestDesc.setText("本次开机已拦截目标应用检测 " + hits + " 次");
         }

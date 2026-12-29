@@ -1792,6 +1792,7 @@ final class AccessibilityHideGuard {
         Set<String> spoofed = ModuleConfigStore.getHideSpoofPackagesSet();
         int spoofCount = spoofed == null ? 0 : spoofed.size();
         SpoofReaderTarget target = sCachedSpoofTarget;
+        boolean pmBound = sPackageManager != null && sGetPackagesForUidMethod != null;
         StringBuilder sb = new StringBuilder();
         sb.append("enabled=").append(ModuleConfigStore.isHideEnabled())
                 .append(" blockedCount=").append(count)
@@ -1799,7 +1800,20 @@ final class AccessibilityHideGuard {
                 .append(" spoofTarget=").append(target == null ? "<none>" : target.componentName)
                 .append(" queries=").append(sQueries.get())
                 .append(" hits=").append(sHits.get())
+                .append(" pmBound=").append(pmBound)
                 .append(" hooks=").append(sMountedSummary.isEmpty() ? "未挂载" : sMountedSummary);
+        if (!sMountIssues.isEmpty()) {
+            sb.append(" mountIssues={").append(sMountIssues).append('}');
+        }
+        if (!sLastErrorSummary.isEmpty()) {
+            sb.append(" lastError={").append(sLastErrorSummary).append('}');
+        }
+        if (!sLastSelfTestStopState.isEmpty()) {
+            sb.append(" lastSelfTest=").append(sLastSelfTestStopState);
+            if (!sLastSelfTestTraceSummary.isEmpty()) {
+                sb.append('(').append(sLastSelfTestTraceSummary).append(')');
+            }
+        }
         if (!sLastHitSummary.isEmpty()) {
             sb.append(" lastHit=").append(sLastHitSummary);
         }
@@ -1877,6 +1891,11 @@ final class AccessibilityHideGuard {
         if (missNote != null) {
             recordSelfTestTrace(missNote);
         }
+    }
+
+    static void setDiagnosticErrorsForTesting(String mountIssues, String lastError) {
+        sMountIssues = mountIssues == null ? "" : mountIssues;
+        sLastErrorSummary = lastError == null ? "" : lastError;
     }
 
     static void resetForTesting() {

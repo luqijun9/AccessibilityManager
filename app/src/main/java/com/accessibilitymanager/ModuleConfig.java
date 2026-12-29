@@ -295,6 +295,11 @@ public final class ModuleConfig {
     public static final String PREF_HIDE_ENABLE = "lsposed_hide_accessibility_enable";
     public static final String PREF_HIDE_PACKAGES = "lsposed_hide_accessibility_packages";
     public static final String PREF_HIDE_SPOOF_PACKAGES = "lsposed_hide_accessibility_spoof_packages";
+    /** 最近一次防无障碍检测自检的完整诊断快照，用于「分享日志」自动附带排障信息。 */
+    public static final String PREF_LAST_HIDE_SELF_TEST_DIAG = "last_hide_self_test_diag";
+    public static final String PREF_LAST_HIDE_SELF_TEST_TIME = "last_hide_self_test_time";
+    public static final String PREF_LAST_HIDE_SELF_TEST_STATUS = "last_hide_self_test_status";
+    private static final int MAX_SAVED_HIDE_SELF_TEST_DIAG_CHARS = 16 * 1024;
 
     private static volatile String sLastSyncedServices = null;
 
@@ -435,6 +440,78 @@ public final class ModuleConfig {
 
     public static int countHidePackages(String raw) {
         return parseHidePackages(raw).size();
+    }
+
+    /**
+     * 持久化最近一次防无障碍检测自检的完整诊断文本，供「分享日志」与「上传日志」自动附带。
+     *
+     * <p>1. 解决的真实场景：用户遇到自检未通过时常直接到日志页点「分享日志」，而未点弹窗里的
+     *    「复制诊断」；此前完整自检报告仅存于弹窗内存，导致分享出来的日志缺失客户端 4 项实测值、
+     *    主进程对照基线、进程冷启动年龄、IPC 耗时与 Xposed 框架版本。
+     * <p>2. 边界与兜底策略：限制最大保存长度（16KB）避免异常文本撑大 SharedPreferences；
+     *    所有读写异常静默兜底，绝不影响自检弹窗展示。
+     */
+    public static void saveLastHideSelfTestDiag(Context context, String status, String diagText) {
+        if (context == null || diagText == null || diagText.trim().isEmpty()) {
+            return;
+        }
+        String sanitized = truncateSavedSelfTestDiag(diagText);
+        String safeStatus = (status == null || status.trim().isEmpty()) ? "UNKNOWN" : status.trim();
+        try {
+            SharedPreferences sp = context.getApplicationContext()
+                    .getSharedPreferences("data", Context.MODE_PRIVATE);
+            sp.edit()
+                    .putString(PREF_LAST_HIDE_SELF_TEST_STATUS, safeStatus)
+                    .putLong(PREF_LAST_HIDE_SELF_TEST_TIME, System.currentTimeMillis())
+                    .putString(PREF_LAST_HIDE_SELF_TEST_DIAG, sanitized)
+                    .apply();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 读取最近一次防检测自检诊断并格式化为分享日志独立区块。 */
+    public static String readLastHideSelfTestSection(Context context) {
+        if (context == null) {
+            return formatLastHideSelfTestSection(null, 0L, null);
+        }
+        try {
+            SharedPreferences sp = context.getApplicationContext()
+                    .getSharedPreferences("data", Context.MODE_PRIVATE);
+            String status = sp.getString(PREF_LAST_HIDE_SELF_TEST_STATUS, "");
+            long timeMs = sp.getLong(PREF_LAST_HIDE_SELF_TEST_TIME, 0L);
+            String diag = sp.getString(PREF_LAST_HIDE_SELF_TEST_DIAG, "");
+            return formatLastHideSelfTestSection(status, timeMs, diag);
+        } catch (Throwable t) {
+            return "读取最近一次自检诊断失败: " + t.getMessage() + "\n";
+        }
+    }
+
+    static String truncateSavedSelfTestDiag(String diagText) {
+        if (diagText == null) {
+            return "";
+        }
+        if (diagText.length() <= MAX_SAVED_HIDE_SELF_TEST_DIAG_CHARS) {
+            return diagText;
+        }
+        return diagText.substring(0, MAX_SAVED_HIDE_SELF_TEST_DIAG_CHARS) + "\n...[已截断]";
+    }
+
+    /** 将最近一次自检记录格式化为适合分享日志阅读的纯文本区块（纯逻辑，供 JVM 单测验证）。 */
+    static String formatLastHideSelfTestSection(String status, long timeMs, String diagText) {
+        if (diagText == null || diagText.trim().isEmpty()) {
+            return "尚未执行过防无障碍检测自检\n";
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append("记录状态: ")
+                .append(status == null || status.trim().isEmpty() ? "UNKNOWN" : status.trim());
+        if (timeMs > 0L) {
+            java.text.SimpleDateFormat sdf = new java.text.SimpleDateFormat(
+                    "yyyy-MM-dd HH:mm:ss", java.util.Locale.getDefault());
+            sb.append("  记录时间: ").append(sdf.format(new java.util.Date(timeMs)))
+                    .append(" (").append(timeMs).append(')');
+        }
+        sb.append("\n\n").append(diagText.trim()).append('\n');
+        return sb.toString();
     }
 
     /**

@@ -549,4 +549,25 @@ public class AccessibilityHideGuardTest {
         assertEquals(1, calls4.get());
         assertEquals(user0Select, res4);
     }
+
+    @Test
+    public void getDiagnosticSummary_includesPmBoundErrorsAndLastSelfTestState() {
+        String cleanSummary = AccessibilityHideGuard.getDiagnosticSummary();
+        assertTrue(cleanSummary.contains("pmBound=false"));
+        assertFalse(cleanSummary.contains("mountIssues="));
+        assertFalse(cleanSummary.contains("lastError="));
+        assertFalse(cleanSummary.contains("lastSelfTest="));
+
+        AccessibilityHideGuard.setDiagnosticErrorsForTesting(
+                "addClientNotFound", "Transport.call: NPE");
+        AccessibilityHideGuard.startSelfTestAt(12345, 1000L);
+        AccessibilityHideGuard.recordSelfTestTransportEventForTesting("auth=media");
+        AccessibilityHideGuard.stopSelfTestAt(12345, 1100L);
+
+        String richSummary = AccessibilityHideGuard.getDiagnosticSummary();
+        assertTrue(richSummary.contains("pmBound=false"));
+        assertTrue(richSummary.contains("mountIssues={addClientNotFound}"));
+        assertTrue(richSummary.contains("lastError={Transport.call: NPE}"));
+        assertTrue(richSummary.contains("lastSelfTest=active(transportSeen=1; notes=[auth=media])"));
+    }
 }

@@ -521,6 +521,7 @@ final class EventLogBuffer {
                 sb.append(" (最近=").append(lastReloadAt).append(')');
             }
             sb.append('\n');
+            sb.append("框架信息: ").append(AutoRepairEntry.safeFrameworkSummary()).append('\n');
             sb.append("无障碍总开关: ").append(accessibilityEnabled < 0 ? "不存在" : accessibilityEnabled)
                     .append("  启用列表: ").append(enabled == null ? "不存在"
                             : (enabled.isEmpty() ? "空" : enabled))
