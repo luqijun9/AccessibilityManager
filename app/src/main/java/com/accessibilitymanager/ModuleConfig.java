@@ -691,6 +691,175 @@ public final class ModuleConfig {
         return sb.toString();
     }
 
+    private static final String LEGACY_OWN_ACCESSIBILITY_CLASS =
+            "com.accessibilitymanager.MyAccessibilityService";
+    private static final String LEGACY_OWN_ACCESSIBILITY_SHORT =
+            ".MyAccessibilityService";
+    private static final String[] LEGACY_SERVICE_LIST_PREF_KEYS = {
+            "daemon",
+            "top",
+            "favorites",
+            "fixmode_disabled_services",
+            "whitelist_services"
+    };
+    private static final String[] LEGACY_OBSOLETE_PREF_KEYS = {
+            "unlock_duplicate_date",
+            "unlock_duplicate_count",
+            "unlock_duplicate_detected",
+            "unlock_duplicate_dialog_dismissed"
+    };
+
+    /**
+     * 判断单个冒号分隔服务项是否为旧版管理器已移除的自身无障碍服务（纯逻辑，供 JVM 单测直接覆盖）。
+     *
+     * <p>1. 解决场景：旧版覆盖升级后，SP 与 {@code Settings.Secure} 中可能以短类名（{@code pkg/.MyAccessibilityService}）
+     *    或完整类名（{@code pkg/com.accessibilitymanager.MyAccessibilityService}）残留自身服务条目。
+     * <p>2. 边界保证：仅匹配 {@code ownPackageName} 包名下的 {@code MyAccessibilityService}，
+     *    绝不误伤任何第三方应用或其他合法组件。
+     */
+    static boolean isRemovedOwnAccessibilityService(String serviceEntry, String ownPackageName) {
+        if (serviceEntry == null || ownPackageName == null) {
+            return false;
+        }
+        String entry = serviceEntry.trim();
+        String ownPkg = ownPackageName.trim();
+        if (entry.isEmpty() || ownPkg.isEmpty()) {
+            return false;
+        }
+        int slash = entry.indexOf('/');
+        if (slash <= 0 || slash >= entry.length() - 1) {
+            return false;
+        }
+        String pkg = entry.substring(0, slash).trim();
+        if (!ownPkg.equalsIgnoreCase(pkg)) {
+            return false;
+        }
+        String cls = entry.substring(slash + 1).trim();
+        if (cls.isEmpty()) {
+            return false;
+        }
+        return LEGACY_OWN_ACCESSIBILITY_SHORT.equalsIgnoreCase(cls)
+                || LEGACY_OWN_ACCESSIBILITY_CLASS.equalsIgnoreCase(cls)
+                || (ownPkg + LEGACY_OWN_ACCESSIBILITY_SHORT).equalsIgnoreCase(cls);
+    }
+
+    /**
+     * 从冒号分隔的服务列表中剔除旧版管理器已移除的自身无障碍服务，保留其余成员原有顺序与格式。
+     *
+     * <p>边界保证：若原串中不包含残留项，原样返回输入字符串，便于调用方通过引用/值比较跳过无意义写回。
+     */
+    static String stripRemovedOwnAccessibilityService(String colonSeparatedServices,
+            String ownPackageName) {
+        if (colonSeparatedServices == null || colonSeparatedServices.isEmpty()
+                || ownPackageName == null || ownPackageName.trim().isEmpty()) {
+            return colonSeparatedServices == null ? "" : colonSeparatedServices;
+        }
+        String[] parts = colonSeparatedServices.split(":");
+        boolean removed = false;
+        StringBuilder sb = new StringBuilder(colonSeparatedServices.length());
+        for (String part : parts) {
+            if (part == null || part.isEmpty()) {
+                continue;
+            }
+            if (isRemovedOwnAccessibilityService(part, ownPackageName)) {
+                removed = true;
+                continue;
+            }
+            if (sb.length() > 0) {
+                sb.append(':');
+            }
+            sb.append(part);
+        }
+        return removed ? sb.toString() : colonSeparatedServices;
+    }
+
+    /**
+     * 清理旧版本覆盖升级后残留的管理器自身无障碍服务条目及已废弃偏好键。
+     *
+     * <p>1. 解决的真实场景：此前版本声明过 {@code MyAccessibilityService} 作为传统模式解锁检测兜底；
+     *    移除该组件后，老用户的加锁列表（{@code daemon}）、置顶/收藏列表、系统已启用无障碍列表
+     *    （{@code ENABLED_ACCESSIBILITY_SERVICES}）及 LSPosed 模块锁定配置中可能仍保留旧条目，
+     *    导致守护服务或系统探针反复尝试校验不存在的组件。
+     * <p>2. 前置假设与判断边界：
+     *    - 仅当检测到确切残留项或废弃键时才执行写入，无残留时零写盘、零系统设置写入、零广播；
+     *    - 仅剔除当前应用包名下的 {@code MyAccessibilityService}，不改动任何第三方服务项格式。
+     * <p>3. 兜底补偿策略：
+     *    - 若当前未授予 {@code WRITE_SECURE_SETTINGS} 权限，清理系统设置列表会静默跳过且不抛异常；
+     *    - 若 {@code daemon} 发生变化且当前处于 LSPosed 模式，自动同步更新模块锁定列表，
+     *      确保 {@code system_server} 侧同步移除无效目标。
+     */
+    public static boolean cleanupLegacyOwnAccessibilityService(Context context) {
+        if (context == null) {
+            return false;
+        }
+        String ownPkg = context.getPackageName();
+        if (ownPkg == null || ownPkg.isEmpty()) {
+            return false;
+        }
+        SharedPreferences sp = context.getSharedPreferences("data", Context.MODE_PRIVATE);
+        SharedPreferences.Editor editor = null;
+        boolean daemonChanged = false;
+        boolean anyChanged = false;
+
+        for (String key : LEGACY_SERVICE_LIST_PREF_KEYS) {
+            String raw = sp.getString(key, "");
+            if (raw == null || raw.isEmpty()) {
+                continue;
+            }
+            String cleaned = stripRemovedOwnAccessibilityService(raw, ownPkg);
+            if (!cleaned.equals(raw)) {
+                if (editor == null) {
+                    editor = sp.edit();
+                }
+                editor.putString(key, cleaned);
+                anyChanged = true;
+                if ("daemon".equals(key)) {
+                    daemonChanged = true;
+                }
+            }
+        }
+        for (String obsoleteKey : LEGACY_OBSOLETE_PREF_KEYS) {
+            if (sp.contains(obsoleteKey)) {
+                if (editor == null) {
+                    editor = sp.edit();
+                }
+                editor.remove(obsoleteKey);
+                anyChanged = true;
+            }
+        }
+        if (editor != null) {
+            editor.apply();
+        }
+
+        // 同步清理 Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES 中的旧残留（无权限时静默跳过）
+        try {
+            String enabledRaw = Settings.Secure.getString(
+                    context.getContentResolver(),
+                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+            if (enabledRaw != null && !enabledRaw.isEmpty()) {
+                String enabledCleaned = stripRemovedOwnAccessibilityService(enabledRaw, ownPkg);
+                if (!enabledCleaned.equals(enabledRaw)) {
+                    boolean wrote = put(context,
+                            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+                            enabledCleaned);
+                    if (wrote) {
+                        anyChanged = true;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+
+        if (daemonChanged && sp.getBoolean("lsposed_mode", false)) {
+            syncManagedServices(context,
+                    sp.getString("daemon", ""),
+                    sp.getString("whitelist_services", ""),
+                    sp.getBoolean("whitelist_global_enable", false),
+                    "升级清理已移除的自身无障碍服务");
+        }
+        return anyChanged;
+    }
+
     /**
      * 统一同步开启 LSPosed 模块模式后的全量配置（供 MainActivity 与 SettingsActivity 共用）。
      *

@@ -27,7 +27,7 @@
         android:lineSpacingExtra="4dp"
         android:paddingTop="14dp"
         android:paddingBottom="10dp"
-        android:text="进入指定应用时自动关闭无障碍服务（默认彻底清空全部无障碍），离开应用后自动恢复。此功能已完全脱离本管理器自身无障碍，必须依赖 Shizuku 监听前台应用。"
+        android:text="进入指定应用时自动关闭无障碍服务（默认彻底清空全部无障碍），离开应用后自动恢复，需通过 Shizuku 监听前台应用。"
         android:textColor="@color/text_primary"
         android:textSize="13.5sp" />
 

@@ -58,15 +58,7 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginLeft="8dp"
-            android:text="不开启" />
-
-        <com.google.android.material.button.MaterialButton
-            android:id="@+id/unlock_btn_positive"
-            style="@style/Widget.Material3.Button.TextButton"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginLeft="8dp"
-            android:text="开启" />
+            android:text="知道了" />
     </LinearLayout>
 
 </LinearLayout>

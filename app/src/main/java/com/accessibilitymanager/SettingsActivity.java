@@ -616,18 +616,6 @@ public class SettingsActivity extends AppCompatActivity {
         final android.widget.CompoundButton.OnCheckedChangeListener[] unlockListenerHolder = new android.widget.CompoundButton.OnCheckedChangeListener[1];
         unlockListenerHolder[0] = (btn, checked) -> {
             if (checked && !sp.getBoolean("unlock_crash_dialog_dismissed", false)) {
-                String ownServiceId = new ComponentName(SettingsActivity.this,
-                        MyAccessibilityService.class).flattenToString();
-                String sv = Settings.Secure.getString(getContentResolver(),
-                        Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
-                if (sv == null)
-                    sv = "";
-                String daemon = sp.getString("daemon", "");
-                if (isServiceEnabled(ownServiceId, sv) && containsService(daemon, ownServiceId)) {
-                    sp.edit().putBoolean("unlock_crash_check", true).apply();
-                    return;
-                }
-
                 final android.app.Dialog unlockDialog = new android.app.Dialog(this);
                 unlockDialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
                 View dv = getLayoutInflater().inflate(R.layout.dialog_unlock_check, null);
@@ -647,10 +635,7 @@ public class SettingsActivity extends AppCompatActivity {
                 // 构建带粗体的消息
                 String rawMsg = "由于部分系统限制可能导致无法进行解锁检测，请进行以下操作查看是否能正常接收解锁广播:\n\n"
                         + "回到主界面后进行锁屏和解锁操作，打开管理器并点击日志，查看是否有\"收到USER_PRESENT广播\"的日志\n\n"
-                        + "如果有则不需要额外操作，否则请使用以下方案其中之一：\n"
-                        + "① 开启无障碍管理器的无障碍服务\n"
-                        + "② 开启无障碍管理器的自启动权限\n\n"
-                        + "现在是否要开启并保活管理器的无障碍服务？";
+                        + "如果有则不需要额外操作，否则请开启无障碍管理器的自启动权限并允许后台运行。";
                 SpannableString msg = new SpannableString(rawMsg);
                 int idx1 = rawMsg.indexOf("回到主界面");
                 int idx2 = rawMsg.indexOf("锁屏和解锁");
@@ -681,32 +666,6 @@ public class SettingsActivity extends AppCompatActivity {
                     unlockCrashCheckRef.setChecked(true);
                     unlockCrashCheckRef.setOnCheckedChangeListener(unlockListenerHolder[0]);
                     unlockDialog.dismiss();
-                });
-                dv.findViewById(R.id.unlock_btn_positive).setOnClickListener(v -> {
-                    sp.edit().putBoolean("unlock_crash_check", true).apply();
-                    unlockCrashCheckRef.setOnCheckedChangeListener(null);
-                    unlockCrashCheckRef.setChecked(true);
-                    unlockCrashCheckRef.setOnCheckedChangeListener(unlockListenerHolder[0]);
-                    unlockDialog.dismiss();
-                    if (checkWriteSecurePermission()) {
-                        Toast.makeText(SettingsActivity.this,
-                                "需要授予安全设置写入权限才能开启无障碍服务", Toast.LENGTH_SHORT).show();
-                        return;
-                    }
-                    String s = Settings.Secure.getString(getContentResolver(),
-                            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
-                    if (s == null)
-                        s = "";
-                    if (!isServiceEnabled(ownServiceId, s)) {
-                        Settings.Secure.putString(getContentResolver(),
-                                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
-                                ownServiceId + ":" + s);
-                    }
-                    if (!containsService(daemon, ownServiceId)) {
-                        String newDaemon = ownServiceId + ":" + daemon;
-                        sp.edit().putString("daemon", newDaemon).apply();
-                        startDaemonService();
-                    }
                 });
 
                 unlockDialog.show();
@@ -3462,7 +3421,7 @@ public class SettingsActivity extends AppCompatActivity {
         View dv = getLayoutInflater().inflate(R.layout.dialog_crash_tutorial, null);
         ((TextView) dv.findViewById(R.id.tutorial_msg)).setText(
                 "1. 崩溃检测：检测无障碍服务是否假死（已开启但显示\"无法运行\"），检测到后关闭服务再打开\n\n"
-                        + "2. 解锁检测：设备解锁时进行检测。如果解锁检测无效，即日志中看不到[解锁广播]相关的日志，请开启管理器的无障碍服务或自启动权限\n\n"
+                        + "2. 解锁检测：设备解锁时进行检测。如果解锁检测无效，即日志中看不到[解锁广播]相关的日志，请开启管理器的自启动权限并允许后台运行\n\n"
                         + "3. 监听通知检测：部分无障碍软件会挂常驻通知，若被系统杀后台通知会消失。勾选对应应用后，一旦其通知被清除即立刻触发一次崩溃检测（需授予通知使用权）\n\n"
                         + "4. 强杀应用重启：检测到崩溃的无障碍服务后，将会使服务重启，默认重启方式为直接重启服务。若普通重启仍失效，可尝试开启此功能强杀 App 进程后再恢复服务（需 Shizuku/Root 权限）\n\n"
                         + "5. 定时检测：定时检测服务状态，建议间隔≥10分钟\n");

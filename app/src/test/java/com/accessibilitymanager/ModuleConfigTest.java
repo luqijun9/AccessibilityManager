@@ -140,5 +140,47 @@ public class ModuleConfigTest {
         assertTrue(truncated.endsWith("\n...[已截断]"));
         assertTrue(truncated.length() < huge.length());
     }
+
+    @Test
+    public void stripRemovedOwnAccessibilityService_removesLegacySelfEntriesAndPreservesOthers() {
+        String pkg = "com.accessibilitymanager";
+        String proPkg = "com.accessibilitymanager.pro";
+
+        assertTrue(ModuleConfig.isRemovedOwnAccessibilityService(
+                "com.accessibilitymanager/.MyAccessibilityService", pkg));
+        assertTrue(ModuleConfig.isRemovedOwnAccessibilityService(
+                "com.accessibilitymanager/com.accessibilitymanager.MyAccessibilityService", pkg));
+        assertTrue(ModuleConfig.isRemovedOwnAccessibilityService(
+                "com.accessibilitymanager.pro/com.accessibilitymanager.MyAccessibilityService", proPkg));
+        assertTrue(ModuleConfig.isRemovedOwnAccessibilityService(
+                "com.accessibilitymanager.pro/.MyAccessibilityService", proPkg));
+
+        // 绝不误伤其他应用（哪怕类名碰巧相同）或无效格式
+        assertFalse(ModuleConfig.isRemovedOwnAccessibilityService(
+                "com.other.app/.MyAccessibilityService", pkg));
+        assertFalse(ModuleConfig.isRemovedOwnAccessibilityService(
+                "com.accessibilitymanager/.OtherService", pkg));
+        assertFalse(ModuleConfig.isRemovedOwnAccessibilityService(null, pkg));
+        assertFalse(ModuleConfig.isRemovedOwnAccessibilityService("invalid", pkg));
+
+        // 保留其他服务原有顺序与短/长类名格式
+        String mixed = "com.foo/.SvcA:com.accessibilitymanager/.MyAccessibilityService:"
+                + "com.bar/com.bar.SvcB:com.accessibilitymanager/com.accessibilitymanager.MyAccessibilityService";
+        assertEquals(
+                "com.foo/.SvcA:com.bar/com.bar.SvcB",
+                ModuleConfig.stripRemovedOwnAccessibilityService(mixed, pkg));
+
+        // 仅含自身服务时清空为空串
+        assertEquals(
+                "",
+                ModuleConfig.stripRemovedOwnAccessibilityService(
+                        "com.accessibilitymanager/.MyAccessibilityService", pkg));
+
+        // 无残留项时原样返回，不擅自改动格式
+        String clean = "com.foo/.SvcA:com.bar/com.bar.SvcB";
+        assertEquals(
+                clean,
+                ModuleConfig.stripRemovedOwnAccessibilityService(clean, pkg));
+    }
 }
 

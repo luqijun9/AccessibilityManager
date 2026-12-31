@@ -102,7 +102,6 @@ adb shell "pm grant com.accessibilitymanager.pro android.permission.WRITE_SECURE
 | `WRITE_SECURE_SETTINGS` | 读写无障碍服务启用列表 |
 | `DUMP` | 普通模式下检测崩溃服务 |
 | 通知使用权 | 监听通知清除，触发崩溃检测 |
-| 自身无障碍服务 | 解锁检测与「局部关闭」前台识别 |
 
 应用不会在后台静默上传任何数据，网络访问仅用于检查更新。
 

@@ -63,12 +63,6 @@ public class daemonService extends Service {
 
     private static daemonService sInstance = null;
 
-    public static void notifyUnlockFromAccessibility() {
-        if (sInstance != null) {
-            sInstance.checkCrashedServices("解锁(无障碍检测)");
-        }
-    }
-
     public static void notifyNotificationRemoved(Context context, String pkgName) {
         if (pkgName == null || pkgName.isEmpty()) {
             return;
@@ -213,9 +207,7 @@ public class daemonService extends Service {
         }
     };
 
-    // ── 解锁检测重复触发追踪（仅在 crashCheckExecutor 线程读写）──
-    private long mLastUnlockBroadcastTime = 0;
-    private long mLastAccessibilityUnlockTime = 0;
+    // ── 解锁检测防抖时间戳（仅在 crashCheckExecutor 线程读写）──
     private long mLastDumpsysTime = 0;
 
     // ── 执行器 ──
@@ -1299,51 +1291,16 @@ public class daemonService extends Service {
         crashCheckExecutor.submit(() -> checkCrashedServicesInternal(source));
     }
 
-    private void recordUnlockDuplicate() {
-        String today = new java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.getDefault()).format(new java.util.Date());
-        String savedDate = sp.getString("unlock_duplicate_date", "");
-        int count = sp.getInt("unlock_duplicate_count", 0);
-        
-        if (!today.equals(savedDate)) {
-            count = 0;
-            sp.edit().putString("unlock_duplicate_date", today).apply();
-        }
-        
-        count++;
-        sp.edit().putInt("unlock_duplicate_count", count).apply();
-        LogUtil.log(daemonService.this, "[解锁检测] 记录到一次后台重复触发，今日累计: " + count + " 次");
-        
-        if (count >= 3) {
-            LogUtil.log(daemonService.this, "[解锁检测] 今日累计达到3次，触发提示");
-            sp.edit().putBoolean("unlock_duplicate_detected", true).apply();
-        }
-    }
-
     /** 在 crashCheckExecutor 线程中执行：运行 dumpsys，若发现崩溃则回调 daemonExecutor 修复 */
     //region debug-point crash-detection-internal
     private void checkCrashedServicesInternal(String source) {
         if (sp.getBoolean("lsposed_mode", false)) {
             return;
         }
-        // ── 解锁检测重复触发判断 ──
         long now = System.currentTimeMillis();
-        boolean isBackground = !MainActivity.sIsForeground;
-        if ("解锁".equals(source)) {
-            mLastUnlockBroadcastTime = now;
-            if (isBackground && now - mLastAccessibilityUnlockTime <= 1000) {
-                recordUnlockDuplicate();
-                return;
-            }
-        } else if ("解锁(无障碍检测)".equals(source)) {
-            mLastAccessibilityUnlockTime = now;
-            if (isBackground && now - mLastUnlockBroadcastTime <= 1000) {
-                recordUnlockDuplicate();
-                return;
-            }
-        }
 
         // ── 解锁检测短时间防抖（15秒内重复解锁不重复触发 dumpsys） ──
-        if ("解锁".equals(source) || "解锁(无障碍检测)".equals(source)) {
+        if ("解锁".equals(source)) {
             if (now - mLastDumpsysTime < 15_000L) {
                 return;
             }
@@ -1675,6 +1632,7 @@ public class daemonService extends Service {
         Log.d("AM_DIAG", "[daemonService] onCreate 开始, pid=" + android.os.Process.myPid());
         mHandler = new Handler();
         sp = getSharedPreferences("data", 0);
+        ModuleConfig.cleanupLegacyOwnAccessibilityService(this);
         packageManager = getPackageManager();
         if (sp.getBoolean("lsposed_mode", false)) {
             ModuleConfig.startLogSync(this);
@@ -1865,8 +1823,6 @@ public class daemonService extends Service {
         // 崩溃检测部分
         if ("Alarm".equals(alarmSource)) {
             checkCrashedServices("Alarm");
-        } else if ("AccessibilityService".equals(alarmSource)) {
-            checkCrashedServices("解锁(无障碍检测)");
         } else if ("NotificationRemoved".equals(alarmSource)) {
             String sourceLabel = intent.getStringExtra("source_label");
             checkCrashedServices("通知消失(" + (sourceLabel != null ? sourceLabel : "未知") + ")");

@@ -675,10 +675,7 @@ public class LogActivity extends AppCompatActivity {
         descMap.put("periodic_check_interval", "周期检查间隔(分钟)");
         descMap.put("periodic_check_wake_idle", "检查时唤醒空闲设备");
         descMap.put("unlock_crash_check", "解锁检测");
-        descMap.put("unlock_crash_dialog_dismissed", "解锁崩溃提示已忽略");
-        descMap.put("unlock_duplicate_date", "解锁重复检测日期");
-        descMap.put("unlock_duplicate_count", "解锁重复检测次数");
-        descMap.put("unlock_duplicate_detected", "检测到异常重复解锁");
+        descMap.put("unlock_crash_dialog_dismissed", "解锁检测提示已忽略");
         descMap.put("ignore_system_crash_trigger", "忽略系统级崩溃触发");
         descMap.put("notify_title", "保活通知的标题");
         descMap.put("notify_text", "保活通知的内容");
@@ -735,34 +732,6 @@ public class LogActivity extends AppCompatActivity {
         return sb.toString();
     }
 
-    private boolean isAccessibilityServiceEnabled() {
-        int accessibilityEnabled = 0;
-        try {
-            accessibilityEnabled = android.provider.Settings.Secure.getInt(
-                    getContentResolver(),
-                    android.provider.Settings.Secure.ACCESSIBILITY_ENABLED);
-        } catch (android.provider.Settings.SettingNotFoundException e) {
-            // Ignore
-        }
-        android.text.TextUtils.SimpleStringSplitter mStringColonSplitter = new android.text.TextUtils.SimpleStringSplitter(':');
-
-        if (accessibilityEnabled == 1) {
-            String settingValue = android.provider.Settings.Secure.getString(
-                    getContentResolver(),
-                    android.provider.Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
-            if (settingValue != null) {
-                mStringColonSplitter.setString(settingValue);
-                while (mStringColonSplitter.hasNext()) {
-                    String accessibilityService = mStringColonSplitter.next();
-                    if (accessibilityService.equalsIgnoreCase(getPackageName() + "/" + MyAccessibilityService.class.getName())) {
-                        return true;
-                    }
-                }
-            }
-        }
-        return false;
-    }
-
     private String buildCompleteLogContent() {
         String logText = LogUtil.readRecentLogsRaw(this);
         if (logText == null || logText.isEmpty()) {
@@ -777,7 +746,6 @@ public class LogActivity extends AppCompatActivity {
         fullLog.append(getEnvironmentDump());
         fullLog.append("\n");
         fullLog.append("=============== App Status & Settings ===============\n\n");
-        fullLog.append("MyAccessibilityService Enabled: ").append(isAccessibilityServiceEnabled()).append("\n\n");
         fullLog.append(getSharedPreferencesDump());
         fullLog.append("\n\n");
 

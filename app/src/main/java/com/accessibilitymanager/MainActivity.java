@@ -278,6 +278,7 @@ public class MainActivity extends Activity {
         setContentView(R.layout.activity_main);
         
         sp = getSharedPreferences("data", 0);
+        ModuleConfig.cleanupLegacyOwnAccessibilityService(this);
         mIsCompactList = sp.getBoolean(KEY_COMPACT_LIST, false);
 
         toolbar = findViewById(R.id.toolbar);
@@ -660,7 +661,6 @@ public class MainActivity extends Activity {
     private void Sort() {
         tmp = new ArrayList<>();
         boolean userOnly = sp.getBoolean("useronly", false);
-        final String ownServiceId = new ComponentName(MainActivity.this, MyAccessibilityService.class).flattenToString();
         for (AccessibilityServiceInfo info : l) {
             if (userOnly && !isUserApp(info)) continue;
             tmp.add(info);
@@ -669,8 +669,6 @@ public class MainActivity extends Activity {
         }
         final String currentSetting = Settings.Secure.getString(getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
 
-        final ComponentName ownCn = ComponentName.unflattenFromString(ownServiceId);
-        
         Collections.sort(tmp, new Comparator<AccessibilityServiceInfo>() {
             @Override
             public int compare(AccessibilityServiceInfo info1, AccessibilityServiceInfo info2) {
@@ -689,13 +687,6 @@ public class MainActivity extends Activity {
                     if (enabled1 && !enabled2) return -1;
                     if (!enabled1 && enabled2) return 1;
                 }
-
-                ComponentName cn1 = ComponentName.unflattenFromString(id1);
-                ComponentName cn2 = ComponentName.unflattenFromString(id2);
-                boolean own1 = ownCn != null && ownCn.equals(cn1);
-                boolean own2 = ownCn != null && ownCn.equals(cn2);
-                if (own1 && !own2) return -1;
-                if (!own1 && own2) return 1;
 
                 ServiceCache cache1 = mServiceCache.get(normalizeServiceId(id1));
                 ServiceCache cache2 = mServiceCache.get(normalizeServiceId(id2));
@@ -716,7 +707,7 @@ public class MainActivity extends Activity {
         for (int i = 0; i < tmp.size(); i++) {
             String id = tmp.get(i).getId();
             if (containsService(top, id) || isServiceEnabled(id, currentSetting)
-                    || containsService(daemon, id) || id.equals(ownServiceId)) {
+                    || containsService(daemon, id)) {
                 mFirstNormalItemIndex = i + 1;
             } else {
                 break;
@@ -1406,12 +1397,6 @@ public class MainActivity extends Activity {
             } else {
                 // 距上次检测不足24小时，跳过本次检测（不输出日志）
             }
-        }
-        // ── 检查解锁检测重复触发提示 ──
-        if (sp.getBoolean("unlock_duplicate_detected", false)
-                && !sp.getBoolean("unlock_duplicate_dialog_dismissed", false)) {
-            sp.edit().putBoolean("unlock_duplicate_detected", false).apply();
-            showUnlockDuplicateDialog();
         }
     }
 
@@ -2434,109 +2419,6 @@ public class MainActivity extends Activity {
         , 500);
     }
 
-    private void showUnlockDuplicateDialog() {
-        final android.app.Dialog dialog = new android.app.Dialog(this);
-        dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
-        View dv = getLayoutInflater().inflate(R.layout.dialog_unlock_duplicate, null);
-        dialog.setContentView(dv);
-        android.view.Window w = dialog.getWindow();
-        if (w != null) {
-            w.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(
-                    android.graphics.Color.TRANSPARENT));
-            android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
-            int marginPx = (int) (16 * dm.density + 0.5f);
-            android.view.WindowManager.LayoutParams lp = w.getAttributes();
-            lp.width = dm.widthPixels - marginPx * 2;
-            lp.height = android.view.WindowManager.LayoutParams.WRAP_CONTENT;
-            w.setAttributes(lp);
-        }
-
-        String msg = "检测到您的系统可以正常接收解锁广播，无需开启无障碍服务也能进行解锁检测。\n\n"
-                + "当前解锁检测同时触发了「广播接收」和「无障碍服务」两种方式，"
-                + "无障碍管理器的无障碍服务可以关闭以节省资源。\n\n"
-                + "是否要取消保活并关闭管理器的无障碍服务？";
-        ((TextView) dv.findViewById(R.id.unlock_dup_msg)).setText(msg);
-
-        // "取消保活并关闭无障碍"
-        dv.findViewById(R.id.unlock_dup_btn_positive).setOnClickListener(v -> {
-            dialog.dismiss();
-            String ownServiceId = new ComponentName(MainActivity.this,
-                    MyAccessibilityService.class).flattenToString();
-
-            // 从保活列表中移除
-            String daemonStr = sp.getString("daemon", "");
-            StringBuilder newDaemon = new StringBuilder();
-            for (String entry : daemonStr.split(":")) {
-                if (entry.isEmpty()) continue;
-                ComponentName cn = ComponentName.unflattenFromString(entry);
-                if (cn != null && ownServiceId.equals(cn.flattenToString())) {
-                    continue; // 跳过管理器自己的无障碍服务
-                }
-                if (newDaemon.length() > 0) newDaemon.append(":");
-                newDaemon.append(entry);
-            }
-            String resultDaemon = newDaemon.toString();
-            sp.edit().putString("daemon", resultDaemon).apply();
-            syncModuleServicesIfNeeded("服务加锁/解锁");
-
-            // 从已开启的无障碍服务列表中移除
-            String sv = Settings.Secure.getString(getContentResolver(),
-                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
-            if (sv != null) {
-                StringBuilder newSv = new StringBuilder();
-                for (String entry : sv.split(":")) {
-                    if (entry.isEmpty()) continue;
-                    ComponentName cn = ComponentName.unflattenFromString(entry);
-                    if (cn != null && ownServiceId.equals(cn.flattenToString())) {
-                        continue; // 跳过管理器自己的无障碍服务
-                    }
-                    if (newSv.length() > 0) newSv.append(":");
-                    newSv.append(entry);
-                }
-                Settings.Secure.putString(getContentResolver(),
-                        Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, newSv.toString());
-            }
-
-            // 仅在既无保活锁定又无按应用局部关闭需求时才停止守护服务
-            if (!AppDisableRuleStore.shouldDaemonStayAlive(sp)) {
-                stopService(new Intent(MainActivity.this, daemonService.class));
-            } else {
-                // 否则刷新保活服务
-                Intent intent = new Intent(MainActivity.this, daemonService.class);
-                intent.putExtra("source", "服务刷新");
-                try {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        startForegroundService(intent);
-                    } else {
-                        startService(intent);
-                    }
-                } catch (Exception ignored) {}
-            }
-
-            // 刷新本地字段，确保界面使用最新数据
-            settingValue = Settings.Secure.getString(getContentResolver(),
-                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
-            if (settingValue == null) settingValue = "";
-            daemon = sp.getString("daemon", "");
-
-            // 刷新列表显示
-            runOnUiThread(() -> updateAdapter(tmp));
-
-            Toast.makeText(MainActivity.this, "已取消保活并关闭无障碍服务", Toast.LENGTH_SHORT).show();
-        });
-
-        // "知道了"
-        dv.findViewById(R.id.unlock_dup_btn_negative).setOnClickListener(v -> dialog.dismiss());
-
-        // "不再提示"
-        dv.findViewById(R.id.unlock_dup_btn_neutral).setOnClickListener(v -> {
-            sp.edit().putBoolean("unlock_duplicate_dialog_dismissed", true).apply();
-            dialog.dismiss();
-        });
-
-        dialog.show();
-    }
-
 
     //这个是用于适配列表中的每一项设置项的显示
     public class ServiceListAdapter extends androidx.recyclerview.widget.RecyclerView.Adapter<androidx.recyclerview.widget.RecyclerView.ViewHolder> {
@@ -3428,21 +3310,6 @@ public class MainActivity extends Activity {
         });
 
         dialog.show();
-    }
-
-    private boolean isOwnAccessibilityServiceEnabled() {
-        String expectedComponentName = new ComponentName(this, MyAccessibilityService.class).flattenToString();
-        String enabledServicesSetting = Settings.Secure.getString(getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
-        if (enabledServicesSetting == null) return false;
-        android.text.TextUtils.SimpleStringSplitter colonSplitter = new android.text.TextUtils.SimpleStringSplitter(':');
-        colonSplitter.setString(enabledServicesSetting);
-        while (colonSplitter.hasNext()) {
-            String componentNameString = colonSplitter.next();
-            if (componentNameString.equalsIgnoreCase(expectedComponentName)) {
-                return true;
-            }
-        }
-        return false;
     }
 
     private boolean checkWriteSecurePermission() {
